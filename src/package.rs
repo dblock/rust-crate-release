@@ -145,6 +145,7 @@ impl Artifact {
 pub struct CargoPackage {
     root: PathBuf,
     manifest: PathBuf,
+    registry: bool,
 }
 
 impl CargoPackage {
@@ -174,13 +175,43 @@ impl CargoPackage {
             .parent()
             .ok_or_else(|| Error::invalid("package manifest has no parent"))?
             .to_path_buf();
-        Ok(Self { root, manifest })
+        Ok(Self {
+            root,
+            manifest,
+            registry: true,
+        })
+    }
+
+    /// Selects source metadata for a GitHub-only release, including private packages.
+    pub fn for_github_release(root: &Path, manifest: impl Into<PathBuf>) -> Result<Self> {
+        let root = dunce::canonicalize(root)?;
+        let mut package = Self::from_manifest(manifest)?;
+        package.registry = false;
+        let (workspace, _) = package.cargo_metadata()?;
+        let require_inside = |path: &Path| -> Result {
+            if !dunce::canonicalize(path)?.starts_with(&root) {
+                return Err(Error::invalid(
+                    "GitHub-only workspace must be inside the Git root",
+                ));
+            }
+            Ok(())
+        };
+        require_inside(Path::new(required_string(&workspace, "workspace_root")?))?;
+        for member in workspace["packages"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("missing workspace packages"))?
+        {
+            require_inside(Path::new(required_string(member, "manifest_path")?))?;
+        }
+        Ok(package)
     }
 
     fn cargo_metadata(&self) -> Result<(Value, Value)> {
         let all = cargo_metadata(&self.manifest)?;
         let package = selected_package(&all, &self.manifest)?.clone();
-        validate_publish(&package)?;
+        if self.registry {
+            validate_publish(&package)?;
+        }
         Ok((all, package))
     }
 }
@@ -245,14 +276,13 @@ impl PackageProject for CargoPackage {
                 "Cargo.lock must identify exactly one matching local package",
             ));
         }
-        if previous == version.to_string() {
-            return Ok(());
+        if previous != version.to_string() {
+            replace_string(version_item, &version.to_string())?;
+            replace_string(
+                &mut packages.get_mut(matches[0]).unwrap()["version"],
+                &version.to_string(),
+            )?;
         }
-        replace_string(version_item, &version.to_string())?;
-        replace_string(
-            &mut packages.get_mut(matches[0]).unwrap()["version"],
-            &version.to_string(),
-        )?;
         let old_reference = format!("{name} {previous}");
         let new_reference = format!("{name} {version}");
         for package in packages.iter_mut() {
@@ -269,7 +299,37 @@ impl PackageProject for CargoPackage {
         }
         let manifest_output = render_document(&document, &source);
         let lock_output = render_document(&lock, &lock_source);
-        fs::write(&self.manifest, manifest_output)?;
+        let mut manifests = BTreeSet::new();
+        manifests.insert(Path::new(required_string(&all, "workspace_root")?).join("Cargo.toml"));
+        for package in all["packages"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("missing workspace packages"))?
+        {
+            manifests.insert(PathBuf::from(required_string(package, "manifest_path")?));
+        }
+        let mut updates = Vec::new();
+        for manifest in manifests {
+            let manifest = dunce::canonicalize(manifest)?;
+            let original = if manifest == self.manifest {
+                manifest_output.clone()
+            } else {
+                fs::read_to_string(&manifest)?
+            };
+            let mut document = parse_document(&original)?;
+            update_dependency_versions(
+                document.as_item_mut(),
+                manifest.parent().unwrap(),
+                &self.root,
+                version,
+            )?;
+            let updated = render_document(&document, &original);
+            if updated != original || manifest == self.manifest {
+                updates.push((manifest, updated));
+            }
+        }
+        for (manifest, output) in updates {
+            fs::write(manifest, output)?;
+        }
         fs::write(lock_path, lock_output)?;
         Ok(())
     }
@@ -451,6 +511,60 @@ fn parse_document(source: &str) -> Result<DocumentMut> {
         .replace("\r\n", "\n")
         .parse()
         .map_err(|error| Error::invalid(format!("invalid Cargo TOML: {error}")))
+}
+
+fn update_dependency_versions(
+    item: &mut Item,
+    directory: &Path,
+    selected: &Path,
+    version: &Version,
+) -> Result {
+    let Some(table) = item.as_table_like_mut() else {
+        return Ok(());
+    };
+    for (key, child) in table.iter_mut() {
+        if matches!(
+            &*key,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        ) {
+            if let Some(dependencies) = child.as_table_like_mut() {
+                for (_, dependency) in dependencies.iter_mut() {
+                    if let Some(path) = dependency.get("path").and_then(Item::as_str)
+                        && dunce::canonicalize(directory.join(path))? == selected
+                        && let Some(requirement) = dependency.get_mut("version")
+                    {
+                        let source = requirement
+                            .as_str()
+                            .ok_or_else(|| Error::invalid("dependency version must be a string"))?;
+                        let prefix = source
+                            .chars()
+                            .next()
+                            .filter(|c| matches!(c, '=' | '^' | '~'));
+                        let number = prefix.map_or(source, |_| &source[1..]).trim();
+                        Version::parse(number).map_err(|_| Error::invalid(
+                            "release path dependencies require a simple full version requirement"
+                        ))?;
+                        let replacement = format!(
+                            "{}{version}",
+                            prefix.map(|c| c.to_string()).unwrap_or_default()
+                        );
+                        if source != replacement {
+                            replace_string(requirement, &replacement)?;
+                        }
+                    }
+                }
+            }
+        } else if &*key == "workspace" {
+            update_dependency_versions(child, directory, selected, version)?;
+        } else if &*key == "target"
+            && let Some(targets) = child.as_table_like_mut()
+        {
+            for (_, target) in targets.iter_mut() {
+                update_dependency_versions(target, directory, selected, version)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_document(document: &DocumentMut, original: &str) -> String {
@@ -1010,6 +1124,74 @@ pub(crate) mod tests {
         assert_eq!(
             before,
             fs::read(fixture.path().join("member/Cargo.toml")).unwrap()
+        );
+    }
+
+    #[test]
+    fn workspace_path_requirements_and_lockfiles_advance_together_or_fail_before_edits() {
+        let fixture = tempfile::tempdir().unwrap();
+        for member in ["product", "consumer"] {
+            fs::create_dir_all(fixture.path().join(member).join("src")).unwrap();
+            fs::write(fixture.path().join(member).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(fixture.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"product\", \"consumer\"]\nresolver = \"3\"\n[workspace.dependencies]\nproduct = { path = \"product\", version = \"^0.1.0\" }\n").unwrap();
+        fs::write(
+            fixture.path().join("product/Cargo.toml"),
+            "[package]\nname = \"product\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+        ).unwrap();
+        let consumer = fixture.path().join("consumer/Cargo.toml");
+        fs::write(&consumer,
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[package.metadata.release.dependencies]\nunrelated = { path = \"../product\", version = \">=0.1.0\" }\n[target.'cfg(unix)'.dependencies]\nalias = { package = \"product\", path = \"../product\", version = \"~0.1.0\" }\n").unwrap();
+        run_cargo(
+            Command::new("cargo")
+                .current_dir(fixture.path())
+                .args(["generate-lockfile", "--offline"]),
+            "workspace fixture lockfile",
+        )
+        .unwrap();
+        let manifest = fixture.path().join("product/Cargo.toml");
+        assert!(
+            CargoPackage::from_manifest(&manifest)
+                .unwrap()
+                .metadata()
+                .is_err()
+        );
+        assert!(
+            CargoPackage::for_github_release(&fixture.path().join("product"), &manifest).is_err()
+        );
+        assert!(
+            CargoPackage::for_github_release(&fixture.path().join("consumer"), &manifest).is_err()
+        );
+        let package = CargoPackage::for_github_release(fixture.path(), manifest).unwrap();
+        package.set_version(&Version::new(0, 1, 1)).unwrap();
+        assert!(
+            fs::read_to_string(fixture.path().join("Cargo.toml"))
+                .unwrap()
+                .contains("^0.1.1")
+        );
+        assert!(fs::read_to_string(&consumer).unwrap().contains("~0.1.1"));
+        assert!(fs::read_to_string(&consumer).unwrap().contains(">=0.1.0"));
+        assert_eq!(package.metadata().unwrap().version, Version::new(0, 1, 1));
+        fs::write(
+            &consumer,
+            fs::read_to_string(&consumer)
+                .unwrap()
+                .replace("~0.1.1", ">=0.1.1"),
+        )
+        .unwrap();
+        let manifest_before = fs::read(&package.manifest).unwrap();
+        let lock_before = fs::read(fixture.path().join("Cargo.lock")).unwrap();
+        let workspace_before = fs::read(fixture.path().join("Cargo.toml")).unwrap();
+        assert!(package.set_version(&Version::new(0, 1, 1)).is_err());
+        assert_eq!(fs::read(&package.manifest).unwrap(), manifest_before);
+        assert_eq!(
+            fs::read(fixture.path().join("Cargo.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(
+            fs::read(fixture.path().join("Cargo.toml")).unwrap(),
+            workspace_before
         );
     }
 

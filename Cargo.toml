@@ -21,6 +21,7 @@ include = [
     "/CONTRIBUTING.md",
     "/AGENTS.md",
     "/RELEASING.md",
+    "/UPGRADING.md",
     "/docs/**",
     "/action.yml",
     "/.github/workflows/release.yml",

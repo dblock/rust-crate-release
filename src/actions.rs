@@ -54,7 +54,7 @@ fn guard(values: &impl Fn(&str) -> Option<String>) -> Result {
         || !value("CARGO_REGISTRY_TOKEN").is_empty()
     {
         return Err(Error::invalid(
-            "releases require manual default-branch dispatch on github.com hosted runners with OIDC",
+            "releases require manual default-branch dispatch on github.com hosted runners",
         ));
     }
     Ok(())
@@ -140,7 +140,7 @@ pub(crate) fn run(
         })
     };
     let completed = crate::cli::run_with(command, configure)?;
-    for name in ["name", "version", "archive", "checksum"] {
+    for name in ["name", "version"] {
         output(
             name,
             completed[name]
@@ -148,12 +148,14 @@ pub(crate) fn run(
                 .ok_or_else(|| Error::invalid("missing release output"))?,
         )?;
     }
-    let archive = completed["archive"].as_str().unwrap();
+    for name in ["archive", "checksum"] {
+        output(name, completed[name].as_str().unwrap_or(""))?;
+    }
     output(
         "bundle",
-        &Path::new(archive)
-            .with_extension("bundle")
-            .to_string_lossy(),
+        completed["bundle"]
+            .as_str()
+            .ok_or_else(|| Error::invalid("missing recovery bundle"))?,
     )?;
     output(
         "verification",
@@ -215,6 +217,7 @@ pub struct GitHubArtifacts {
     api: Url,
     client: Client,
     test_server: bool,
+    source_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +253,12 @@ impl StoredArtifact {
 }
 
 impl GitHubArtifacts {
+    /// Preserves the source bundle and explicit inputs without expecting a Cargo archive.
+    pub fn source_only(mut self) -> Self {
+        self.source_only = true;
+        self
+    }
+
     pub fn new(id: u64) -> Result<Self> {
         Self::at(id, Url::parse("https://api.github.com").unwrap(), false)
     }
@@ -282,6 +291,7 @@ impl GitHubArtifacts {
             id,
             api,
             test_server,
+            source_only: false,
             client: builder
                 .build()
                 .map_err(|_| Error::invalid("artifact HTTP client failed"))?,
@@ -380,6 +390,10 @@ fn verify_snapshot(bytes: &[u8], directory: &Path, stem: &str) -> Result {
         format!("{stem}.bundle"),
         "source-inputs.json".into(),
     ];
+    verify_snapshot_files(bytes, directory, &required)
+}
+
+fn verify_snapshot_files(bytes: &[u8], directory: &Path, required: &[String]) -> Result {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|_| Error::invalid("invalid preserved artifact ZIP"))?;
     let mut seen = BTreeSet::new();
@@ -465,14 +479,19 @@ impl ArtifactPreserver for GitHubArtifacts {
         };
         let run = numeric(metadata.run_id)?;
         let attempt = numeric(metadata.attempt)?;
-        let name = format!("{}-{}.crate", release.name(), release.version());
-        regular_bytes(&directory.join(&name))?;
-        let archive = Artifact::open(&directory.join(name))?;
-        if archive.name() != release.name() || archive.version() != release.version() {
-            return Err(Error::invalid(
-                "preserved archive differs from release identity",
-            ));
-        }
+        let archive = if self.source_only {
+            None
+        } else {
+            let name = format!("{}-{}.crate", release.name(), release.version());
+            regular_bytes(&directory.join(&name))?;
+            let archive = Artifact::open(&directory.join(name))?;
+            if archive.name() != release.name() || archive.version() != release.version() {
+                return Err(Error::invalid(
+                    "preserved archive differs from release identity",
+                ));
+            }
+            Some(archive)
+        };
         let url = self
             .api
             .join(&format!(
@@ -499,12 +518,19 @@ impl ArtifactPreserver for GitHubArtifacts {
                 "GitHub artifact ZIP digest differs from metadata",
             ));
         }
-        verify_snapshot(
-            &bytes,
-            directory,
-            &format!("{}-{}", release.name(), release.version()),
-        )?;
-        archive.verify()?;
+        let stem = format!("{}-{}", release.name(), release.version());
+        if self.source_only {
+            verify_snapshot_files(
+                &bytes,
+                directory,
+                &[format!("{stem}.bundle"), "source-inputs.json".into()],
+            )?;
+        } else {
+            verify_snapshot(&bytes, directory, &stem)?;
+        }
+        if let Some(archive) = archive {
+            archive.verify()?;
+        }
         eprintln!("Verified durable GitHub recovery artifact before publication.");
         Ok(())
     }

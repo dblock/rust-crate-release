@@ -11,6 +11,8 @@ Implements [Releases as Code](https://code.dblock.org/2026/11/12/releases-as-cod
 
 You need a Cargo project on GitHub. No local rcr installation, `rcr.toml`, or changelog is required. Set up the workflow and trusted publisher once; after that, run the workflow when you are ready to release.
 
+For a GitHub Release without crates.io publication, set `publication = "github"` in `rcr.toml` and skip the first-publication and trusted-publisher steps below. Private packages are supported; no crate is built and no product assets are uploaded. See [GitHub-Only Releases](docs/cli.md#github-only-releases) and [SDK Migration](UPGRADING.md).
+
 ### 1. Add the Release Workflow
 
 Add `.github/workflows/release.yml` to your Cargo project:

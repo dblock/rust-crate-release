@@ -53,6 +53,9 @@ pub enum Verification {
     Verified {
         checksum: String,
     },
+    Hosted {
+        commit: String,
+    },
     NotVisible {
         attempts: usize,
     },
@@ -195,6 +198,13 @@ impl ReleaseReceipt {
         {
             return Err(Error::invalid(
                 "verification diagnostic does not match the retained archive",
+            ));
+        }
+        if let Verification::Hosted { commit } = &self.verification
+            && (self.release_commit.as_ref() != Some(commit) || self.artifact.is_some())
+        {
+            return Err(Error::invalid(
+                "host verification diagnostic does not match the source-only release",
             ));
         }
         Ok(())
@@ -371,6 +381,18 @@ mod tests {
         receipt.artifact.as_mut().unwrap().filename = "fixture-0.1.0.crate".into();
         receipt.verification = Verification::Verified {
             checksum: "c".repeat(64),
+        };
+        assert!(receipt.validate().is_err());
+        receipt.verification = Verification::Pending;
+        receipt.release_commit = Some("d".repeat(40));
+        receipt.verification = Verification::Hosted {
+            commit: "d".repeat(40),
+        };
+        assert!(receipt.validate().is_err());
+        receipt.artifact = None;
+        receipt.validate()?;
+        receipt.verification = Verification::Hosted {
+            commit: "e".repeat(40),
         };
         assert!(receipt.validate().is_err());
         receipt.verification = Verification::Pending;

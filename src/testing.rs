@@ -48,6 +48,42 @@ fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result {
 }
 
 impl ReleaseHost for DirectoryReleaseHost {
+    fn publish_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
+        let directory = self.root.join(release.tag());
+        if fs::symlink_metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
+            return Err(Error::invalid(
+                "local hosted release directory must not be a link",
+            ));
+        }
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("release.json");
+        let expected = source_host_metadata(release, commit, notes)?;
+        if fs::symlink_metadata(&path).is_ok() {
+            return self.verify_source(release, commit, notes);
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(&expected)?;
+        temporary
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)?;
+        self.publications.fetch_add(1, Ordering::SeqCst);
+        self.verify_source(release, commit, notes)
+    }
+
+    fn verify_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
+        let directory = self.root.join(release.tag());
+        let path = directory.join("release.json");
+        if !fs::symlink_metadata(&directory)?.is_dir()
+            || !fs::symlink_metadata(&path)?.is_file()
+            || fs::read(path)? != source_host_metadata(release, commit, notes)?
+        {
+            return Err(Error::invalid(
+                "local source release conflicts with immutable metadata",
+            ));
+        }
+        Ok(())
+    }
+
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
         if release.name() != artifact.name()
             || release.version() != artifact.version()
@@ -92,6 +128,18 @@ impl ReleaseHost for DirectoryReleaseHost {
         self.publications.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+fn source_host_metadata(release: &Release, commit: &str, notes: &str) -> Result<Vec<u8>> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::invalid(
+            "local source hosting requires a complete Git commit",
+        ));
+    }
+    Ok(serde_json::to_vec_pretty(&serde_json::json!({
+        "tag": release.tag(), "commit": commit, "notes": notes,
+        "name": release.name(), "version": release.version(),
+    }))?)
 }
 
 /// An explicit local publication adapter, never selected by production detection.
@@ -371,7 +419,9 @@ impl ReleaseFixture {
             .map_err(|error| Error::invalid(error.to_string()))?;
         crate::cli::run_with(cli, &|workflow| {
             (self.configure)(workflow)?;
-            workflow.components.publisher = self.registry.clone();
+            if workflow.components.publisher.is_some() {
+                workflow.components.publisher = Some(self.registry.clone());
+            }
             workflow.components.host = Some(self.host.clone());
             workflow.components.execution = Arc::new(crate::execution::LocalExecutionProvider);
             workflow.components.preserver = Arc::new(crate::engine::LocalArtifacts);

@@ -12,6 +12,12 @@ No changelog is required. If you keep one, add meaningful unreleased notes befor
 
 The workflow runs formatting checks, tests, and Clippy before publishing. Use [`setup-command`](#customize-release-phases) for project dependencies and tools; use the [composite action](#custom-jobs-with-the-composite-action) only when you need a custom job layout.
 
+## GitHub-Only Releases
+
+Set `publication = "github"` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; binary packaging and product asset uploads are not part of this mode. See the [complete configuration and recovery contract](cli.md#github-only-releases).
+
+Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissions, release environment, manual default-branch dispatch, full-history checkout, and serialized execution remain required. Durable upload contains the recovery bundle and run-bound source inputs instead of a `.crate`; the engine downloads and verifies those bytes before pushing. The reusable workflow retains `id-token: write` for registry compatibility, but GitHub-only mode never performs an OIDC exchange. Custom composite-action jobs can omit that permission.
+
 ## Publish a New Crate Once
 
 **Skip this section if your crate is already published.** [crates.io requires an API token for the first publication](https://crates.io/docs/trusted-publishing); configure trusted publishing afterward.
