@@ -29,3 +29,9 @@ Version-qualified workspace/member path references now advance with the selected
 Custom `ReleaseHost` implementations supporting source-only publication must implement `publish_source` and read-only `verify_source`; their defaults fail closed. Existing archive-hosting implementations are unchanged. GitHub-only release verification returns `Verification::Hosted { commit }` rather than an archive checksum, so exhaustive matches must handle this additional variant.
 
 GitHub-only mode forbids `publish-command`, archive overrides, and disabled hosting. It does not configure credentials, repository protections, or permission to release. Binary packaging and product asset uploads are outside this change.
+
+### Optional Binary Assets
+
+[#40](https://github.com/dblock/rust-crate-release/pull/40) adds optional `package-command`, `artifact-check-command`, and `assets` to GitHub-only releases. Without these settings, the source-only lifecycle is unchanged. Set all three together; the checker must consume retained bytes and the captured released identity, including on retries after development advances. See [Binary Release Configuration](docs/cli.md#github-only-binary-releases).
+
+Custom asset package providers must opt in with `PackageProject::builds_assets`. Its default `false` preserves source-only SDK behavior when no registry publisher is present; registry publication still builds its Cargo archive. Custom binary hosts must implement `ReleaseHost::verify` for independent retained-asset verification; its default fails closed.

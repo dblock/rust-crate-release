@@ -362,6 +362,11 @@ impl PackagePublisher for CratesIoPublisher {
         before: &dyn Fn() -> Result,
         after: &dyn Fn() -> Result,
     ) -> Result<PublishOutcome> {
+        if artifact.is_binary() {
+            return Err(Error::invalid(
+                "binary assets cannot be published to a Cargo registry",
+            ));
+        }
         let bytes = artifact.validated_bytes()?;
         if let Some(published) = self.lookup(artifact.name(), artifact.version())? {
             if published.checksum != artifact.checksum() {

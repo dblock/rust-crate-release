@@ -1,5 +1,7 @@
 # GitHub Actions and Trusted Publishing
 
+For installers or archives distributed only through GitHub Releases, configure [GitHub-Only Binary Releases](cli.md#github-only-binary-releases). The same Actions entry points preserve and independently verify every retained file before pushing release refs or publishing assets. No crates.io setup, stored token, or OIDC exchange is used. The composite action can run with only `actions: read` and `contents: write`; the shared reusable workflow still declares `id-token: write` for compatibility with its default registry mode, but binary releases never request an identity token. Manual default-branch dispatch, the `release` environment, and non-canceling serialization still apply.
+
 Follow [README Usage](../README.md#usage) for setup. This guide adds permissions, troubleshooting, and customization details. Examples use crate `widget`, repository `acme/widget`, and branch `main`; replace these with yours.
 
 ## Prepare Your Project
@@ -14,7 +16,7 @@ The workflow runs formatting checks, tests, and Clippy before publishing. Use [`
 
 ## GitHub-Only Releases
 
-Set `publication = "github"` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; binary packaging and product asset uploads are not part of this mode. See the [complete configuration and recovery contract](cli.md#github-only-releases).
+Set `publication = "github"` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; without asset configuration, no product packaging or uploads occur. See the [complete configuration and recovery contract](cli.md#github-only-releases).
 
 Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissions, release environment, manual default-branch dispatch, full-history checkout, and serialized execution remain required. Durable upload contains the recovery bundle and run-bound source inputs instead of a `.crate`; the engine downloads and verifies those bytes before pushing. The reusable workflow retains `id-token: write` for registry compatibility, but GitHub-only mode never performs an OIDC exchange. Custom composite-action jobs can omit that permission.
 
@@ -204,7 +206,7 @@ The action installs the selected Rust toolchain with rustfmt and Clippy, restore
 
 ## Preservation and Failure Boundaries
 
-The Rust preparation command saves immutable source inputs under Git metadata and completes validation, packaging, and bundle creation without publication. A separate standard upload action preserves only the exact crate, recovery bundle, source inputs, and known diagnostics. This action receives artifact-service credentials that GitHub does not expose to composite shell steps; rcr does not reimplement that private upload protocol.
+The Rust preparation command saves immutable source inputs under Git metadata and completes validation, optional packaging, and bundle creation without publication. A separate standard upload action preserves the exact engine-selected recovery files: source bundle/inputs and, when configured, the Cargo archive or binary inventory/assets. Final diagnostics are retained separately. This action receives artifact-service credentials that GitHub does not expose to composite shell steps; rcr does not reimplement that private upload protocol.
 
 Before registry mutation, Rust reads the immutable artifact through GitHub's public [artifact REST API](https://docs.github.com/en/rest/actions/artifacts). It checks ID/name/run/attempt/expiry, stored size and optional SHA-256 digest, ZIP entries, and exact retained crate/bundle/source-input bytes. Missing, non-regular, or mismatching required files block publication. ZIP downloads are bounded to 1 GiB and individual diagnostics to 2 MiB. A supplied artifact ID or successful step alone is not proof of preservation.
 

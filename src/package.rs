@@ -13,6 +13,9 @@ use std::process::Command;
 use tar::Archive;
 use toml_edit::{DocumentMut, Item, value};
 
+mod binary;
+pub use binary::BinaryPackage;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageMetadata {
     pub name: String,
@@ -26,6 +29,16 @@ pub trait PackageProject: Send + Sync {
     fn set_version(&self, version: &Version) -> Result;
     fn build(&self, directory: &Path, source_date_epoch: i64) -> Result<Artifact>;
     fn verify_consumer(&self, artifact: &Artifact) -> Result;
+    /// Builds a retained asset set when no registry publisher is configured.
+    fn builds_assets(&self) -> bool {
+        false
+    }
+    fn artifact_filename(&self, name: &str, version: &Version) -> String {
+        format!("{name}-{version}.crate")
+    }
+    fn open_artifact(&self, path: &Path) -> Result<Artifact> {
+        Artifact::open(path)
+    }
 }
 
 /// Identity and upload metadata are derived from the archive, never a receipt.
@@ -36,6 +49,7 @@ pub struct Artifact {
     version: Version,
     checksum: String,
     upload_metadata: Value,
+    binary: Option<binary::AssetManifest>,
 }
 
 impl Artifact {
@@ -54,6 +68,7 @@ impl Artifact {
             version: inspected.version,
             checksum: checksum(&bytes),
             upload_metadata: inspected.upload_metadata,
+            binary: None,
         })
     }
 
@@ -83,6 +98,10 @@ impl Artifact {
 
     /// Reads the clean source commit from the verified retained archive, if recorded.
     pub fn vcs_commit(&self) -> Result<Option<String>> {
+        if let Some(binary) = &self.binary {
+            self.verify()?;
+            return Ok(Some(binary.commit.clone()));
+        }
         let bytes = self.validated_bytes()?;
         let extracted = extract(&bytes)?;
         let info = match fs::read(extracted.root.join(".cargo_vcs_info.json")) {
@@ -129,6 +148,10 @@ impl Artifact {
         let bytes = fs::read(&self.path)?;
         if checksum(&bytes) != self.checksum {
             return Err(Error::invalid("retained Cargo archive checksum changed"));
+        }
+        if let Some(binary) = &self.binary {
+            binary.validate(&self.path)?;
+            return Ok(bytes);
         }
         let inspected = inspect(&bytes)?;
         if inspected.name != self.name

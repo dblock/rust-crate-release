@@ -12,7 +12,7 @@ use crate::execution::{ExecutionContext, execution_provider};
 use crate::git::{Git, GitHistory, ReleaseRepository};
 use crate::hooks::LifecycleHook;
 use crate::hosting::GitHubReleaseHost;
-use crate::package::{Artifact, CargoPackage};
+use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject};
 use crate::registry::{CratesIoPublisher, PackagePublisher};
 use crate::store::DirectoryReleaseStore;
 use crate::testing::LocalRegistry;
@@ -31,7 +31,7 @@ use std::time::Duration;
 #[command(
     name = "rcr",
     version,
-    about = "Release Cargo source or an exact crate archive"
+    about = "Release Cargo source, exact crate archives, or binary assets"
 )]
 pub struct Cli {
     #[arg(long, global = true, default_value = ".")]
@@ -43,13 +43,13 @@ pub struct Cli {
     /// Immutable GitHub upload to verify independently before publication.
     #[arg(long, global = true, hide = true)]
     pub github_artifact_id: Option<u64>,
-    /// Explicit loopback artifact API; requires the isolated publication adapter.
+    /// Explicit loopback artifact API for isolated durable preservation tests.
     #[arg(long, global = true, hide = true)]
     pub test_artifact_api: Option<String>,
     /// Explicit isolated publication adapter; never auto-selected.
     #[arg(long, global = true, hide = true)]
     pub test_registry: Option<PathBuf>,
-    /// Explicit isolated hosting adapter; requires isolated publication.
+    /// Explicit isolated hosting adapter; never contacts GitHub.
     #[arg(long, global = true, hide = true)]
     pub test_host: Option<PathBuf>,
     #[command(subcommand)]
@@ -126,6 +126,9 @@ pub enum ChangelogFormat {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Configuration {
     pub publication: Publication,
+    pub package_command: Option<Vec<String>>,
+    pub artifact_check_command: Option<Vec<String>>,
+    pub assets: Vec<String>,
     pub prepare_command: Option<Vec<String>>,
     pub publish_command: Option<Vec<String>>,
     pub bump_command: Option<Vec<String>>,
@@ -156,6 +159,9 @@ impl Default for Configuration {
     fn default() -> Self {
         Self {
             publication: Publication::Registry,
+            package_command: None,
+            artifact_check_command: None,
+            assets: Vec::new(),
             prepare_command: None,
             publish_command: None,
             bump_command: None,
@@ -776,10 +782,60 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         archive,
     } = &cli.command
     {
-        if github_only {
+        if github_only && config.assets.is_empty() {
             return Err(Error::invalid(
                 "verify --archive is registry-only; GitHub releases are verified during release",
             ));
+        }
+        if config.publication == Publication::Github {
+            let artifact = Artifact::open_assets(&root.join(archive))?;
+            if artifact.name() != name || artifact.version() != release_version {
+                return Err(Error::invalid(
+                    "binary asset identity differs from explicit release",
+                ));
+            }
+            if let Some(path) = &cli.test_host {
+                use crate::hosting::ReleaseHost;
+                let directory = root.join(path);
+                let metadata: Value = serde_json::from_slice(&fs::read(
+                    directory
+                        .join(format!("v{release_version}"))
+                        .join("release.json"),
+                )?)?;
+                let commit = artifact
+                    .vcs_commit()?
+                    .ok_or_else(|| Error::invalid("missing binary source commit"))?;
+                let release = crate::Release::new(
+                    name,
+                    release_version.clone(),
+                    release_version.clone(),
+                    &commit,
+                    "2000/01/01",
+                )?;
+                crate::testing::DirectoryReleaseHost::new(directory)?.verify(
+                    &release,
+                    &commit,
+                    metadata["notes"]
+                        .as_str()
+                        .ok_or_else(|| Error::invalid("missing hosted release notes"))?,
+                    &artifact,
+                )?;
+            } else {
+                let repository = config
+                    .hosting_repository(&root, &|key| std::env::var(key).ok())?
+                    .ok_or_else(|| {
+                        Error::invalid("binary verification requires a GitHub repository")
+                    })?;
+                GitHubReleaseHost::new(repository)?.verify_archive(
+                    name,
+                    release_version,
+                    &artifact,
+                )?;
+            }
+            return Ok(
+                json!({"operation":"verify","name":name,"version":release_version,
+                "verification":crate::store::Verification::Verified { checksum: artifact.checksum().into() }}),
+            );
         }
         let artifact = Artifact::open(&root.join(archive))?;
         let publisher = publisher(&root, cli.test_registry.as_deref(), true)?;
@@ -798,6 +854,13 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         Command::Release(args) => ("release", args),
         Command::Verify { .. } | Command::Actions { .. } => unreachable!(),
     };
+    if config.publication == Publication::Github
+        && archive_option(&root, args.archive.clone()).is_some()
+    {
+        return Err(Error::invalid(
+            "binary asset overrides are unsupported; use retained source-bound assets",
+        ));
+    }
     let values = |key: &str| std::env::var(key).ok();
     let branch = config.branch(&root, &values)?;
     let repository = Arc::new(Git::new(&root, &branch, &config.remote)?);
@@ -811,11 +874,38 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             "GitHub-only publication requires github-repository or a GitHub remote",
         ));
     }
-    let package = Arc::new(if github_only {
-        CargoPackage::for_github_release(&root, root.join(&config.manifest))?
+    let package: Arc<dyn PackageProject> = if github_only && !config.assets.is_empty() {
+        Arc::new(BinaryPackage::new(
+            &root,
+            &root.join(&config.manifest),
+            config
+                .package_command
+                .clone()
+                .ok_or_else(|| Error::invalid("package-command is required"))?,
+            config
+                .artifact_check_command
+                .clone()
+                .ok_or_else(|| Error::invalid("artifact-check-command is required"))?,
+            config.assets.clone(),
+        )?)
     } else {
-        CargoPackage::from_manifest(root.join(&config.manifest))?
-    });
+        if config.package_command.is_some() || config.artifact_check_command.is_some() {
+            return Err(Error::invalid("binary commands require nonempty assets"));
+        }
+        if github_only {
+            Arc::new(CargoPackage::for_github_release(
+                &root,
+                root.join(&config.manifest),
+            )?)
+        } else {
+            if !config.assets.is_empty() {
+                return Err(Error::invalid(
+                    "binary asset configuration requires publication = \"github\"",
+                ));
+            }
+            Arc::new(CargoPackage::from_manifest(root.join(&config.manifest))?)
+        }
+    };
     let directory = cli
         .artifact_directory
         .as_ref()
@@ -883,7 +973,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             None => crate::actions::GitHubArtifacts::new(id)?,
         };
         workflow.components.preserver = Arc::new(if github_only {
-            preserver.source_only()
+            if config.assets.is_empty() {
+                preserver.source_only()
+            } else {
+                preserver.binary_assets()
+            }
         } else {
             preserver
         });
@@ -975,6 +1069,35 @@ mod tests {
     use super::*;
     use crate::testing::GitProject;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn isolated_hosting_and_artifact_flags_cannot_accidentally_enable_production_publication()
+    -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root().to_str().unwrap();
+        for options in [
+            vec!["--test-host", "isolated-host"],
+            vec![
+                "--test-artifact-api",
+                "http://127.0.0.1:1",
+                "--github-artifact-id",
+                "123",
+            ],
+        ] {
+            let mut args = vec!["rcr", "--root", root];
+            args.extend(options);
+            args.push("release");
+            let cli = Cli::try_parse_from(args).unwrap();
+            let error = run_with(cli, &|_| {
+                panic!("isolated flags must fail before configuring publication")
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("isolated"));
+        }
+        assert!(!project.root().join("isolated-host").exists());
+        assert!(!project.root().join(".git/rcr").exists());
+        Ok(())
+    }
 
     #[test]
     fn repository_defaults_use_actions_metadata_and_respect_explicit_overrides() -> Result {

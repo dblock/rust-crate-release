@@ -186,7 +186,11 @@ impl ReleaseReceipt {
         }
         if let Some(artifact) = &self.artifact {
             let identity = self.release.as_ref().unwrap();
-            if artifact.filename != format!("{}-{}.crate", identity.name, identity.version)
+            if ![
+                format!("{}-{}.crate", identity.name, identity.version),
+                format!("{}-{}.assets.json", identity.name, identity.version),
+            ]
+            .contains(&artifact.filename)
                 || !checksum(&artifact.checksum)
                 || artifact.size == 0
             {
@@ -222,7 +226,12 @@ impl ReleaseReceipt {
         }
         artifact.verify()?;
         self.artifact = Some(ArtifactRecord {
-            filename: format!("{}-{}.crate", artifact.name(), artifact.version()),
+            filename: artifact
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::invalid("invalid retained artifact filename"))?
+                .into(),
             checksum: artifact.checksum().into(),
             size: fs::metadata(artifact.path())?.len(),
         });

@@ -85,6 +85,65 @@ impl ReleaseHost for DirectoryReleaseHost {
     }
 
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
+        if artifact.is_binary() {
+            if artifact.name() != release.name()
+                || artifact.version() != release.version()
+                || artifact.vcs_commit()?.as_deref() != Some(commit)
+            {
+                return Err(Error::invalid("local binary release identity conflicts"));
+            }
+            let directory = self.root.join(release.tag());
+            if fs::symlink_metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
+                return Err(Error::invalid(
+                    "local hosted release directory must not be a link",
+                ));
+            }
+            fs::create_dir_all(&directory)?;
+            let mut snapshots = artifact.asset_bytes()?;
+            snapshots.push((
+                "release.json".into(),
+                serde_json::to_vec(&serde_json::json!({
+                    "tag": release.tag(), "commit": commit, "notes": notes,
+                }))?,
+            ));
+            for (name, bytes) in &snapshots {
+                let path = directory.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if !metadata.is_file() || fs::read(&path)? != *bytes => {
+                        return Err(Error::invalid(
+                            "local binary hosted output conflicts; refusing to overwrite",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for (name, bytes) in snapshots {
+                let path = directory.join(&name);
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(&bytes)?;
+                        file.sync_all()?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let path = directory.join(name);
+                        if !fs::symlink_metadata(&path)?.is_file() || fs::read(path)? != bytes {
+                            return Err(Error::invalid(
+                                "local binary hosted output changed concurrently",
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.publications.fetch_add(1, Ordering::SeqCst);
+            return self.verify(release, commit, notes, artifact);
+        }
         if release.name() != artifact.name()
             || release.version() != artifact.version()
             || !matches!(commit.len(), 40 | 64)
@@ -126,6 +185,30 @@ impl ReleaseHost for DirectoryReleaseHost {
         atomic_write(&directory, &archive_path, &bytes)?;
         atomic_write(&directory, &metadata_path, &metadata)?;
         self.publications.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn verify(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
+        let directory = self.root.join(release.tag());
+        if !fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(Error::invalid(
+                "local hosted release directory must not be a link",
+            ));
+        }
+        let mut snapshots = artifact.asset_bytes()?;
+        snapshots.push((
+            "release.json".into(),
+            serde_json::to_vec(&serde_json::json!({
+                "tag": release.tag(), "commit": commit, "notes": notes,
+            }))?,
+        ));
+        for (name, bytes) in snapshots {
+            let path = directory.join(name);
+            if !fs::symlink_metadata(&path)?.is_file() || fs::read(path)? != bytes {
+                return Err(Error::invalid(
+                    "local hosted binary release verification failed",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -206,6 +289,11 @@ impl PackagePublisher for LocalRegistry {
         artifact: &Artifact,
         _provider: &dyn ExecutionProvider,
     ) -> Result<PublishOutcome> {
+        if artifact.is_binary() {
+            return Err(Error::invalid(
+                "binary assets cannot be published to a Cargo registry",
+            ));
+        }
         let bytes = artifact.validated_bytes()?;
         if let Some(existing) = self.lookup(artifact.name(), artifact.version())? {
             if existing.checksum != artifact.checksum() {
