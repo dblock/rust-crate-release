@@ -373,8 +373,17 @@ mod tests {
     }
 
     #[test]
-    fn composite_action_preserves_source_inputs_once_per_artifact() {
-        for name in ["Preserve Exact Release", "Retain Final Diagnostics"] {
+    fn composite_action_uses_engine_selected_recovery_paths_and_private_diagnostics() {
+        for (name, selector) in [
+            (
+                "Preserve Exact Release",
+                "${{ steps.prepare.outputs.preservation-paths }}",
+            ),
+            (
+                "Retain Final Diagnostics",
+                "${{ steps.paths.outputs.directory }}/*",
+            ),
+        ] {
             let step = composite_step(name);
             assert_eq!(
                 step["with"]["path"]
@@ -382,12 +391,9 @@ mod tests {
                     .unwrap()
                     .lines()
                     .map(str::trim)
-                    .filter(
-                        |path| *path == "${{ steps.paths.outputs.directory }}/source-inputs.json"
-                    )
-                    .count(),
-                1,
-                "{name} must preserve source inputs exactly once"
+                    .collect::<Vec<_>>(),
+                [selector],
+                "{name} must use the exact engine-selected files or private diagnostic directory"
             );
         }
     }

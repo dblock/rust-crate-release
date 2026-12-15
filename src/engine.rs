@@ -246,6 +246,11 @@ impl RegistryVerifier {
         artifact: &Artifact,
         publisher: &dyn PackagePublisher,
     ) -> Result<Verification> {
+        if artifact.is_binary() {
+            return Err(Error::invalid(
+                "binary assets require hosting verification, not a Cargo registry",
+            ));
+        }
         artifact.verify()?;
         if artifact.name() != name || artifact.version() != version {
             return Err(Error::invalid(
@@ -1129,14 +1134,19 @@ impl Step<Committed> for BuildStep {
         let components = &self.components;
         components.repository.assert_clean()?;
         let directory = components.store.directory();
-        if components.publisher.is_some() {
-            let path = directory.join(format!(
-                "{}-{}.crate",
-                data.release.name(),
-                data.release.version()
-            ));
+        if components.publisher.is_some() || components.package.builds_assets() {
+            let path = directory.join(
+                components
+                    .package
+                    .artifact_filename(data.release.name(), data.release.version()),
+            );
             let artifact = if let Some(override_path) = &data.capture.archive {
-                let provided = Artifact::open(override_path)?;
+                let provided = components.package.open_artifact(override_path)?;
+                if provided.is_binary() {
+                    return Err(Error::invalid(
+                        "binary asset overrides are unsupported; use retained source-bound assets",
+                    ));
+                }
                 assert_artifact(&data.release, &provided)?;
                 let bytes = provided.validated_bytes()?;
                 if path.exists() {
@@ -1152,9 +1162,9 @@ impl Step<Committed> for BuildStep {
                         .persist_noclobber(&path)
                         .map_err(|error| error.error)?;
                 }
-                Artifact::open(&path)?
+                components.package.open_artifact(&path)?
             } else if path.exists() {
-                Artifact::open(&path)?
+                components.package.open_artifact(&path)?
             } else {
                 if data.development {
                     return Err(Error::invalid(
@@ -1263,8 +1273,8 @@ impl Step<Preserved> for PublishStep {
     fn run(&self, input: Preserved, execution: &ExecutionContext) -> Result<Published> {
         let components = &self.components;
         let data = &input.0;
-        if components.publisher.is_some() {
-            assert_artifact(&data.release, data.archive()?)?;
+        if let Some(artifact) = &data.artifact {
+            assert_artifact(&data.release, artifact)?;
         }
         components.repository.assert_clean()?;
         if components
@@ -1306,6 +1316,11 @@ impl Step<Preserved> for PublishStep {
             Ok(())
         };
         if let Some(publisher) = &components.publisher {
+            if data.archive()?.is_binary() {
+                return Err(Error::invalid(
+                    "binary assets cannot be published to a Cargo registry",
+                ));
+            }
             publisher.publish_with_authentication(
                 data.archive()?,
                 components.execution.as_ref(),
@@ -1324,7 +1339,6 @@ impl Step<Preserved> for PublishStep {
         data.persist(components, Phase::Publish)?;
         Ok(Published(input.0))
     }
-
     fn outcome(&self, _: &Published) -> StepOutcome {
         if self.components.publisher.is_none() {
             StepOutcome::Skipped
@@ -1359,13 +1373,11 @@ operation!(
     [],
     |components, data, _execution| {
         if let Some(host) = &components.host {
-            if components.publisher.is_some() {
-                host.publish(
-                    &data.release,
-                    data.release_commit()?,
-                    &data.notes,
-                    data.archive()?,
-                )?;
+            if let Some(artifact) = &data.artifact {
+                host.publish(&data.release, data.release_commit()?, &data.notes, artifact)?;
+                if components.publisher.is_none() {
+                    host.verify(&data.release, data.release_commit()?, &data.notes, artifact)?;
+                }
             } else {
                 host.publish_source(&data.release, data.release_commit()?, &data.notes)?;
                 host.verify_source(&data.release, data.release_commit()?, &data.notes)?;
@@ -1516,9 +1528,15 @@ operation!(VerifyStep, Development, Completed, "verify", Complete, [mut], |compo
         if components.repository.remote_tag(data.release.tag())?.as_deref() != Some(data.release_commit()?) {
             return Err(Error::invalid("remote source release tag differs from released commit"));
         }
-        components.host.as_ref().ok_or_else(|| Error::invalid("GitHub-only release has no host"))?
-            .verify_source(&data.release, data.release_commit()?, &data.notes)?;
-        Verification::Hosted { commit: data.release_commit()?.into() }
+        let host = components.host.as_ref().ok_or_else(|| Error::invalid("GitHub-only release has no host"))?;
+        if let Some(artifact) = &data.artifact {
+            artifact.verify()?;
+            host.verify(&data.release, data.release_commit()?, &data.notes, artifact)?;
+            Verification::Verified { checksum: artifact.checksum().into() }
+        } else {
+            host.verify_source(&data.release, data.release_commit()?, &data.notes)?;
+            Verification::Hosted { commit: data.release_commit()?.into() }
+        }
     };
     data.persist(components, Phase::Verify)?;
     let status = match data.verification {

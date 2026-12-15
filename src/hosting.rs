@@ -25,6 +25,12 @@ pub trait ReleaseHost: Send + Sync {
     fn verify_source(&self, _: &Release, _: &str, _: &str) -> Result {
         Err(Error::invalid("host does not verify source-only releases"))
     }
+
+    fn verify(&self, _: &Release, _: &str, _: &str, _: &Artifact) -> Result {
+        Err(Error::invalid(
+            "this release host does not support independent verification",
+        ))
+    }
 }
 
 /// The public GitHub REST API, with credentials acquired only during publication.
@@ -488,6 +494,9 @@ impl ReleaseHost for GitHubReleaseHost {
     }
 
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
+        if artifact.is_binary() {
+            return self.publish_binary(release, commit, notes, artifact);
+        }
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             return Err(Error::invalid(
@@ -538,6 +547,113 @@ impl ReleaseHost for GitHubReleaseHost {
             ));
         }
         Ok(())
+    }
+    fn verify(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
+        let bytes = self.validate_binary(release, commit, artifact)?;
+        let token = self.token()?;
+        let hosted = self
+            .lookup(release, &token)?
+            .ok_or_else(|| Error::invalid("GitHub binary release is missing"))?;
+        if !hosted.matches(release, commit, notes) {
+            return Err(Error::invalid(
+                "GitHub binary release metadata conflicts with retained identity",
+            ));
+        }
+        let assets = self.assets(hosted.id, &token)?;
+        for (name, bytes) in bytes {
+            let asset = canonical_asset(&assets, &name)?
+                .ok_or_else(|| Error::invalid("GitHub binary release asset is missing"))?;
+            if !self.asset_matches(asset, &checksum(&bytes), bytes.len() as u64, &token)? {
+                return Err(Error::invalid(
+                    "GitHub binary release asset differs from retained bytes",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GitHubReleaseHost {
+    /// Read-only verification against an explicit released inventory, not current HEAD.
+    pub fn verify_archive(
+        &self,
+        name: &str,
+        version: &semver::Version,
+        artifact: &Artifact,
+    ) -> Result {
+        let commit = artifact
+            .vcs_commit()?
+            .ok_or_else(|| Error::invalid("missing binary source commit"))?;
+        let release = Release::new(
+            name,
+            version.clone(),
+            version.clone(),
+            &commit,
+            "2000/01/01",
+        )?;
+        let hosted = self
+            .lookup(&release, &self.token()?)?
+            .ok_or_else(|| Error::invalid("GitHub binary release is missing"))?;
+        self.verify(
+            &release,
+            &commit,
+            hosted.body.as_deref().unwrap_or_default(),
+            artifact,
+        )
+    }
+
+    fn validate_binary(
+        &self,
+        release: &Release,
+        commit: &str,
+        artifact: &Artifact,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        if !artifact.is_binary()
+            || artifact.name() != release.name()
+            || artifact.version() != release.version()
+            || artifact.vcs_commit()?.as_deref() != Some(commit)
+        {
+            return Err(Error::invalid(
+                "binary release assets differ from prepared source identity",
+            ));
+        }
+        artifact.asset_bytes()
+    }
+
+    fn publish_binary(
+        &self,
+        release: &Release,
+        commit: &str,
+        notes: &str,
+        artifact: &Artifact,
+    ) -> Result {
+        let snapshots = self.validate_binary(release, commit, artifact)?;
+        let token = self.token()?;
+        let hosted = match self.lookup(release, &token)? {
+            Some(hosted) => hosted,
+            None => self.create(release, commit, notes, &token)?,
+        };
+        if !hosted.matches(release, commit, notes) {
+            return Err(Error::invalid(
+                "existing GitHub binary release conflicts with retained identity",
+            ));
+        }
+        let assets = self.assets(hosted.id, &token)?;
+        for (name, bytes) in &snapshots {
+            if let Some(existing) = canonical_asset(&assets, name)?
+                && !self.asset_matches(existing, &checksum(bytes), bytes.len() as u64, &token)?
+            {
+                return Err(Error::invalid(
+                    "existing GitHub binary asset conflicts; refusing to overwrite",
+                ));
+            }
+        }
+        for (name, bytes) in snapshots {
+            if canonical_asset(&assets, &name)?.is_none() {
+                self.upload(hosted.id, &name, bytes, &token)?;
+            }
+        }
+        self.verify(release, commit, notes, artifact)
     }
 }
 
@@ -1039,6 +1155,97 @@ mod tests {
         )
         .unwrap();
         (project, artifact, release, "b".repeat(40))
+    }
+
+    fn binary_fixture() -> (tempfile::TempDir, Artifact, Release, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let commit = "b".repeat(40);
+        let release = Release::new(
+            "product",
+            semver::Version::new(0, 1, 0),
+            semver::Version::new(0, 1, 0),
+            "a".repeat(40),
+            "2026/12/15",
+        )
+        .unwrap();
+        let assets = [
+            ("installer.tar.gz", b"retained binary archive".as_slice()),
+            ("SHA256SUMS", b"project supplied checksums".as_slice()),
+        ];
+        let records: Vec<_> = assets
+            .iter()
+            .map(|(name, bytes)| {
+                std::fs::write(directory.path().join(name), bytes).unwrap();
+                json!({"filename":name,"size":bytes.len(),"checksum":checksum(bytes)})
+            })
+            .collect();
+        let path = directory.path().join("product-0.1.0.assets.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "name":"product","version":"0.1.0","commit":commit,"assets":records,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let artifact = Artifact::open_assets(&path).unwrap();
+        (directory, artifact, release, commit)
+    }
+
+    #[test]
+    fn binary_assets_reconcile_partial_uploads_without_replacing_published_bytes() {
+        let (_directory, artifact, release, commit) = binary_fixture();
+        let server = Server::new();
+        server.edit(|state| state.lose_upload_response = true);
+        let host = server.host();
+        assert!(host.publish(&release, &commit, NOTES, &artifact).is_err());
+        server.edit(|state| {
+            assert_eq!(state.assets.len(), 1);
+            assert_eq!(state.mutations.len(), 2);
+        });
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        host.verify_archive("product", release.version(), &artifact)
+            .unwrap();
+        server.edit(|state| {
+            assert_eq!(state.assets.len(), 3);
+            assert_eq!(state.mutations.len(), 4);
+            for (name, bytes) in artifact.asset_bytes().unwrap() {
+                let asset = state
+                    .assets
+                    .iter()
+                    .find(|asset| asset["name"] == name)
+                    .unwrap();
+                assert_eq!(state.payloads[&asset["id"].as_u64().unwrap()], bytes);
+            }
+        });
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 4);
+            state.assets[0]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        });
+        assert!(host.publish(&release, &commit, NOTES, &artifact).is_err());
+        assert!(host.verify(&release, &commit, NOTES, &artifact).is_err());
+        server.edit(|state| assert_eq!(state.mutations.len(), 4));
+    }
+
+    #[test]
+    fn binary_asset_tampering_and_source_or_host_identity_conflicts_fail_closed() {
+        let (directory, artifact, release, commit) = binary_fixture();
+        let server = Server::new();
+        let host = server.host();
+        assert!(
+            host.publish(&release, &"c".repeat(40), NOTES, &artifact)
+                .is_err()
+        );
+        server.edit(|state| assert_eq!(state.requests, 0));
+        server.edit(|state| state.release = Some(release_json(&release, &"c".repeat(40), NOTES)));
+        assert!(host.publish(&release, &commit, NOTES, &artifact).is_err());
+        server.edit(|state| assert!(state.mutations.is_empty()));
+        std::fs::write(directory.path().join("installer.tar.gz"), b"changed").unwrap();
+        assert!(artifact.verify().is_err());
+        let requests = server.edit(|state| state.requests);
+        assert!(host.publish(&release, &commit, NOTES, &artifact).is_err());
+        server.edit(|state| assert_eq!(state.requests, requests));
     }
 
     #[test]

@@ -151,11 +151,41 @@ pub(crate) fn run(
     for name in ["archive", "checksum"] {
         output(name, completed[name].as_str().unwrap_or(""))?;
     }
-    output(
-        "bundle",
-        completed["bundle"]
-            .as_str()
-            .ok_or_else(|| Error::invalid("missing recovery bundle"))?,
+    let bundle = completed["bundle"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("missing recovery bundle"))?;
+    output("bundle", bundle)?;
+    let directory = Path::new(bundle).parent().unwrap();
+    let mut paths: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
+        let artifact = if archive.ends_with(".assets.json") {
+            Artifact::open_assets(Path::new(archive))?
+        } else {
+            Artifact::open(Path::new(archive))?
+        };
+        artifact
+            .asset_bytes()?
+            .into_iter()
+            .map(|(name, _)| directory.join(name).to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    paths.extend([
+        bundle.to_owned(),
+        directory
+            .join("source-inputs.json")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    if paths.iter().any(|path| path.contains(['\r', '\n'])) {
+        return Err(Error::invalid("invalid preservation path"));
+    }
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(environment("GITHUB_OUTPUT")?)?,
+        "preservation-paths<<RCR_PRESERVED_PATHS\n{}\nRCR_PRESERVED_PATHS",
+        paths.join("\n")
     )?;
     output(
         "verification",
@@ -218,6 +248,7 @@ pub struct GitHubArtifacts {
     client: Client,
     test_server: bool,
     source_only: bool,
+    binary_assets: bool,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +287,14 @@ impl GitHubArtifacts {
     /// Preserves the source bundle and explicit inputs without expecting a Cargo archive.
     pub fn source_only(mut self) -> Self {
         self.source_only = true;
+        self.binary_assets = false;
+        self
+    }
+
+    /// Preserves a binary asset inventory and every source-bound retained asset.
+    pub fn binary_assets(mut self) -> Self {
+        self.source_only = false;
+        self.binary_assets = true;
         self
     }
 
@@ -292,6 +331,7 @@ impl GitHubArtifacts {
             api,
             test_server,
             source_only: false,
+            binary_assets: false,
             client: builder
                 .build()
                 .map_err(|_| Error::invalid("artifact HTTP client failed"))?,
@@ -482,9 +522,22 @@ impl ArtifactPreserver for GitHubArtifacts {
         let archive = if self.source_only {
             None
         } else {
-            let name = format!("{}-{}.crate", release.name(), release.version());
+            let name = format!(
+                "{}-{}.{}",
+                release.name(),
+                release.version(),
+                if self.binary_assets {
+                    "assets.json"
+                } else {
+                    "crate"
+                }
+            );
             regular_bytes(&directory.join(&name))?;
-            let archive = Artifact::open(&directory.join(name))?;
+            let archive = if self.binary_assets {
+                Artifact::open_assets(&directory.join(name))?
+            } else {
+                Artifact::open(&directory.join(name))?
+            };
             if archive.name() != release.name() || archive.version() != release.version() {
                 return Err(Error::invalid(
                     "preserved archive differs from release identity",
@@ -525,6 +578,17 @@ impl ArtifactPreserver for GitHubArtifacts {
                 directory,
                 &[format!("{stem}.bundle"), "source-inputs.json".into()],
             )?;
+        } else if self.binary_assets {
+            let mut required = vec![format!("{stem}.bundle"), "source-inputs.json".into()];
+            required.extend(
+                archive
+                    .as_ref()
+                    .unwrap()
+                    .asset_bytes()?
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+            verify_snapshot_files(&bytes, directory, &required)?;
         } else {
             verify_snapshot(&bytes, directory, &stem)?;
         }

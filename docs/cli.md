@@ -114,13 +114,36 @@ manifest = "crates/widget/Cargo.toml"
 
 The manifest selects one package with an explicit version, including a `publish = false` member of a virtual workspace. The entire workspace must be inside the Git checkout. Commit the workspace `Cargo.lock`. Version edits keep the selected package, lockfile, and version-qualified workspace/member path references synchronized. Simple full versions with optional `=`, `^`, or `~` prefixes are supported; complex requirements fail before manifest/lock edits. Workspace-inherited versions and coordinated multi-package releases remain unsupported.
 
-Use the existing `rcr prepare` and `rcr release` commands, or the supplied reusable workflow with its existing `config` input. Validation, version/changelog preparation, Git commits/tags, GitHub Release creation, and optional next development retain their existing settings and safety checks. Hosting is required; set `github-repository = "acme/widget"` if it cannot be discovered. No Cargo archive is built, checked, authenticated, uploaded, or verified against a registry. No product asset is uploaded; GitHub's automatic source archives are unaffected.
+Use the existing `rcr prepare` and `rcr release` commands, or the supplied reusable workflow with its existing `config` input. Validation, version/changelog preparation, Git commits/tags, GitHub Release creation, and optional next development retain their existing settings and safety checks. Hosting is required; set `github-repository = "acme/widget"` if it cannot be discovered. No Cargo archive is built, checked, authenticated, uploaded, or verified against a registry. Without asset configuration, no product asset is uploaded; GitHub's automatic source archives are unaffected.
 
 The engine retains a real Git recovery bundle and explicit source inputs. Actions independently verifies the uploaded bundle/input bytes and run/attempt before pushing. The JSON result has null `archive`/`checksum` and an explicit `bundle` path. Final verification reads GitHub metadata and the remote tag against the captured release commit, not the advanced manifest or HEAD, and reports `{"status":"hosted","commit":"..."}`.
 
 Authenticate GitHub and Git push access only. No Cargo token or OIDC exchange is used. The existing reusable workflow still declares `id-token: write` for its registry mode; callers must retain that declaration when using it. A custom job using the composite action can omit that permission for GitHub-only releases. Manual/default-branch, hosted-runner, release-environment, and serialized-execution requirements are unchanged.
 
-`github-release = false`, publish commands, and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
+`github-release = false`, publish commands, and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Without asset configuration, standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
+
+### GitHub-Only Binary Releases
+
+Optionally add project-owned packaging, checking, and asset selection to a GitHub-only release:
+
+```toml
+publication = "github"
+manifest = "crates/widget/Cargo.toml"
+package-command = ["cargo", "xtask", "package"]
+artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
+assets = ["target/package/installer.tar.gz", "target/package/SHA256SUMS"]
+validation = [["cargo", "test", "--locked", "--workspace"]]
+```
+
+These are trusted project commands, not built-in packaging conventions: the example assumes your `xtask artifact-check` accepts `--package-dir`. Both commands run from the repository root. Packaging runs only after the prepared release commit. Each repository-relative glob must match at least one regular file; symbolic links, duplicate basenames, and recovery-file collisions are rejected. Files are copied unchanged into private retained storage, alongside a `<name>-<version>.assets.json` inventory binding the product/version, prepared source commit, filenames, sizes, and SHA-256 digests. The inventory is itself a release asset; archives and installer formats remain entirely project-owned.
+
+The checker must exercise those retained files, not rebuild them or silently use the original output directory. `{artifact-directory}` in command arguments expands to retained storage; `RCR_ASSET_DIRECTORY` also supplies that absolute path. `{release-version}` and `{release-commit}` supply the captured artifact identity, also available as `RCR_RELEASE_VERSION` and `RCR_RELEASE_COMMIT`. Checkers must use this released identity rather than the advanced development manifest when comparing versions. Packaging receives captured `SOURCE_DATE_EPOCH`. Verification runs before tagging and again when reusing retained assets, and detects any checked-file mutation. Commands must not leave source changes. Binary `--archive` overrides are unsupported; retries use retained inventories and explicit captured source inputs.
+
+Use the existing `prepare`, `release`, and Actions entry points. GitHub publication requires the same independently downloaded, run/attempt-bound durable recovery artifact, now including every selected asset and its inventory. No registry authentication hooks run. The engine atomically pushes the release commit/tag, publishes only missing matching GitHub assets, independently verifies them, then prepares the optional next development version. An existing asset or hosted source/notes conflict stops rather than replacing published content; after an ambiguous upload, explicitly retry only after reconciliation. No automatic upload retries occur.
+
+One product is versioned, not the whole workspace. Its explicit manifest version and local Cargo.lock identity/dependency references are updated together with version-qualified path references to that product in workspace member manifests, target-specific dependency tables, and `[workspace.dependencies]`. Simple full-version requirements with optional `=`, `^`, or `~` are supported; complex requirements and inherited package versions fail closed.
+
+For read-only historical checks, use `rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json` with `publication = "github"` and `github-repository` configured. Keep the inventory beside its assets. This checks released GitHub bytes and source identity without discovering the current manifest or advancing HEAD.
 
 ## Project Runners
 

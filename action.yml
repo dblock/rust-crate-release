@@ -1,5 +1,5 @@
 name: Rust Crate Release
-description: Validate, preserve, publish, and reconcile an exact Cargo release archive
+description: Validate, preserve, publish, and reconcile exact Rust release assets
 author: dblock
 branding:
   icon: package
@@ -46,13 +46,13 @@ inputs:
     default: ''
 outputs:
   name:
-    description: Released crate name
+    description: Released product name
     value: ${{ steps.release.outputs.name }}
   version:
     description: Released crate version
     value: ${{ steps.release.outputs.version }}
   archive:
-    description: Retained exact crate archive
+    description: Retained exact crate archive or binary asset inventory
     value: ${{ steps.release.outputs.archive }}
   checksum:
     description: Released archive SHA-256
@@ -119,12 +119,7 @@ runs:
         include-hidden-files: true
         if-no-files-found: error
         compression-level: 0
-        path: |
-          ${{ steps.prepare.outputs.archive }}
-          ${{ steps.prepare.outputs.bundle }}
-          ${{ steps.paths.outputs.directory }}/source-inputs.json
-          ${{ steps.paths.outputs.directory }}/release.json
-          ${{ steps.paths.outputs.directory }}/execution.json
+        path: ${{ steps.prepare.outputs.preservation-paths }}
     - name: Verify Preservation and Run Release
       id: release
       shell: bash
@@ -150,11 +145,7 @@ runs:
         include-hidden-files: true
         if-no-files-found: warn
         path: |
-          ${{ steps.paths.outputs.directory }}/*.crate
-          ${{ steps.paths.outputs.directory }}/*.bundle
-          ${{ steps.paths.outputs.directory }}/source-inputs.json
-          ${{ steps.paths.outputs.directory }}/release.json
-          ${{ steps.paths.outputs.directory }}/execution.json
+          ${{ steps.paths.outputs.directory }}/*
     - name: Notify Release Result
       if: always()
       shell: bash

@@ -97,6 +97,8 @@ pub fn check(binary: &Path) -> Result {
         ("Unknown Changelogs", check_unknown_changelog),
         ("GitHub-Only Lifecycle", check_github),
         ("GitHub-Only Actions", check_github_actions),
+        ("GitHub-Only Binary Workspace", check_binary),
+        ("GitHub-Only Binary Actions", check_binary_actions),
     ];
     #[cfg(unix)]
     {
@@ -106,6 +108,275 @@ pub fn check(binary: &Path) -> Result {
     }
     #[cfg(not(unix))]
     run_scenarios(&checks, |check| check(binary))
+}
+
+fn binary_project() -> Result<GitProject> {
+    let fixture = GitProject::new(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"product\", \"xtask\"]\nresolver = \"3\"\n[workspace.dependencies]\nproduct = { path = \"product\", version = \"=0.1.0\" }\n",
+        ),
+        (
+            "product/Cargo.toml",
+            "[package]\nname = \"product\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+        ),
+        (
+            "product/src/lib.rs",
+            "pub fn version() -> &'static str { env!(\"CARGO_PKG_VERSION\") }\n",
+        ),
+        (
+            "product/src/main.rs",
+            "fn main() { println!(\"{}\", product::version()); }\n",
+        ),
+        (
+            "xtask/Cargo.toml",
+            "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n[dependencies]\nproduct.workspace = true\nsha2 = \"0.11.1\"\n",
+        ),
+        (
+            "xtask/src/main.rs",
+            r#"use std::{env,fs,path::PathBuf,process::Command};
+use sha2::{Digest,Sha256};
+fn checksum(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() }
+fn main() {
+    match env::args().nth(1).unwrap().as_str() {
+        "package" => {
+            assert_eq!(env::var("RCR_RELEASE_VERSION").unwrap(), product::version());
+            assert!(Command::new("cargo").args(["build","--locked","--offline","--package","product"]).status().unwrap().success());
+            fs::create_dir_all("target/package").unwrap();
+            let exe = format!("product{}", env::consts::EXE_SUFFIX);
+            fs::copy(PathBuf::from("target/debug").join(&exe), PathBuf::from("target/package").join("installer.bin")).unwrap();
+            assert!(Command::new("tar").args(["-czf","target/package/installer.tar.gz","-C","target/package","installer.bin"]).status().unwrap().success());
+            let bytes = fs::read("target/package/installer.tar.gz").unwrap();
+            fs::write("target/package/SHA256SUMS", format!("{}  installer.tar.gz\n", checksum(&bytes))).unwrap();
+        }
+        "check" => {
+            assert!(env::var_os("RCR_FIXTURE_FAIL_CHECK").is_none(), "expected retained checker failure");
+            let directory = PathBuf::from(env::var("RCR_ASSET_DIRECTORY").unwrap());
+            assert_eq!(PathBuf::from(env::args().nth(2).unwrap()), directory);
+            let bytes = fs::read(directory.join("installer.tar.gz")).unwrap();
+            let sums = fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+            assert_eq!(sums, format!("{}  installer.tar.gz\n", checksum(&bytes)));
+            let extracted = directory.join("fixture-unpack");
+            fs::create_dir(&extracted).unwrap();
+            assert!(Command::new("tar").arg("-xzf").arg(directory.join("installer.tar.gz")).arg("-C").arg(&extracted).status().unwrap().success());
+            let executable = extracted.join(format!("check-installer{}", env::consts::EXE_SUFFIX));
+            fs::rename(extracted.join("installer.bin"), &executable).unwrap();
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap(); }
+            let output = Command::new(&executable).output().unwrap();
+            fs::remove_dir_all(extracted).unwrap();
+            assert!(output.status.success());
+            let version = env::var("RCR_RELEASE_VERSION").unwrap();
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), version);
+            assert_eq!(env::args().nth(3).unwrap(), version);
+        }
+        _ => panic!("unknown fixture operation"),
+    }
+}
+"#,
+        ),
+        (".gitignore", "/target/\n"),
+        (
+            "CHANGELOG.md",
+            "# Changelog\n\n## [Unreleased]\n\n- Initial binary release.\n",
+        ),
+        (
+            "rcr.toml",
+            "publication = \"github\"\nmanifest = \"product/Cargo.toml\"\npackage-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"package\"]\nartifact-check-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"check\", \"{artifact-directory}\", \"{release-version}\"]\nassets = [\"target/package/installer.tar.gz\", \"target/package/SHA256SUMS\"]\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
+        ),
+    ])?;
+    let generated = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(fixture.root())
+        .output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    commit(fixture.root())?;
+    Ok(fixture)
+}
+
+fn binary_command(binary: &Path, fixture: &GitProject) -> Command {
+    let mut command = process(binary, fixture.root());
+    command
+        .arg("--test-host")
+        .arg(fixture.temporary_directory().join("hosting"))
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_SERVER_URL", "https://github.com")
+        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+        .env("GITHUB_REF", "refs/heads/master")
+        .env("GITHUB_REPOSITORY", "fixture/project")
+        .env("GITHUB_RUN_ID", "42")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            "fixture/project/.github/workflows/release.yml@refs/heads/master",
+        )
+        .env("RUNNER_ENVIRONMENT", "github-hosted")
+        .env("RCR_DEFAULT_BRANCH", "master")
+        .env_remove("CARGO_REGISTRY_TOKEN")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+    command
+}
+
+fn check_binary_actions(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = binary_command(binary, &fixture);
+        command.env("GITHUB_OUTPUT", &outputs);
+        command
+    };
+    success(action().args(["actions", "guard"]).output()?)?;
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+        prepared["archive"].as_str().unwrap(),
+    ))?;
+    let directory = artifact.path().parent().unwrap();
+    let mut files = artifact.asset_bytes()?;
+    for name in ["product-0.1.0.bundle", "source-inputs.json"] {
+        files.push((name.into(), fs::read(directory.join(name))?));
+    }
+    let text = fs::read_to_string(&outputs)?;
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == directory.join("source-inputs.json").to_string_lossy())
+            .count(),
+        1
+    );
+    for (name, _) in &files {
+        assert!(
+            text.contains(directory.join(name).to_str().unwrap()),
+            "{text}"
+        );
+    }
+    let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+    let completed = success(
+        action()
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"])
+            .output()?,
+    )?;
+    assert_eq!(completed["verification"]["status"], "verified");
+    let hosted = fixture.temporary_directory().join("hosting/v0.1.0");
+    for (name, bytes) in artifact.asset_bytes()? {
+        assert_eq!(fs::read(hosted.join(name))?, bytes);
+    }
+    Git::new(fixture.root(), "master", "origin")?.assert_clean()?;
+    Ok(())
+}
+
+fn check_binary(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let host = fixture.temporary_directory().join("hosting");
+    let inputs = fixture.root().join(".git/rcr/source-inputs.json");
+    let binary_process = || binary_command(binary, &fixture);
+    let failed = binary_process()
+        .args(["prepare", "--save-inputs"])
+        .arg(&inputs)
+        .env("RCR_FIXTURE_FAIL_CHECK", "true")
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("expected retained checker failure"));
+    let repository = Git::new(fixture.root(), "master", "origin")?;
+    assert!(repository.local_tag("v0.1.0")?.is_none());
+    assert!(repository.remote_tag("v0.1.0")?.is_none());
+    assert!(!host.join("v0.1.0").exists());
+    let prepared = success(
+        binary_process()
+            .args(["prepare", "--inputs"])
+            .arg(&inputs)
+            .output()?,
+    )?;
+    let archive = prepared["archive"].as_str().unwrap();
+    assert!(archive.ends_with(".assets.json"));
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(archive))?;
+    assert_eq!(
+        artifact.vcs_commit()?.as_deref(),
+        prepared["commit"].as_str()
+    );
+    assert!(!host.join("v0.1.0").exists());
+    let directory = Path::new(archive).parent().unwrap();
+    let mut files = artifact.asset_bytes()?;
+    for name in ["product-0.1.0.bundle", "source-inputs.json"] {
+        files.push((name.into(), fs::read(directory.join(name))?));
+    }
+    let snapshot = artifacts::zip_files(&files)?;
+    let server = artifacts::Server::new(snapshot.clone())?;
+    let release = || {
+        let mut command = binary_process();
+        command
+            .arg("--github-artifact-id")
+            .arg("123")
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .args(["release", "--inputs"])
+            .arg(&inputs);
+        command
+    };
+    let mut changed = files.clone();
+    changed[0].1[0] ^= 1;
+    let changed = artifacts::zip_files(&changed)?;
+    *server.bytes.lock().unwrap() = changed.clone();
+    server.metadata.lock().unwrap()["size_in_bytes"] = changed.len().into();
+    let failure = release().output()?;
+    assert!(!failure.status.success());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr)
+            .contains("preserved artifact file differs from retained bytes")
+    );
+    assert!(repository.remote_tag("v0.1.0")?.is_none());
+    assert!(!host.join("v0.1.0").exists());
+    *server.bytes.lock().unwrap() = snapshot.clone();
+    server.metadata.lock().unwrap()["size_in_bytes"] = snapshot.len().into();
+    let released = success(release().output()?)?;
+    assert_eq!(released["verification"]["status"], "verified");
+    for (name, bytes) in artifact.asset_bytes()? {
+        assert_eq!(fs::read(host.join("v0.1.0").join(name))?, bytes);
+    }
+    let manifest = fs::read_to_string(fixture.root().join("product/Cargo.toml"))?;
+    assert!(manifest.contains("version = \"0.1.1\""));
+    let workspace = fs::read_to_string(fixture.root().join("Cargo.toml"))?;
+    assert!(workspace.contains("version = \"=0.1.1\""));
+    assert!(fs::read_to_string(fixture.root().join("Cargo.lock"))?.contains("version = \"0.1.1\""));
+    repository.assert_clean()?;
+    let head = repository.inspect()?.head;
+    success(release().output()?)?;
+    assert_eq!(repository.inspect()?.head, head);
+    let verified = success(
+        process(binary, fixture.root())
+            .arg("--test-host")
+            .arg(&host)
+            .args([
+                "verify",
+                "--name",
+                "product",
+                "--release-version",
+                "0.1.0",
+                "--archive",
+                archive,
+            ])
+            .output()?,
+    )?;
+    assert_eq!(verified["verification"]["status"], "verified");
+    fs::write(
+        host.join("v0.1.0/installer.tar.gz"),
+        "conflicting published bytes",
+    )?;
+    let conflict = release().output()?;
+    assert!(!conflict.status.success());
+    assert_eq!(
+        fs::read(host.join("v0.1.0/installer.tar.gz"))?,
+        b"conflicting published bytes"
+    );
+    repository.assert_clean()?;
+    Ok(())
 }
 
 fn run_scenarios<T: Sync + RefUnwindSafe>(
@@ -848,6 +1119,18 @@ fn check_action(binary: &Path) -> Result {
     git.assert_clean()?;
     let prepared = success(action_process().args(["actions", "prepare"]).output()?)?;
     let directory = fixture.root().join(".git/rcr");
+    let paths = fs::read_to_string(&output_path)?;
+    let source_inputs = Path::new(prepared["archive"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .join("source-inputs.json");
+    assert_eq!(
+        paths
+            .lines()
+            .filter(|line| *line == source_inputs.to_string_lossy())
+            .count(),
+        1
+    );
     let files = [
         "release-fixture-0.1.0.crate",
         "release-fixture-0.1.0.bundle",
