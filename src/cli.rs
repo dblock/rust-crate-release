@@ -28,7 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "rcr", version, about = "Release an exact Rust crate archive")]
+#[command(
+    name = "rcr",
+    version,
+    about = "Release Cargo source or an exact crate archive"
+)]
 pub struct Cli {
     #[arg(long, global = true, default_value = ".")]
     pub root: PathBuf,
@@ -40,13 +44,13 @@ pub struct Cli {
     #[arg(long, global = true, hide = true)]
     pub github_artifact_id: Option<u64>,
     /// Explicit loopback artifact API; requires the isolated publication adapter.
-    #[arg(long, global = true, hide = true, requires = "test_registry")]
+    #[arg(long, global = true, hide = true)]
     pub test_artifact_api: Option<String>,
     /// Explicit isolated publication adapter; never auto-selected.
     #[arg(long, global = true, hide = true)]
     pub test_registry: Option<PathBuf>,
     /// Explicit isolated hosting adapter; requires isolated publication.
-    #[arg(long, global = true, hide = true, requires = "test_registry")]
+    #[arg(long, global = true, hide = true)]
     pub test_host: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
@@ -100,6 +104,14 @@ pub enum Mode {
     Semantic,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Publication {
+    #[default]
+    Registry,
+    Github,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChangelogFormat {
@@ -113,6 +125,7 @@ pub enum ChangelogFormat {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Configuration {
+    pub publication: Publication,
     pub prepare_command: Option<Vec<String>>,
     pub publish_command: Option<Vec<String>>,
     pub bump_command: Option<Vec<String>>,
@@ -142,6 +155,7 @@ pub struct Configuration {
 impl Default for Configuration {
     fn default() -> Self {
         Self {
+            publication: Publication::Registry,
             prepare_command: None,
             publish_command: None,
             bump_command: None,
@@ -227,6 +241,13 @@ impl Configuration {
             }
             Err(error) => return Err(error.into()),
         };
+        if config.publication == Publication::Github
+            && (!config.github_release || config.publish_command.is_some())
+        {
+            return Err(Error::invalid(
+                "GitHub-only publication requires hosting and forbids publish-command",
+            ));
+        }
         if config.validation.is_empty()
             || config
                 .validation
@@ -740,12 +761,26 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     }
     let root = dunce::canonicalize(&cli.root)?;
     let config = Configuration::load(&root, cli.config.as_deref())?;
+    let github_only = config.publication == Publication::Github;
+    if cli.test_registry.is_none()
+        && (cli.test_host.is_some() && !github_only
+            || cli.test_artifact_api.is_some() && (!github_only || cli.test_host.is_none()))
+    {
+        return Err(Error::invalid(
+            "isolated hosting requires isolated publication",
+        ));
+    }
     if let Command::Verify {
         name,
         release_version,
         archive,
     } = &cli.command
     {
+        if github_only {
+            return Err(Error::invalid(
+                "verify --archive is registry-only; GitHub releases are verified during release",
+            ));
+        }
         let artifact = Artifact::open(&root.join(archive))?;
         let publisher = publisher(&root, cli.test_registry.as_deref(), true)?;
         let verification = config.verifier()?.verify_archive(
@@ -766,12 +801,21 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     let values = |key: &str| std::env::var(key).ok();
     let branch = config.branch(&root, &values)?;
     let repository = Arc::new(Git::new(&root, &branch, &config.remote)?);
-    let hosting_repository = if cli.test_registry.is_none() {
+    let hosting_repository = if cli.test_registry.is_none() && cli.test_host.is_none() {
         config.hosting_repository(&root, &values)?
     } else {
         None
     };
-    let package = Arc::new(CargoPackage::from_manifest(root.join(&config.manifest))?);
+    if github_only && cli.test_host.is_none() && hosting_repository.is_none() {
+        return Err(Error::invalid(
+            "GitHub-only publication requires github-repository or a GitHub remote",
+        ));
+    }
+    let package = Arc::new(if github_only {
+        CargoPackage::for_github_release(&root, root.join(&config.manifest))?
+    } else {
+        CargoPackage::from_manifest(root.join(&config.manifest))?
+    });
     let directory = cli
         .artifact_directory
         .as_ref()
@@ -779,12 +823,17 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         .map(|path| root.join(path))
         .map(Ok)
         .unwrap_or_else(|| repository.artifact_directory())?;
-    let mut workflow = ReleaseWorkflow::new(
-        repository.clone(),
-        package,
-        publisher(&root, cli.test_registry.as_deref(), false)?,
-        Arc::new(DirectoryReleaseStore::new(directory)?),
-    );
+    let store = Arc::new(DirectoryReleaseStore::new(directory)?);
+    let mut workflow = if github_only {
+        ReleaseWorkflow::github(repository.clone(), package, store)
+    } else {
+        ReleaseWorkflow::new(
+            repository.clone(),
+            package,
+            publisher(&root, cli.test_registry.as_deref(), false)?,
+            store,
+        )
+    };
     if matches!(config.workflow, Mode::Semantic) {
         workflow = workflow.semantic(Arc::new(GitHistory::new((*repository).clone())));
     }
@@ -829,9 +878,14 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     workflow.components.verifier = Arc::new(verifier);
     workflow.components.execution = Arc::from(execution_provider(&branch));
     if let Some(id) = cli.github_artifact_id {
-        workflow.components.preserver = Arc::new(match cli.test_artifact_api {
+        let preserver = match cli.test_artifact_api {
             Some(endpoint) => crate::actions::GitHubArtifacts::for_test_server(id, &endpoint)?,
             None => crate::actions::GitHubArtifacts::new(id)?,
+        };
+        workflow.components.preserver = Arc::new(if github_only {
+            preserver.source_only()
+        } else {
+            preserver
         });
     }
     if let Some(repository) = hosting_repository {
@@ -860,11 +914,14 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         config.publish_command
     };
     if let Some(argv) = phase_command("RCR_PUBLISH_COMMAND", configured_publisher)? {
-        workflow.components.publisher = Arc::new(CommandPublisher {
-            root: root.clone(),
-            argv,
-            inner: workflow.components.publisher.clone(),
-        });
+        workflow.components.publisher =
+            Some(Arc::new(CommandPublisher {
+                root: root.clone(),
+                argv,
+                inner: workflow.components.publisher.clone().ok_or_else(|| {
+                    Error::invalid("GitHub-only publication forbids publish-command")
+                })?,
+            }));
     }
     if operation == "release" && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         workflow
@@ -896,10 +953,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     macro_rules! result {
         ($output:expr) => {{
             let output = $output?;
-            let archive = output.artifact().ok_or_else(|| Error::invalid("release produced no archive"))?;
+            let archive = output.artifact();
             Ok(json!({
                 "operation":operation,"name":output.release().name(),"version":output.release().version(),
-                "commit":output.commit(),"archive":archive.path(),"checksum":archive.checksum(),
+                "commit":output.commit(),"archive":archive.map(Artifact::path),"checksum":archive.map(Artifact::checksum),
+                "bundle":workflow.components.store.directory().join(format!("{}-{}.bundle", output.release().name(), output.release().version())),
                 "captured":output.captured(),"next_version":output.next_version(),
                 "development_commit":output.development_commit(),"verification":output.verification(),
             }))

@@ -56,6 +56,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 
 | Setting | Use It To |
 | --- | --- |
+| `publication = "github"` | Create a GitHub-only source release without building or publishing a Cargo archive. |
 | `github-release = false` | Skip GitHub Release creation; still publish to crates.io and push the Git tag. |
 | `next-version = "disabled"` | Leave the manifest at the released version. Select the next version yourself before releasing again. |
 | `changelog-format = "automatic"` | Detect Keep a Changelog or Intridea, or skip a missing file; this is the numeric default. |
@@ -74,6 +75,7 @@ You do not need to copy these into a file. Set only the values you want to chang
 
 ```toml
 workflow = "numeric"
+publication = "registry"
 manifest = "Cargo.toml"
 remote = "origin"
 timezone = "UTC"
@@ -100,6 +102,25 @@ Numeric changelog updates default to `automatic`. Set `keep-a-changelog` or `int
 `default-branch` overrides discovery. In GitHub Actions, discovery uses `RCR_DEFAULT_BRANCH` supplied from the caller's repository metadata, then `repository.default_branch` in `GITHUB_EVENT_PATH`; otherwise it queries the configured remote's advertised HEAD. If it cannot find one, set `default-branch` explicitly. rcr never assumes the current branch is the default.
 
 GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `github-release = false` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
+
+### GitHub-Only Releases
+
+Select this mode to release source/version metadata without crates.io:
+
+```toml
+publication = "github"
+manifest = "crates/widget/Cargo.toml"
+```
+
+The manifest selects one package with an explicit version, including a `publish = false` member of a virtual workspace. The entire workspace must be inside the Git checkout. Commit the workspace `Cargo.lock`. Version edits keep the selected package, lockfile, and version-qualified workspace/member path references synchronized. Simple full versions with optional `=`, `^`, or `~` prefixes are supported; complex requirements fail before manifest/lock edits. Workspace-inherited versions and coordinated multi-package releases remain unsupported.
+
+Use the existing `rcr prepare` and `rcr release` commands, or the supplied reusable workflow with its existing `config` input. Validation, version/changelog preparation, Git commits/tags, GitHub Release creation, and optional next development retain their existing settings and safety checks. Hosting is required; set `github-repository = "acme/widget"` if it cannot be discovered. No Cargo archive is built, checked, authenticated, uploaded, or verified against a registry. No product asset is uploaded; GitHub's automatic source archives are unaffected.
+
+The engine retains a real Git recovery bundle and explicit source inputs. Actions independently verifies the uploaded bundle/input bytes and run/attempt before pushing. The JSON result has null `archive`/`checksum` and an explicit `bundle` path. Final verification reads GitHub metadata and the remote tag against the captured release commit, not the advanced manifest or HEAD, and reports `{"status":"hosted","commit":"..."}`.
+
+Authenticate GitHub and Git push access only. No Cargo token or OIDC exchange is used. The existing reusable workflow still declares `id-token: write` for its registry mode; callers must retain that declaration when using it. A custom job using the composite action can omit that permission for GitHub-only releases. Manual/default-branch, hosted-runner, release-environment, and serialized-execution requirements are unchanged.
+
+`github-release = false`, publish commands, and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
 
 ## Project Runners
 
@@ -139,4 +160,4 @@ The composite action calls `rcr actions guard`, `prepare`, and `release` interna
 
 ## Isolated Tests
 
-The hidden `--test-registry DIRECTORY` option explicitly selects the filesystem publication adapter for shared source/installed executable fixtures. It never discovers production credentials or sends registry requests, is never automatically selected, and is not a production registry configuration option. It suppresses production GitHub hosting and configured production publish commands; only an explicitly supplied `RCR_PUBLISH_COMMAND` can select an isolated command override in this mode. `--test-host DIRECTORY` additionally selects filesystem hosting. Read-only verification requires that test directory to exist. `--test-artifact-api URL` additionally requires that adapter and accepts only a bare literal loopback origin with a fixed dummy token; it never uses production credentials. Real upload-protocol tests independently prove byte-for-byte HTTP publication at a loopback boundary.
+The hidden `--test-registry DIRECTORY` option explicitly selects the filesystem publication adapter for shared source/installed executable fixtures. It never discovers production credentials or sends registry requests, is never automatically selected, and is not a production registry configuration option. It suppresses production GitHub hosting and configured production publish commands; only an explicitly supplied `RCR_PUBLISH_COMMAND` can select an isolated command override in this mode. `--test-host DIRECTORY` additionally selects filesystem hosting; GitHub-only fixtures need this host without any test registry. Read-only verification requires that test registry directory to exist. `--test-artifact-api URL` requires either the test registry or GitHub-only mode with the test host and accepts only a bare literal loopback origin with a fixed dummy token; it never uses production credentials. Real upload-protocol tests independently prove byte-for-byte HTTP publication at a loopback boundary.

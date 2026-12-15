@@ -19,6 +19,12 @@ const TEST_TOKEN: &str = "rcr-loopback-test-token";
 /// Hosts an already tagged release; this interface never creates or moves Git refs.
 pub trait ReleaseHost: Send + Sync {
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result;
+    fn publish_source(&self, _: &Release, _: &str, _: &str) -> Result {
+        Err(Error::invalid("host does not support source-only releases"))
+    }
+    fn verify_source(&self, _: &Release, _: &str, _: &str) -> Result {
+        Err(Error::invalid("host does not verify source-only releases"))
+    }
 }
 
 /// The public GitHub REST API, with credentials acquired only during publication.
@@ -449,6 +455,38 @@ impl GitHubReleaseHost {
 }
 
 impl ReleaseHost for GitHubReleaseHost {
+    fn publish_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::invalid(
+                "hosting requires a complete Git commit object ID",
+            ));
+        }
+        let token = self.token()?;
+        let hosted = match self.lookup(release, &token)? {
+            Some(hosted) => hosted,
+            None => self.create(release, commit, notes, &token)?,
+        };
+        if !hosted.matches(release, commit, notes) {
+            return Err(Error::invalid(
+                "existing GitHub release conflicts with source release",
+            ));
+        }
+        self.verify_source(release, commit, notes)
+    }
+
+    fn verify_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
+        let hosted = self
+            .lookup(release, &self.token()?)?
+            .ok_or_else(|| Error::invalid("GitHub source release is missing"))?;
+        if !hosted.matches(release, commit, notes) {
+            return Err(Error::invalid(
+                "GitHub source release metadata differs from release",
+            ));
+        }
+        Ok(())
+    }
+
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -1001,6 +1039,48 @@ mod tests {
         )
         .unwrap();
         (project, artifact, release, "b".repeat(40))
+    }
+
+    #[test]
+    fn source_release_creates_only_metadata_retries_and_rejects_conflicts() {
+        let release = Release::new(
+            "source-fixture",
+            Version::new(0, 1, 0),
+            Version::new(0, 1, 0),
+            "a".repeat(40),
+            "2026/01/01",
+        )
+        .unwrap();
+        let commit = "b".repeat(40);
+        let server = Server::new();
+        let host = server.host();
+        assert!(host.verify_source(&release, &commit, NOTES).is_err());
+        assert!(host.publish_source(&release, "invalid", NOTES).is_err());
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        host.verify_source(&release, &commit, NOTES).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            assert_eq!(state.mutations[0].method, "POST");
+            assert!(state.assets.is_empty());
+            assert!(state.payloads.is_empty());
+            assert!(state.api_authenticated);
+        });
+        for (field, value) in [
+            ("target_commitish", json!("c".repeat(40))),
+            ("body", json!("conflicting notes")),
+            ("name", json!("another release")),
+            ("draft", json!(true)),
+            ("prerelease", json!(true)),
+        ] {
+            server.edit(|state| state.release.as_mut().unwrap()[field] = value);
+            assert!(host.publish_source(&release, &commit, NOTES).is_err());
+            assert!(host.verify_source(&release, &commit, NOTES).is_err());
+            server.edit(|state| {
+                assert_eq!(state.mutations.len(), 1);
+                state.release = Some(release_json(&release, &commit, NOTES));
+            });
+        }
     }
 
     #[test]

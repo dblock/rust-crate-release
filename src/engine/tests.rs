@@ -587,7 +587,7 @@ fn visibility_timeouts_do_not_block_hosting_or_next_and_verification_is_explicit
             fail: false,
             wrong_bytes: false,
         });
-        fixture.engine.components.publisher = registry.clone();
+        fixture.engine.components.publisher = Some(registry.clone());
         let output = fixture.engine.release(ReleaseRequest::default())?;
         assert_eq!(fixture.publisher.publication_count(), 1);
         assert_eq!(fixture.host.publication_count(), 1);

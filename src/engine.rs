@@ -367,7 +367,7 @@ states!(
 pub struct ReleaseComponents {
     pub repository: Arc<dyn ReleaseRepository>,
     pub package: Arc<dyn PackageProject>,
-    pub publisher: Arc<dyn PackagePublisher>,
+    pub publisher: Option<Arc<dyn PackagePublisher>>,
     pub changelog: Arc<dyn Changelog>,
     pub changelog_path: PathBuf,
     pub store: Arc<dyn ReleaseStore>,
@@ -413,6 +413,24 @@ impl ReleaseWorkflow {
         repository: Arc<dyn ReleaseRepository>,
         package: Arc<dyn PackageProject>,
         publisher: Arc<dyn PackagePublisher>,
+        store: Arc<dyn ReleaseStore>,
+    ) -> Self {
+        Self::with_publisher(repository, package, Some(publisher), store)
+    }
+
+    /// Releases source and GitHub metadata without building or publishing a crate.
+    pub fn github(
+        repository: Arc<dyn ReleaseRepository>,
+        package: Arc<dyn PackageProject>,
+        store: Arc<dyn ReleaseStore>,
+    ) -> Self {
+        Self::with_publisher(repository, package, None, store)
+    }
+
+    fn with_publisher(
+        repository: Arc<dyn ReleaseRepository>,
+        package: Arc<dyn PackageProject>,
+        publisher: Option<Arc<dyn PackagePublisher>>,
         store: Arc<dyn ReleaseStore>,
     ) -> Self {
         Self {
@@ -711,6 +729,17 @@ impl Step<ReleaseRequest> for CaptureStep {
     fn run(&self, request: ReleaseRequest, _: &ExecutionContext) -> Result<Captured> {
         let components = &self.0;
         components.execution.validate()?;
+        if components.publisher.is_none()
+            && (components.host.is_none()
+                || request
+                    .archive
+                    .as_ref()
+                    .is_some_and(|path| !path.as_os_str().is_empty()))
+        {
+            return Err(Error::invalid(
+                "GitHub-only releases require a host and do not accept crate archives",
+            ));
+        }
         components.repository.assert_clean()?;
         if components.changelog.enabled() {
             let changelog = changelog_path(components)?;
@@ -723,6 +752,14 @@ impl Step<ReleaseRequest> for CaptureStep {
             return Err(Error::invalid("release requires full Git history"));
         }
         let package = components.package.metadata()?;
+        if components.publisher.is_none()
+            && !dunce::canonicalize(&package.manifest_path)?
+                .starts_with(dunce::canonicalize(components.repository.root())?)
+        {
+            return Err(Error::invalid(
+                "source release manifest must be inside the Git root",
+            ));
+        }
         let inputs = if let Some(inputs) = request.captured {
             if inputs.name != package.name
                 || inputs.version_override != request.version
@@ -1080,55 +1117,64 @@ impl Step<Committed> for BuildStep {
     fn id(&self) -> &str {
         "build"
     }
+    fn outcome(&self, output: &Packaged) -> StepOutcome {
+        if output.artifact().is_none() {
+            StepOutcome::Skipped
+        } else {
+            StepOutcome::Success
+        }
+    }
     fn run(&self, input: Committed, execution: &ExecutionContext) -> Result<Packaged> {
         let mut data = input.0;
         let components = &self.components;
         components.repository.assert_clean()?;
         let directory = components.store.directory();
-        let path = directory.join(format!(
-            "{}-{}.crate",
-            data.release.name(),
-            data.release.version()
-        ));
-        let artifact = if let Some(override_path) = &data.capture.archive {
-            let provided = Artifact::open(override_path)?;
-            assert_artifact(&data.release, &provided)?;
-            let bytes = provided.validated_bytes()?;
-            if path.exists() {
-                if fs::read(&path)? != bytes {
+        if components.publisher.is_some() {
+            let path = directory.join(format!(
+                "{}-{}.crate",
+                data.release.name(),
+                data.release.version()
+            ));
+            let artifact = if let Some(override_path) = &data.capture.archive {
+                let provided = Artifact::open(override_path)?;
+                assert_artifact(&data.release, &provided)?;
+                let bytes = provided.validated_bytes()?;
+                if path.exists() {
+                    if fs::read(&path)? != bytes {
+                        return Err(Error::invalid(
+                            "archive override conflicts with retained artifact",
+                        ));
+                    }
+                } else {
+                    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+                    temporary.write_all(&bytes)?;
+                    temporary
+                        .persist_noclobber(&path)
+                        .map_err(|error| error.error)?;
+                }
+                Artifact::open(&path)?
+            } else if path.exists() {
+                Artifact::open(&path)?
+            } else {
+                if data.development {
                     return Err(Error::invalid(
-                        "archive override conflicts with retained artifact",
+                        "cannot rebuild an old release from the advanced manifest",
                     ));
                 }
-            } else {
-                let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-                temporary.write_all(&bytes)?;
-                temporary
-                    .persist_noclobber(&path)
-                    .map_err(|error| error.error)?;
-            }
-            Artifact::open(&path)?
-        } else if path.exists() {
-            Artifact::open(&path)?
-        } else {
-            if data.development {
+                components
+                    .package
+                    .build(directory, data.capture.inputs.source_date_epoch)?
+            };
+            assert_artifact(&data.release, &artifact)?;
+            if artifact.vcs_commit()?.as_deref() != Some(data.release_commit()?) {
                 return Err(Error::invalid(
-                    "cannot rebuild an old release from the advanced manifest",
+                    "archive VCS identity differs from prepared release commit",
                 ));
             }
-            components
-                .package
-                .build(directory, data.capture.inputs.source_date_epoch)?
-        };
-        assert_artifact(&data.release, &artifact)?;
-        if artifact.vcs_commit()?.as_deref() != Some(data.release_commit()?) {
-            return Err(Error::invalid(
-                "archive VCS identity differs from prepared release commit",
-            ));
+            components.package.verify_consumer(&artifact)?;
+            components.repository.assert_clean()?;
+            data.artifact = Some(artifact);
         }
-        components.package.verify_consumer(&artifact)?;
-        components.repository.assert_clean()?;
-        data.artifact = Some(artifact);
         let state = Committed(data);
         let head = components.repository.inspect()?.head;
         self.tag_hooks.before(&state, execution, "tag")?;
@@ -1217,7 +1263,9 @@ impl Step<Preserved> for PublishStep {
     fn run(&self, input: Preserved, execution: &ExecutionContext) -> Result<Published> {
         let components = &self.components;
         let data = &input.0;
-        assert_artifact(&data.release, data.archive()?)?;
+        if components.publisher.is_some() {
+            assert_artifact(&data.release, data.archive()?)?;
+        }
         components.repository.assert_clean()?;
         if components
             .repository
@@ -1257,22 +1305,32 @@ impl Step<Preserved> for PublishStep {
             }
             Ok(())
         };
-        components.publisher.publish_with_authentication(
-            data.archive()?,
-            components.execution.as_ref(),
-            &|| {
-                self.authentication_hooks
-                    .before(&input, execution, "authenticate")?;
-                check_authentication()
-            },
-            &|| {
-                self.authentication_hooks
-                    .after(&input, execution, "authenticate")?;
-                check_authentication()
-            },
-        )?;
+        if let Some(publisher) = &components.publisher {
+            publisher.publish_with_authentication(
+                data.archive()?,
+                components.execution.as_ref(),
+                &|| {
+                    self.authentication_hooks
+                        .before(&input, execution, "authenticate")?;
+                    check_authentication()
+                },
+                &|| {
+                    self.authentication_hooks
+                        .after(&input, execution, "authenticate")?;
+                    check_authentication()
+                },
+            )?;
+        }
         data.persist(components, Phase::Publish)?;
         Ok(Published(input.0))
+    }
+
+    fn outcome(&self, _: &Published) -> StepOutcome {
+        if self.components.publisher.is_none() {
+            StepOutcome::Skipped
+        } else {
+            StepOutcome::Success
+        }
     }
 }
 
@@ -1301,12 +1359,17 @@ operation!(
     [],
     |components, data, _execution| {
         if let Some(host) = &components.host {
-            host.publish(
-                &data.release,
-                data.release_commit()?,
-                &data.notes,
-                data.archive()?,
-            )?;
+            if components.publisher.is_some() {
+                host.publish(
+                    &data.release,
+                    data.release_commit()?,
+                    &data.notes,
+                    data.archive()?,
+                )?;
+            } else {
+                host.publish_source(&data.release, data.release_commit()?, &data.notes)?;
+                host.verify_source(&data.release, data.release_commit()?, &data.notes)?;
+            }
         }
     },
     skipped = |_: &Hosted, components: &ReleaseComponents| components.host.is_none()
@@ -1447,10 +1510,19 @@ impl Step<Hosted> for NextStep {
 
 operation!(VerifyStep, Development, Completed, "verify", Complete, [mut], |components, data, _execution| {
     components.repository.assert_clean()?;
-    data.verification = components.verifier.verify(&data.release, data.archive()?, components.publisher.as_ref())?;
+    data.verification = if let Some(publisher) = &components.publisher {
+        components.verifier.verify(&data.release, data.archive()?, publisher.as_ref())?
+    } else {
+        if components.repository.remote_tag(data.release.tag())?.as_deref() != Some(data.release_commit()?) {
+            return Err(Error::invalid("remote source release tag differs from released commit"));
+        }
+        components.host.as_ref().ok_or_else(|| Error::invalid("GitHub-only release has no host"))?
+            .verify_source(&data.release, data.release_commit()?, &data.notes)?;
+        Verification::Hosted { commit: data.release_commit()?.into() }
+    };
     data.persist(components, Phase::Verify)?;
     let status = match data.verification {
-        Verification::Verified { .. } => "Verified",
+        Verification::Verified { .. } | Verification::Hosted { .. } => "Verified",
         Verification::NotVisible { .. } => "Release could not be verified (registry visibility timed out)",
         Verification::Pending => return Err(Error::invalid("verification provider returned pending")),
     };

@@ -95,6 +95,8 @@ pub fn check(binary: &Path) -> Result {
         ("Semantic Release", check_semantic),
         ("Configuration and Run Binding", check_configuration),
         ("Unknown Changelogs", check_unknown_changelog),
+        ("GitHub-Only Lifecycle", check_github),
+        ("GitHub-Only Actions", check_github_actions),
     ];
     #[cfg(unix)]
     {
@@ -426,9 +428,244 @@ fn check_archive_override(binary: &Path, override_mode: &str) -> Result {
     Ok(())
 }
 
+fn github_project() -> Result<GitProject> {
+    let fixture = GitProject::cargo_library()?;
+    let root = fixture.root();
+    fs::remove_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"product\", \"consumer\"]\nresolver = \"3\"\n[workspace.dependencies]\nrelease-fixture = { path = \"product\", version = \"=0.1.0\" }\n",
+    )?;
+    for (directory, manifest, source) in [
+        (
+            "product",
+            "[package]\nname = \"release-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+            "pub fn answer() -> u32 { 42 }\n",
+        ),
+        (
+            "consumer",
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n[dependencies]\nrelease-fixture.workspace = true\n",
+            "pub fn answer() -> u32 { release_fixture::answer() }\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(directory).join("src"))?;
+        fs::write(root.join(directory).join("Cargo.toml"), manifest)?;
+        fs::write(root.join(directory).join("src/lib.rs"), source)?;
+    }
+    fs::write(
+        root.join("rcr.toml"),
+        "publication = \"github\"\nmanifest = \"product/Cargo.toml\"\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
+    )?;
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()?;
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    commit(root)?;
+    Ok(fixture)
+}
+
+fn check_github(binary: &Path) -> Result {
+    let fixture = github_project()?;
+    let root = fixture.root();
+    let git = Git::new(root, "master", "origin")?;
+    let host = fixture.temporary_directory().join("host");
+    let invoke = || {
+        let mut command = process(binary, root);
+        command.arg("--test-host").arg(&host);
+        command
+    };
+    assert!(
+        !invoke()
+            .args(["prepare", "--archive", "must-not-build.crate"])
+            .output()?
+            .status
+            .success()
+    );
+    git.assert_clean()?;
+    assert!(
+        !invoke()
+            .env("RCR_PUBLISH_COMMAND", "[\"must-not-run\"]")
+            .arg("prepare")
+            .output()?
+            .status
+            .success()
+    );
+    git.assert_clean()?;
+    assert!(
+        !invoke()
+            .env("CRATE_ARCHIVE", "must-not-build.crate")
+            .arg("prepare")
+            .output()?
+            .status
+            .success()
+    );
+    git.assert_clean()?;
+    let prepared = success(
+        invoke()
+            .args([
+                "prepare",
+                "--release-version",
+                "0.2.0",
+                "--save-inputs",
+                ".git/rcr/source-inputs.json",
+            ])
+            .output()?,
+    )?;
+    assert!(prepared["archive"].is_null());
+    assert!(prepared["checksum"].is_null());
+    assert!(git.remote_tag("v0.2.0")?.is_none());
+    let directory = Path::new(prepared["bundle"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    let bundle = fs::read(directory.join("release-fixture-0.2.0.bundle"))?;
+    let inputs = fs::read(directory.join("source-inputs.json"))?;
+    assert!(!fs::read_dir(directory)?.any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "crate")
+    }));
+    let hosted = host.join("v0.2.0").join("release.json");
+    fs::create_dir_all(hosted.parent().unwrap())?;
+    fs::write(&hosted, "conflicting metadata")?;
+    let release = || {
+        let mut command = invoke();
+        command.args(["release", "--inputs", ".git/rcr/source-inputs.json"]);
+        command
+    };
+    assert!(!release().output()?.status.success());
+    assert_eq!(fs::read_to_string(&hosted)?, "conflicting metadata");
+    assert!(fs::read_to_string(root.join("product/Cargo.toml"))?.contains("0.2.0"));
+    assert_eq!(
+        git.remote_tag("v0.2.0")?.as_deref(),
+        prepared["commit"].as_str()
+    );
+    fs::remove_file(&hosted)?;
+    let completed = success(release().output()?)?;
+    assert_eq!(completed["verification"]["status"], "hosted");
+    assert_eq!(completed["verification"]["commit"], prepared["commit"]);
+    assert_eq!(completed["next_version"], "0.2.1");
+    assert!(completed["archive"].is_null());
+    assert!(fs::read_to_string(root.join("Cargo.toml"))?.contains("=0.2.1"));
+    assert!(fs::read_to_string(root.join("Cargo.lock"))?.contains("0.2.1"));
+    assert!(fs::read_to_string(root.join("CHANGELOG.md"))?.contains("0.2.0"));
+    let metadata: Value = serde_json::from_slice(&fs::read(&hosted)?)?;
+    assert_eq!(metadata["commit"], prepared["commit"]);
+    assert_eq!(fs::read_dir(hosted.parent().unwrap())?.count(), 1);
+    git.assert_clean()?;
+    let head = git.inspect()?.head;
+    let retry = success(release().output()?)?;
+    assert_eq!(retry["commit"], completed["commit"]);
+    assert_eq!(git.inspect()?.head, head);
+    assert_eq!(fs::read(directory.join("source-inputs.json"))?, inputs);
+    assert_eq!(
+        fs::read(directory.join("release-fixture-0.2.0.bundle"))?,
+        bundle
+    );
+    fs::write(&hosted, "changed after publication")?;
+    assert!(!release().output()?.status.success());
+    assert_eq!(git.inspect()?.head, head);
+    assert_eq!(fs::read_to_string(hosted)?, "changed after publication");
+    git.assert_clean()?;
+    Ok(())
+}
+
+fn check_github_actions(binary: &Path) -> Result {
+    let fixture = github_project()?;
+    let root = fixture.root();
+    let git = Git::new(root, "master", "origin")?;
+    let temporary = fixture.temporary_directory();
+    let output = temporary.join("action-output");
+    fs::write(&output, "")?;
+    let invoke = || {
+        let mut command = process(binary, root);
+        command
+            .arg("--test-host")
+            .arg(temporary.join("host"))
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/master")
+            .env("GITHUB_REPOSITORY", "fixture/project")
+            .env("GITHUB_RUN_ID", "42")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("RUNNER_ENVIRONMENT", "github-hosted")
+            .env("RCR_DEFAULT_BRANCH", "master")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "fixture/project/.github/workflows/release.yml@refs/heads/master",
+            )
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_STEP_SUMMARY", temporary.join("summary"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+        command
+    };
+    let prepared = success(invoke().args(["actions", "prepare"]).output()?)?;
+    let directory = Path::new(prepared["bundle"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    let files = [
+        "release-fixture-0.1.0.bundle",
+        "source-inputs.json",
+        "release.json",
+        "execution.json",
+    ]
+    .into_iter()
+    .map(|name| Ok((name.into(), fs::read(directory.join(name))?)))
+    .collect::<Result<Vec<(String, Vec<u8>)>>>()?;
+    let snapshot = artifacts::zip_files(&files)?;
+    let server = artifacts::Server::new(snapshot.clone())?;
+    let release = || {
+        let mut command = invoke();
+        command
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"]);
+        command
+    };
+    let mut changed = files;
+    changed[0].1[0] ^= 1;
+    let changed = artifacts::zip_files(&changed)?;
+    *server.bytes.lock().unwrap() = changed.clone();
+    server.metadata.lock().unwrap()["size_in_bytes"] = changed.len().into();
+    assert!(!release().output()?.status.success());
+    assert!(git.remote_tag("v0.1.0")?.is_none());
+    *server.bytes.lock().unwrap() = snapshot.clone();
+    server.metadata.lock().unwrap()["size_in_bytes"] = snapshot.len().into();
+    let completed = success(release().output()?)?;
+    assert_eq!(completed["verification"]["status"], "hosted");
+    assert_eq!(completed["commit"], prepared["commit"]);
+    assert!(completed["archive"].is_null());
+    let outputs = fs::read_to_string(output)?;
+    assert!(outputs.contains("archive=\n"));
+    assert!(outputs.contains("checksum=\n"));
+    assert!(outputs.contains("bundle="));
+    git.assert_clean()?;
+    Ok(())
+}
+
 fn check_configuration(binary: &Path) -> Result {
     let fixture = GitProject::cargo_library()?;
     let git = Git::new(fixture.root(), "master", "origin")?;
+    assert!(
+        !process(binary, fixture.root())
+            .arg("--test-host")
+            .arg(fixture.temporary_directory().join("host"))
+            .arg("prepare")
+            .output()?
+            .status
+            .success()
+    );
+    git.assert_clean()?;
     for config in [
         "unknown-option = true\n",
         "workflow = \"semantic\"\nchangelog-format = \"intridea\"\n",
@@ -437,6 +674,8 @@ fn check_configuration(binary: &Path) -> Result {
         "validation = []\n",
         "verification-attempts = 0\n",
         "timezone = \"not-a-zone\"\n",
+        "publication = \"github\"\ngithub-release = false\n",
+        "publication = \"github\"\npublish-command = [\"must-not-run\"]\n",
     ] {
         let path = fixture.temporary_directory().join("invalid.toml");
         fs::write(&path, config)?;

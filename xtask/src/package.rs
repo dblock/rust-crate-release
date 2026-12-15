@@ -27,6 +27,7 @@ fn expected_file(path: &str) -> bool {
                 | "CONTRIBUTING.md"
                 | "AGENTS.md"
                 | "RELEASING.md"
+                | "UPGRADING.md"
                 | "action.yml"
                 | ".github/workflows/release.yml"
                 | "assets/rust-crate-release.svg"
@@ -152,6 +153,12 @@ pub fn check(root: &Path) -> Result {
     run(&consumer, "cargo", &["generate-lockfile", "--offline"])?;
     // Keep source/install isolation while reusing compiled dependencies across validations.
     let consumer_target = Path::new(target).join("archive-consumer");
+    // Archive mtimes can repeat; evict this package, not its compiled dependencies.
+    run_archive_cargo(
+        &consumer,
+        &consumer_target,
+        &["clean", "--offline", "--package", "rust-crate-release"],
+    )?;
     timed("Extracted Library Consumer", || {
         run_archive_cargo(
             &consumer,
