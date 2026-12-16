@@ -30,9 +30,9 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.1.2
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.2.0
     with:
-      tool-ref: v0.1.2
+      tool-ref: v0.2.0
 ```
 
 Commit this file and `Cargo.lock` to your default branch, even for a library. The workflow installs rcr and Rust for you.
