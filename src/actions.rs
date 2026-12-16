@@ -42,20 +42,31 @@ fn environment(key: &str) -> Result<String> {
         .ok_or_else(|| Error::invalid(format!("Actions requires {key}")))
 }
 
-fn guard(values: &impl Fn(&str) -> Option<String>) -> Result {
+/// `branches` are the exact configured release branches; empty selects only the default branch.
+fn guard(values: &impl Fn(&str) -> Option<String>, branches: &[String]) -> Result {
     let value = |key| values(key).unwrap_or_default();
-    let branch = value("RCR_DEFAULT_BRANCH");
+    let default = value("RCR_DEFAULT_BRANCH");
+    let reference = value("GITHUB_REF");
+    let allowed = if branches.is_empty() {
+        reference == format!("refs/heads/{default}")
+    } else {
+        branches
+            .iter()
+            .any(|branch| reference == format!("refs/heads/{branch}"))
+    };
     if value("GITHUB_ACTIONS") != "true"
         || value("GITHUB_SERVER_URL") != "https://github.com"
         || value("GITHUB_EVENT_NAME") != "workflow_dispatch"
-        || branch.is_empty()
-        || value("GITHUB_REF") != format!("refs/heads/{branch}")
+        || default.is_empty()
+        || !allowed
         || value("RUNNER_ENVIRONMENT") != "github-hosted"
         || !value("CARGO_REGISTRY_TOKEN").is_empty()
     {
-        return Err(Error::invalid(
-            "releases require manual default-branch dispatch on github.com hosted runners",
-        ));
+        return Err(Error::invalid(if branches.is_empty() {
+            "releases require manual default-branch dispatch on github.com hosted runners"
+        } else {
+            "releases require manual dispatch from a branch listed in branches on github.com hosted runners"
+        }));
     }
     Ok(())
 }
@@ -81,8 +92,14 @@ pub(crate) fn run(
     if matches!(mode, ActionCommand::Notify) {
         return notify(cli);
     }
-    guard(&|key| std::env::var(key).ok())?;
     let root = dunce::canonicalize(&cli.root)?;
+    let path = cli.config.clone().or_else(|| {
+        std::env::var_os("RCR_CONFIG")
+            .filter(|value| !value.is_empty())
+            .map(Into::into)
+    });
+    let branches = crate::cli::Configuration::load(&root, path.as_deref())?.branches;
+    guard(&|key| std::env::var(key).ok(), &branches)?;
     if matches!(mode, ActionCommand::Setup) {
         let command = crate::cli::phase_command("RCR_SETUP_COMMAND", None)?;
         if let Some(argv) = &command {

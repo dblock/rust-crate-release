@@ -40,6 +40,7 @@ pub struct GitHubReleaseHost {
     uploads: Url,
     client: Client,
     test_server: bool,
+    latest: bool,
 }
 
 struct SecretToken(String);
@@ -153,6 +154,7 @@ impl GitHubReleaseHost {
                 .map_err(|_| Error::invalid("invalid built-in GitHub upload endpoint"))?,
             client: client(false)?,
             test_server: false,
+            latest: true,
         })
     }
 
@@ -175,7 +177,16 @@ impl GitHubReleaseHost {
             uploads: endpoint,
             client: client(true)?,
             test_server: true,
+            latest: true,
         })
+    }
+
+    /// Passing `false` sends `make_latest: "false"` so the release never becomes the latest.
+    ///
+    /// The default leaves the choice to GitHub, which marks a new release as the latest.
+    pub fn latest(mut self, latest: bool) -> Self {
+        self.latest = latest;
+        self
     }
 
     fn url(&self, suffix: &str) -> Result<Url> {
@@ -290,17 +301,18 @@ impl GitHubReleaseHost {
         notes: &str,
         token: &SecretToken,
     ) -> Result<HostedRelease> {
-        let request = self.request(
-            self.client.post(self.url("")?).json(&json!({
-                "tag_name": release.tag(),
-                "target_commitish": commit,
-                "name": release.tag(),
-                "body": notes,
-                "draft": false,
-                "prerelease": false,
-            })),
-            token,
-        )?;
+        let mut body = json!({
+            "tag_name": release.tag(),
+            "target_commitish": commit,
+            "name": release.tag(),
+            "body": notes,
+            "draft": false,
+            "prerelease": false,
+        });
+        if !self.latest {
+            body["make_latest"] = json!("false");
+        }
+        let request = self.request(self.client.post(self.url("")?).json(&body), token)?;
         let response = send(request, "GitHub release creation")?;
         expect_status(&response, StatusCode::CREATED, "GitHub release creation")?;
         let hosted: HostedRelease = decode(response, "GitHub release creation")?;
@@ -321,9 +333,12 @@ impl GitHubReleaseHost {
         notes: &str,
         token: &SecretToken,
     ) -> Result {
-        let changes = hosted.changes(release, commit, notes);
+        let mut changes = hosted.changes(release, commit, notes);
         if changes.as_object().unwrap().is_empty() {
             return Ok(());
+        }
+        if !self.latest {
+            changes["make_latest"] = json!("false");
         }
         let request = self.request(
             self.client
@@ -1322,6 +1337,40 @@ mod tests {
         });
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
         server.edit(|state| assert_eq!(state.mutations.len(), 2));
+    }
+
+    #[test]
+    fn releases_not_marked_latest_say_so_when_created_and_when_updated() {
+        let (_project, artifact, release, commit) = fixture();
+        let server = Server::new();
+        let host = server.host().latest(false);
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 2);
+            let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(creation["make_latest"], "false");
+            assert_eq!(creation["tag_name"], release.tag());
+            state.release.as_mut().unwrap()["body"] = json!("Old notes");
+            state.mutations.clear();
+        });
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            assert_eq!(state.mutations[0].method, "PATCH");
+            let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(changes, json!({"body": NOTES, "make_latest": "false"}));
+        });
+        let source = Server::new();
+        source
+            .host()
+            .latest(false)
+            .publish_source(&release, &commit, NOTES)
+            .unwrap();
+        source.edit(|state| {
+            let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(creation["make_latest"], "false");
+        });
     }
 
     #[test]
