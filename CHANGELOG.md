@@ -8,6 +8,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#39](https://github.com/dblock/rust-crate-release/pull/39): Add GitHub-only source releases with private Cargo workspace support, version/changelog/tag/next-development updates, independently verified GitHub metadata, and no crate build or registry publication - [@dblock](https://github.com/dblock).
 - [#40](https://github.com/dblock/rust-crate-release/pull/40): Optionally release source-bound binary assets to GitHub, retain and check exact project-packaged files before publication, and reconcile partial uploads without overwriting assets - [@dblock](https://github.com/dblock).
+- [#43](https://github.com/dblock/rust-crate-release/pull/43): Release a first version from a Keep a Changelog file whose `[Unreleased]` definition links the branch history, such as `.../commits/main`, by replacing it with the new comparison and a link to the release page - [@dblock](https://github.com/dblock).
 
 ### Changed
 

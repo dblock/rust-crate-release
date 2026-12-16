@@ -845,6 +845,14 @@ fn update_comparison(source: &str, version: &Version) -> Result<String> {
     else {
         return Ok(source.to_owned());
     };
+    let newline = document.line_ending().as_str();
+    if let Some((prefix, branch)) = branch_history(&unreleased.url) {
+        // A first release has no earlier tag to compare with, so link the release itself.
+        let updated = format!(
+            "[Unreleased]: {prefix}/compare/v{version}...{branch}{newline}[{version}]: {prefix}/releases/tag/v{version}"
+        );
+        return Ok(replace_range(source, unreleased.range.clone(), &updated));
+    }
     let comparison = comparison(&unreleased.url)?;
     if version <= &comparison.previous_version {
         return Err(Error::invalid(
@@ -858,7 +866,6 @@ fn update_comparison(source: &str, version: &Version) -> Result<String> {
         branch,
         ..
     } = comparison;
-    let newline = document.line_ending().as_str();
     let updated = format!(
         "[Unreleased]: {prefix}/compare/{tag_prefix}{version}...{branch}{newline}[{version}]: {prefix}/compare/{previous}...{tag_prefix}{version}"
     );
@@ -871,6 +878,19 @@ struct Comparison<'a> {
     tag_prefix: &'a str,
     previous_version: Version,
     branch: &'a str,
+}
+
+/// Splits a branch history URL, such as `https://github.com/acme/widget/commits/main`, which
+/// a changelog uses for `[Unreleased]` before its first release.
+fn branch_history(url: &str) -> Option<(&str, &str)> {
+    let (prefix, branch) = url.rsplit_once("/commits/")?;
+    let supported = (prefix.starts_with("https://") || prefix.starts_with("http://"))
+        && !prefix.contains(['<', '>'])
+        && !prefix.contains("/compare/")
+        && !branch.is_empty()
+        && !branch.contains(['?', '#', '<', '>'])
+        && !branch.contains("...");
+    supported.then_some((prefix, branch))
 }
 
 fn comparison(url: &str) -> Result<Comparison<'_>> {
@@ -1312,6 +1332,43 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn first_release_replaces_a_branch_history_link_with_release_and_comparison_links() {
+        let source = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Feature.\n\n[Unreleased]: https://github.com/acme/widget/commits/main\n";
+        let changelog = KeepAChangelog::default();
+        let edit = changelog
+            .release(source, &v("0.1.0"), "2026/11/11", None)
+            .unwrap();
+        assert!(edit.source.contains("## [0.1.0] - 2026-11-11"));
+        assert!(edit.source.ends_with("[Unreleased]: https://github.com/acme/widget/compare/v0.1.0...main\n[0.1.0]: https://github.com/acme/widget/releases/tag/v0.1.0\n"));
+        let next = changelog
+            .next(&edit.source, &v("0.1.0"), &v("0.1.1"))
+            .unwrap();
+        assert!(next.contains("## [Unreleased]"));
+        let second = changelog
+            .release(
+                &next.replace("## [Unreleased]\n", "## [Unreleased]\n\n- Fix.\n"),
+                &v("0.1.1"),
+                "2026/11/12",
+                None,
+            )
+            .unwrap();
+        assert!(second.source.contains("[Unreleased]: https://github.com/acme/widget/compare/v0.1.1...main\n[0.1.1]: https://github.com/acme/widget/compare/v0.1.0...v0.1.1\n[0.1.0]: https://github.com/acme/widget/releases/tag/v0.1.0"));
+        for unsupported in [
+            "https://github.com/acme/widget/tree/main",
+            "ftp://example.com/acme/widget/commits/main",
+            "https://github.com/acme/widget/commits/",
+            "https://github.com/acme/widget/commits/main?author=a",
+        ] {
+            let source = source.replace("https://github.com/acme/widget/commits/main", unsupported);
+            assert!(
+                changelog
+                    .release(&source, &v("0.1.0"), "2026/11/11", None)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
