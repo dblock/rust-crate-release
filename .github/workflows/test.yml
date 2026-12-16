@@ -27,14 +27,14 @@ jobs:
       RUSTUP_TOOLCHAIN: ${{ matrix.entry.rust }}
     steps:
       - name: Check Out Source
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set Up Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: ${{ matrix.entry.rust }}
           components: rustfmt, clippy
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run Tests
         run: cargo test --locked --workspace
 
@@ -43,25 +43,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check Out Source
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set Up Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: '1.99.1'
           components: rustfmt, clippy, llvm-tools-preview
       - name: Cache Rust Dependencies
-        uses: Swatinem/rust-cache@v2.9.3
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Coverage Tool
         run: cargo install --locked cargo-llvm-cov --version 0.9.1
       - name: Measure Coverage
         run: cargo llvm-cov --locked --workspace --lcov --output-path target/lcov.info
       - name: Upload Coverage Artifact
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: target/lcov.info
       - name: Submit to Coveralls
-        uses: coverallsapp/github-action@v2.3.8
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
         with:
           file: target/lcov.info
           format: lcov
