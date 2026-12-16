@@ -552,8 +552,11 @@ fn update_dependency_versions(
         ) {
             if let Some(dependencies) = child.as_table_like_mut() {
                 for (_, dependency) in dependencies.iter_mut() {
+                    // `get_mut` inserts an empty item for a missing key, so check for a
+                    // version requirement with `get` before asking for one to edit.
                     if let Some(path) = dependency.get("path").and_then(Item::as_str)
                         && dunce::canonicalize(directory.join(path))? == selected
+                        && dependency.get("version").is_some()
                         && let Some(requirement) = dependency.get_mut("version")
                     {
                         let source = requirement
@@ -1148,6 +1151,55 @@ pub(crate) mod tests {
             before,
             fs::read(fixture.path().join("member/Cargo.toml")).unwrap()
         );
+    }
+
+    #[test]
+    fn path_dependencies_without_a_version_requirement_are_left_unchanged() {
+        let fixture = tempfile::tempdir().unwrap();
+        for member in ["product", "inline", "table"] {
+            fs::create_dir_all(fixture.path().join(member).join("src")).unwrap();
+            fs::write(fixture.path().join(member).join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(
+            fixture.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"product\", \"inline\", \"table\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.path().join("product/Cargo.toml"),
+            "[package]\nname = \"product\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+        )
+        .unwrap();
+        let inline = fixture.path().join("inline/Cargo.toml");
+        fs::write(
+            &inline,
+            "[package]\nname = \"inline\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nproduct = { path = \"../product\" }\n",
+        )
+        .unwrap();
+        let table = fixture.path().join("table/Cargo.toml");
+        fs::write(
+            &table,
+            "[package]\nname = \"table\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dev-dependencies.product]\npath = \"../product\"\n",
+        )
+        .unwrap();
+        run_cargo(
+            Command::new("cargo")
+                .current_dir(fixture.path())
+                .args(["generate-lockfile", "--offline"]),
+            "workspace fixture lockfile",
+        )
+        .unwrap();
+        let inline_before = fs::read(&inline).unwrap();
+        let table_before = fs::read(&table).unwrap();
+        let package = CargoPackage::for_github_release(
+            fixture.path(),
+            fixture.path().join("product/Cargo.toml"),
+        )
+        .unwrap();
+        package.set_version(&Version::new(0, 2, 0)).unwrap();
+        assert_eq!(package.metadata().unwrap().version, Version::new(0, 2, 0));
+        assert_eq!(fs::read(&inline).unwrap(), inline_before);
+        assert_eq!(fs::read(&table).unwrap(), table_before);
     }
 
     #[test]

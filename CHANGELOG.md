@@ -18,6 +18,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#37](https://github.com/dblock/rust-crate-release/pull/37): Make Criterion an opt-in benchmark dependency, check benchmark features during lint validation, exercise package-metadata fixture dependencies, and fail contributor builds on compiler or Cargo lint warnings - [@dblock](https://github.com/dblock).
 - [#39](https://github.com/dblock/rust-crate-release/pull/39): Rebuild the tool package during extracted-archive validation instead of reusing an older installed executable when archive timestamps repeat, retain compiled dependency caches, and replace yanked `serde` and `pin-project-lite` lockfile entries so fresh offline fixtures and extracted consumers resolve supported patches - [@dblock](https://github.com/dblock).
+- [#42](https://github.com/dblock/rust-crate-release/pull/42): Leave a path dependency on the released package unchanged when it has no version requirement, where setting the release version failed with `dependency version must be a string` - [@dblock](https://github.com/dblock).
 
 ## [0.1.2] - 2026-11-12
 
