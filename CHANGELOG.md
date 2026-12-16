@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- [#46](https://github.com/dblock/rust-crate-release/pull/46): Pin every GitHub Action in the reusable workflow, the composite action, the project workflows, and the documented caller to a full commit SHA, with the version in a comment - [@dblock](https://github.com/dblock).
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

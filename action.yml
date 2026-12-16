@@ -69,7 +69,7 @@ runs:
         toolchain: ${{ inputs.toolchain }}
         components: rustfmt, clippy
     - name: Cache Rust Dependencies
-      uses: Swatinem/rust-cache@v2.9.3
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: |
           ${{ github.action_path }} -> target
@@ -115,7 +115,7 @@ runs:
       run: '"$RUNNER_TEMP/rcr-tool/bin/rcr" --root "$RCR_ROOT" actions prepare'
     - name: Preserve Exact Release
       id: preserve
-      uses: actions/upload-artifact@v7.0.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: rcr-release-${{ github.run_id }}-${{ github.run_attempt }}
         include-hidden-files: true
@@ -141,7 +141,7 @@ runs:
       run: '"$RUNNER_TEMP/rcr-tool/bin/rcr" --root "$RCR_ROOT" actions release'
     - name: Retain Final Diagnostics
       if: always() && steps.paths.outputs.directory != ''
-      uses: actions/upload-artifact@v7.0.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: rcr-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
         include-hidden-files: true
