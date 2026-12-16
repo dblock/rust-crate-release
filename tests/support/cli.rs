@@ -94,6 +94,7 @@ pub fn check(binary: &Path) -> Result {
         }),
         ("Semantic Release", check_semantic),
         ("Configuration and Run Binding", check_configuration),
+        ("Patch Branch Release", check_patch_branch),
         ("Unknown Changelogs", check_unknown_changelog),
         ("GitHub-Only Lifecycle", check_github),
         ("GitHub-Only Actions", check_github_actions),
@@ -947,6 +948,8 @@ fn check_configuration(binary: &Path) -> Result {
         "timezone = \"not-a-zone\"\n",
         "publication = \"github\"\ngithub-release = false\n",
         "publication = \"github\"\npublish-command = [\"must-not-run\"]\n",
+        "branches = [\"\"]\n",
+        "workflow = \"semantic\"\nbranches = [\"master\"]\n",
     ] {
         let path = fixture.temporary_directory().join("invalid.toml");
         fs::write(&path, config)?;
@@ -1005,6 +1008,117 @@ fn check_configuration(binary: &Path) -> Result {
     assert!(
         String::from_utf8_lossy(&wrong_attempt.stderr).contains("another GitHub run or attempt")
     );
+    Ok(())
+}
+
+fn check_patch_branch(binary: &Path) -> Result {
+    let fixture = GitProject::cargo_library()?;
+    let root = fixture.root();
+    let temporary = fixture.temporary_directory();
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    fs::write(
+        root.join("rcr.toml"),
+        "branches = [\"master\", \"0-1-stable\"]\nverification-delay-seconds = 0\n",
+    )?;
+    commit(root)?;
+    let master = git(&["rev-parse", "HEAD"])?;
+    let registry = temporary.join("registry");
+    let host = temporary.join("host");
+    let release = || {
+        let mut command = process(binary, root);
+        command
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("--test-host")
+            .arg(&host)
+            .arg("release");
+        command
+    };
+
+    // A branch that is not listed is refused before any edit or publication.
+    git(&["switch", "--create", "topic"])?;
+    git(&["push", "--set-upstream", "origin", "topic"])?;
+    let unlisted = release().output()?;
+    assert!(!unlisted.status.success());
+    assert!(unlisted.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&unlisted.stderr)
+            .contains("release requires a branch listed in branches")
+    );
+    assert_eq!(git(&["status", "--porcelain"])?, "");
+    assert_eq!(git(&["rev-parse", "HEAD"])?, master);
+    assert!(!registry.exists() && !host.exists());
+
+    // Actions guards compare the dispatched ref with the same exact names.
+    let outputs = temporary.join("action-output");
+    fs::write(&outputs, "")?;
+    let guard = |reference: &str| {
+        let mut command = process(binary, root);
+        command
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", reference)
+            .env("RUNNER_ENVIRONMENT", "github-hosted")
+            .env("RCR_DEFAULT_BRANCH", "master")
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env("GITHUB_OUTPUT", &outputs)
+            .args(["actions", "guard"]);
+        command
+    };
+    let refused = guard("refs/heads/topic").output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("listed in branches"));
+    success(guard("refs/heads/0-1-stable").output()?)?;
+    success(guard("refs/heads/master").output()?)?;
+
+    // A listed maintenance branch receives the release, the tag, and the next version.
+    git(&["switch", "--create", "0-1-stable", "master"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn answer() -> u8 {\n    43\n}\n",
+    )?;
+    git(&["commit", "--all", "--message", "Fix the answer"])?;
+    git(&["push", "--set-upstream", "origin", "0-1-stable"])?;
+    let completed = success(release().output()?)?;
+    assert_eq!(completed["version"], "0.1.0");
+    assert_eq!(completed["next_version"], "0.1.1");
+    assert_eq!(completed["verification"]["status"], "verified");
+    let released = completed["commit"].as_str().unwrap();
+    let development = completed["development_commit"].as_str().unwrap();
+    let remote = |reference: &str| -> Result<String> {
+        Ok(git(&["ls-remote", "origin", reference])?
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned())
+    };
+    assert_eq!(remote("refs/heads/0-1-stable")?, development);
+    assert_eq!(remote("refs/tags/v0.1.0")?, released);
+    assert_eq!(remote("refs/heads/master")?, master);
+    assert_eq!(remote("refs/heads/topic")?, master);
+    assert_eq!(git(&["rev-parse", "master"])?, master);
+    assert_eq!(git(&["symbolic-ref", "--short", "HEAD"])?, "0-1-stable");
+    assert_eq!(git(&["rev-parse", "HEAD"])?, development);
+    assert_eq!(git(&["status", "--porcelain"])?, "");
+    assert!(fs::read_to_string(root.join("Cargo.toml"))?.contains("version = \"0.1.1\""));
+    assert!(
+        git(&["show", "master:Cargo.toml"])?.contains("version = \"0.1.0\""),
+        "the default branch must keep its own version"
+    );
+    assert_eq!(
+        fs::read(registry.join("release-fixture-0.1.0.crate"))?,
+        fs::read(completed["archive"].as_str().unwrap())?
+    );
+    let hosted: Value =
+        serde_json::from_slice(&fs::read(host.join("v0.1.0").join("release.json"))?)?;
+    assert_eq!(hosted["commit"], released);
     Ok(())
 }
 

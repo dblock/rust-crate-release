@@ -100,7 +100,7 @@ Check the run's summary and your crate on crates.io. If a release fails, [check 
 
 ### Advanced Usage
 
-For custom before/after release behavior, including editing files, see [Custom Hooks](docs/releases.md#custom-hooks). Use [CLI and Configuration](docs/cli.md) for local commands and overrides, or [Semantic Releases](docs/semantic.md) to choose versions from commit messages.
+For custom before/after release behavior, including editing files, see [Custom Hooks](docs/releases.md#custom-hooks). Use [CLI and Configuration](docs/cli.md) for local commands and overrides, or [Semantic Releases](docs/semantic.md) to choose versions from commit messages. To release patches from a maintenance branch, see [Patch Branches](docs/cli.md#patch-branches).
 
 For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). SDK users upgrading from 0.1.2 should read [Upgrading](UPGRADING.md).
 

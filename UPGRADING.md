@@ -1,6 +1,6 @@
 # Upgrading
 
-## 0.1.2 to 0.1.3
+## 0.1.2 to 0.2.0
 
 [#39](https://github.com/dblock/rust-crate-release/pull/39) adds opt-in GitHub-only releases without a Cargo archive or registry publisher. Existing CLI configurations continue to publish exact Cargo archives to crates.io by default.
 

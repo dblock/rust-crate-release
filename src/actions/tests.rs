@@ -15,7 +15,7 @@ fn guards_require_manual_default_branch_hosted_oidc_context() -> Result {
     .into_iter()
     .map(|(key, value)| (key.into(), value.into()))
     .collect();
-    guard(&|key| valid.get(key).cloned())?;
+    guard(&|key| valid.get(key).cloned(), &[])?;
     for (key, value) in [
         ("GITHUB_EVENT_NAME", "push"),
         ("GITHUB_REF", "refs/heads/topic"),
@@ -25,8 +25,51 @@ fn guards_require_manual_default_branch_hosted_oidc_context() -> Result {
     ] {
         let mut invalid = valid.clone();
         invalid.insert(key.into(), value.into());
-        assert!(guard(&|key| invalid.get(key).cloned()).is_err());
+        assert!(guard(&|key| invalid.get(key).cloned(), &[]).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn guards_accept_only_exactly_listed_branches_when_branches_are_configured() -> Result {
+    let values = |reference: &str| -> BTreeMap<String, String> {
+        [
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", "https://github.com"),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REF", reference),
+            ("RCR_DEFAULT_BRANCH", "main"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect()
+    };
+    let listed = ["main".to_owned(), "1-2-stable".to_owned()];
+    for reference in ["refs/heads/main", "refs/heads/1-2-stable"] {
+        let values = values(reference);
+        guard(&|key| values.get(key).cloned(), &listed)?;
+    }
+    for reference in [
+        "refs/heads/topic",
+        "refs/heads/1-2-stable-extra",
+        "refs/heads/1-2",
+        "refs/tags/1-2-stable",
+        "1-2-stable",
+    ] {
+        let values = values(reference);
+        let error = guard(&|key| values.get(key).cloned(), &listed).unwrap_err();
+        assert!(error.to_string().contains("listed in branches"));
+    }
+    // The list replaces the default branch instead of extending it.
+    let default = values("refs/heads/main");
+    assert!(guard(&|key| default.get(key).cloned(), &["1-2-stable".to_owned()]).is_err());
+    // Patterns are compared as literal names.
+    let stable = values("refs/heads/1-2-stable");
+    assert!(guard(&|key| stable.get(key).cloned(), &["*-stable".to_owned()]).is_err());
+    let mut pushed = values("refs/heads/1-2-stable");
+    pushed.insert("GITHUB_EVENT_NAME".into(), "push".into());
+    assert!(guard(&|key| pushed.get(key).cloned(), &listed).is_err());
     Ok(())
 }
 

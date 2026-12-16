@@ -139,6 +139,8 @@ pub struct Configuration {
     pub manifest: PathBuf,
     /// Empty selects Actions repository metadata or the remote's advertised HEAD.
     pub default_branch: String,
+    /// Exact names of the branches a release may run from; empty selects only the default branch.
+    pub branches: Vec<String>,
     pub remote: String,
     pub timezone: String,
     pub changelog: PathBuf,
@@ -171,6 +173,7 @@ impl Default for Configuration {
             workflow: Mode::Numeric,
             manifest: "Cargo.toml".into(),
             default_branch: String::new(),
+            branches: Vec::new(),
             remote: "origin".into(),
             timezone: "UTC".into(),
             changelog: "CHANGELOG.md".into(),
@@ -208,6 +211,24 @@ impl Configuration {
             }
         }
         Git::default_branch(root, &self.remote)
+    }
+
+    /// Selects the checked-out branch when it is listed; without a list, only the default branch.
+    fn release_branch(&self, root: &Path, default: &str) -> Result<String> {
+        if self.branches.is_empty() {
+            return Ok(default.into());
+        }
+        let current = crate::command::text(crate::command::run(
+            root,
+            "git",
+            &["symbolic-ref", "--short", "HEAD"],
+        )?)?;
+        if !self.branches.contains(&current) {
+            return Err(Error::invalid(
+                "release requires a branch listed in branches",
+            ));
+        }
+        Ok(current)
     }
 
     fn hosting_repository(
@@ -294,6 +315,14 @@ impl Configuration {
                 ));
             }
             _ => {}
+        }
+        if config.branches.iter().any(String::is_empty) {
+            return Err(Error::invalid("branches requires nonempty branch names"));
+        }
+        if matches!(config.workflow, Mode::Semantic) && !config.branches.is_empty() {
+            return Err(Error::invalid(
+                "semantic releases do not accept branches; they run from the default branch",
+            ));
         }
         if matches!(config.workflow, Mode::Semantic)
             && (config.placeholder.is_some() || !config.sections.is_empty())
@@ -862,7 +891,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         ));
     }
     let values = |key: &str| std::env::var(key).ok();
-    let branch = config.branch(&root, &values)?;
+    let default_branch = config.branch(&root, &values)?;
+    let branch = config.release_branch(&root, &default_branch)?;
     let repository = Arc::new(Git::new(&root, &branch, &config.remote)?);
     let hosting_repository = if cli.test_registry.is_none() && cli.test_host.is_none() {
         config.hosting_repository(&root, &values)?
@@ -983,7 +1013,10 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         });
     }
     if let Some(repository) = hosting_repository {
-        workflow.components.host = Some(Arc::new(GitHubReleaseHost::new(&repository)?));
+        // A release from another listed branch must not replace the latest release.
+        workflow.components.host = Some(Arc::new(
+            GitHubReleaseHost::new(&repository)?.latest(branch == default_branch),
+        ));
     }
     if let Some(path) = cli.test_host {
         workflow.components.host = Some(Arc::new(crate::testing::DirectoryReleaseHost::new(
@@ -1143,6 +1176,40 @@ mod tests {
         );
         config.github_release = false;
         assert_eq!(config.hosting_repository(root, &|_| None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn listed_branches_replace_the_default_branch_and_reject_other_checkouts() -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let mut config = Configuration::load(root, None)?;
+        assert!(config.branches.is_empty());
+        crate::command::run(root, "git", &["switch", "--create", "1-2-stable"])?;
+        // Without a list, the default branch is selected whatever is checked out.
+        assert_eq!(config.release_branch(root, "master")?, "master");
+        config.branches = vec!["master".into(), "1-2-stable".into()];
+        assert_eq!(config.release_branch(root, "master")?, "1-2-stable");
+        crate::command::run(root, "git", &["switch", "master"])?;
+        assert_eq!(config.release_branch(root, "master")?, "master");
+        config.branches = vec!["1-2-stable".into()];
+        let error = config.release_branch(root, "master").unwrap_err();
+        assert!(error.to_string().contains("listed in branches"));
+        config.branches = vec!["*".into(), "mast*".into(), "master-extra".into()];
+        assert!(config.release_branch(root, "master").is_err());
+        for (source, message) in [
+            ("branches = [\"\"]\n", "nonempty branch names"),
+            (
+                "workflow = \"semantic\"\nbranches = [\"master\"]\n",
+                "semantic releases do not accept branches",
+            ),
+        ] {
+            fs::write(root.join("rcr.toml"), source)?;
+            let error = Configuration::load(root, None).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        fs::write(root.join("rcr.toml"), "branches = [\"1-2-stable\"]\n")?;
+        assert_eq!(Configuration::load(root, None)?.branches, ["1-2-stable"]);
         Ok(())
     }
 

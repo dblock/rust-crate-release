@@ -65,6 +65,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `workflow = "semantic"` | Choose versions and notes from [commit messages](semantic.md). |
 | `manifest = "crates/widget/Cargo.toml"` | Select a workspace member with an explicit version. |
 | `default-branch = "main"` | Override automatic default-branch discovery. |
+| `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
 | `github-repository = "acme/widget"` | Override automatic GitHub repository discovery. |
 
 Unknown settings, invalid values, and incompatible changelog/workflow choices are rejected. Validation commands are argument arrays, not shell scripts; use an explicit shell command if you need shell syntax.
@@ -100,6 +101,24 @@ Numeric changelog updates default to `automatic`. Set `keep-a-changelog` or `int
 ### Repository Discovery
 
 `default-branch` overrides discovery. In GitHub Actions, discovery uses `RCR_DEFAULT_BRANCH` supplied from the caller's repository metadata, then `repository.default_branch` in `GITHUB_EVENT_PATH`; otherwise it queries the configured remote's advertised HEAD. If it cannot find one, set `default-branch` explicitly. rcr never assumes the current branch is the default.
+
+### Patch Branches
+
+By default a release runs only from the default branch. To release a patch from a maintenance branch, list the exact branch names:
+
+```toml
+branches = ["main", "1-2-stable"]
+```
+
+Names are exact, not patterns. The list replaces the default, so include the default branch to keep releasing from it. rcr reads `rcr.toml` from the checkout, so commit the setting on every branch you release from.
+
+rcr releases the checked-out branch when it is listed. Any other branch is refused before files are edited. The checkout must match that branch on the remote. The release commit, tag, and next development version are pushed to that branch. The default branch is not touched.
+
+A GitHub Release created from a listed branch other than the default is not marked as the latest release, so a patch to an older line never replaces it. Releases from the default branch are unchanged. If the maintenance branch is your newest line, mark the release as latest on GitHub afterward.
+
+`workflow = "semantic"` rejects `branches`. Semantic versions come from commit history, and a maintenance branch could select a version that belongs to a newer line.
+
+In GitHub Actions, dispatch the release workflow from the maintenance branch, for example `gh workflow run release.yml --ref 1-2-stable`. See [Release a Patch From a Maintenance Branch](actions.md#release-a-patch-from-a-maintenance-branch).
 
 GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `github-release = false` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
 
@@ -179,7 +198,7 @@ Pass the same file with `--inputs` for publication. rcr rechecks source ancestry
 
 In Actions, inputs are bound to repository/workflow/run/attempt. A new run or attempt cannot automatically resume an old file. The hidden `--github-artifact-id` selects a stored upload whose metadata and bytes must match before publication; an ID or successful upload step alone is not proof.
 
-The composite action calls `rcr actions guard`, `prepare`, and `release` internally. They require manual/default-branch hosted execution, use Git's rcr directory, and write outputs to `GITHUB_OUTPUT`. They honor `RCR_CONFIG`; preparation also reads `RCR_VERSION`, and release reads `RCR_ARTIFACT_ID` and the saved inputs. Use the supplied Actions integration rather than assembling these internal commands yourself.
+The composite action calls `rcr actions guard`, `prepare`, and `release` internally. They require manual hosted execution on the default branch or a branch listed in `branches`, use Git's rcr directory, and write outputs to `GITHUB_OUTPUT`. They honor `RCR_CONFIG`; preparation also reads `RCR_VERSION`, and release reads `RCR_ARTIFACT_ID` and the saved inputs. Use the supplied Actions integration rather than assembling these internal commands yourself.
 
 ## Isolated Tests
 

@@ -106,7 +106,7 @@ jobs:
 
 Both refs select the tool's release, not your crate's version. Keep `uses` and `tool-ref` pinned to the same reviewed tag or commit. The optional `version` input selects your crate's release version; when empty, numeric releases use the manifest version. An optional `config` input selects another configuration file relative to your project root.
 
-The reusable workflow supplies an Ubuntu GitHub-hosted runner, full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch on the actual default branch. It exposes `version` and JSON `verification` outputs.
+The reusable workflow supplies an Ubuntu GitHub-hosted runner, full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch from a branch. rcr then stops the run unless that branch is the actual default branch or is listed in [`branches`](cli.md#patch-branches). It exposes `version` and JSON `verification` outputs.
 
 | Permission | Purpose |
 | --- | --- |
@@ -147,11 +147,26 @@ rcr verify --name widget --release-version 0.1.1 \
 
 Registry visibility can lag upload acceptance. A `not_visible` verification result is a successful but unverified release outcome; it does not prevent hosting/development or authorize republishing. Run the read-only verification command later. Authentication, transport, metadata, or checksum errors remain failures. See [Diagnostics and Recovery](recovery.md) before retrying partial success; do not blindly dispatch again after a failed push or hosting step.
 
+## Release a Patch From a Maintenance Branch
+
+List the exact branches a release may run from in `rcr.toml`, as described in [Patch Branches](cli.md#patch-branches). Commit that setting and the caller workflow on the maintenance branch, because both are read from the dispatched branch.
+
+In **Settings > Environments > release**, add the maintenance branch to the allowed deployment branches. Its branch rules must allow the release pushes, like the default branch.
+
+Then dispatch the workflow from that branch:
+
+```sh
+gh workflow run release.yml --repo acme/widget --ref 1-2-stable
+```
+
+The release commit, tag, and next development version are pushed to the maintenance branch. The default branch is not touched, and the GitHub Release is not marked as the latest release.
+
 ## Troubleshooting
 
 | Symptom | What to Do |
 | --- | --- |
-| Workflow is skipped | Run it on your default branch using a GitHub-hosted runner. |
+| Workflow is skipped | Dispatch it manually from a branch, not from a tag or another event. |
+| Guard step fails | Run it on your default branch, or a branch listed in [`branches`](cli.md#patch-branches), using a GitHub-hosted runner. |
 | Authentication fails | Check that the crate exists and its saved publisher matches your repository, `release.yml`, and `release` environment. Confirm `id-token: write`. |
 | Stored-token guard fails | Remove `CARGO_REGISTRY_TOKEN` and any separate authentication action from the job. |
 | Artifact verification fails | Check `actions: read` and the upload step. Do not bypass verification. |
@@ -164,7 +179,7 @@ The sections below are advanced reference. They are not additional setup steps.
 
 ## Custom Jobs with the Composite Action
 
-Use `dblock/rust-crate-release@v0.1.2` for custom job layouts beyond the reusable workflow's `setup-command` hook. A composite cannot impose job-level environment, permissions, concurrency, or checkout policy. Supply them explicitly:
+Use `dblock/rust-crate-release@v0.1.2` for custom job layouts beyond the reusable workflow's `setup-command` hook. A composite cannot impose job-level environment, permissions, concurrency, or checkout policy. Supply them explicitly. The `if` condition below limits the job to the default branch; relax it when you release from other listed [`branches`](cli.md#patch-branches):
 
 ```yaml
 name: Release
