@@ -1,6 +1,8 @@
 //! Idempotent GitHub Releases and retained Cargo archive assets.
 
+use crate::markdown::has_meaningful_notes;
 use crate::package::{Artifact, checksum};
+use crate::semantic::SemanticHistory;
 use crate::{Error, Release, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION};
@@ -11,10 +13,69 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
 const TEST_TOKEN: &str = "rcr-loopback-test-token";
+
+/// Reads and renders release notes before preparation; the engine retains the result for recovery.
+pub trait ReleaseNotes: Send + Sync {
+    fn generate(&self, source_commit: &str, version: &semver::Version) -> Result<String>;
+}
+
+/// GitHub's PR-based generated notes, bounded by the previous stable tag and captured source.
+pub struct GitHubPullRequestNotes {
+    history: Arc<dyn SemanticHistory>,
+    github: GitHubReleaseHost,
+}
+
+#[derive(Deserialize)]
+struct GeneratedNotes {
+    body: String,
+}
+
+impl GitHubPullRequestNotes {
+    pub fn new(history: Arc<dyn SemanticHistory>, github: GitHubReleaseHost) -> Self {
+        Self { history, github }
+    }
+}
+
+impl ReleaseNotes for GitHubPullRequestNotes {
+    fn generate(&self, source_commit: &str, version: &semver::Version) -> Result<String> {
+        let history = self.history.read(source_commit)?;
+        let github = &self.github;
+        let token = github.token()?;
+        let mut parameters = json!({
+            "tag_name": format!("v{version}"),
+            "target_commitish": source_commit,
+        });
+        if let Some(previous) = history.last_release {
+            parameters["previous_tag_name"] = previous.tag.into();
+        }
+        let request = github.request(
+            github
+                .client
+                .post(github.url("/generate-notes")?)
+                .json(&parameters),
+            &token,
+        )?;
+        let response = send(request, "GitHub release notes generation")?;
+        expect_status(&response, StatusCode::OK, "GitHub release notes generation")?;
+        let notes: GeneratedNotes = decode(response, "GitHub release notes generation")?;
+        // GitHub always appends a comparison link, even when no PR was merged.
+        let content = notes
+            .body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("**Full Changelog**"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !has_meaningful_notes(&content)? {
+            return Err(Error::invalid("GitHub generated empty release notes"));
+        }
+        Ok(notes.body)
+    }
+}
 
 /// Hosts an already tagged release; this interface never creates or moves Git refs.
 pub trait ReleaseHost: Send + Sync {
@@ -33,7 +94,7 @@ pub trait ReleaseHost: Send + Sync {
     }
 }
 
-/// The public GitHub REST API, with credentials acquired only during publication.
+/// The public GitHub REST API, with credentials acquired only for API operations.
 pub struct GitHubReleaseHost {
     repository: String,
     api: Url,
@@ -793,6 +854,66 @@ mod tests {
     const ASSET_NAME: &str = "release-fixture-0.1.0.crate";
     const NOTES: &str = "## Changes\n\n- Retain the checked Cargo archive.\n";
 
+    #[test]
+    fn generated_pull_request_notes_bind_the_range_and_reject_api_failures() -> Result {
+        use crate::semantic::{SemanticHistoryData, SemanticTag};
+        struct History(bool);
+        impl SemanticHistory for History {
+            fn read(&self, _: &str) -> Result<SemanticHistoryData> {
+                Ok(SemanticHistoryData {
+                    last_release: self.0.then(|| SemanticTag {
+                        tag: "v0.0.1".into(),
+                        version: Version::new(0, 0, 1),
+                        commit: "a".repeat(40),
+                    }),
+                    commits: Vec::new(),
+                })
+            }
+        }
+        for previous in [false, true] {
+            let server = Server::new();
+            let notes = GitHubPullRequestNotes::new(Arc::new(History(previous)), server.host());
+            assert_eq!(
+                notes.generate(&"b".repeat(40), &Version::new(0, 1, 0))?,
+                NOTES
+            );
+            {
+                let state = server.state.lock().unwrap();
+                let request: Value = serde_json::from_slice(&state.mutations[0].body)?;
+                assert_eq!(request["tag_name"], "v0.1.0");
+                assert_eq!(request["target_commitish"], "b".repeat(40));
+                assert_eq!(
+                    request.get("previous_tag_name"),
+                    previous.then_some(&json!("v0.0.1"))
+                );
+                assert!(state.release.is_none());
+                assert!(state.api_authenticated);
+            }
+            for response in [
+                json!({"body":""}),
+                json!({"body":"## Changes\n\n<!-- Empty. -->"}),
+                json!({"body":"\n\n**Full Changelog**: https://github.com/owner/repository/compare/v0.0.1...v0.1.0"}),
+                json!({"body":"## What's Changed\n\n\n**Full Changelog**: https://github.com/owner/repository/commits/v0.1.0"}),
+                json!({}),
+            ] {
+                server.state.lock().unwrap().generated_notes = Some(response);
+                assert!(
+                    notes
+                        .generate(&"b".repeat(40), &Version::new(0, 1, 0))
+                        .is_err()
+                );
+            }
+            server.state.lock().unwrap().lookup_failure =
+                Some((403, br#"{"message":"Forbidden"}"#.to_vec()));
+            assert!(
+                notes
+                    .generate(&"b".repeat(40), &Version::new(0, 1, 0))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     struct Mutation {
         method: String,
         path: String,
@@ -807,6 +928,7 @@ mod tests {
         mutations: Vec<Mutation>,
         requests: usize,
         lookup_failure: Option<(u16, Vec<u8>)>,
+        generated_notes: Option<Value>,
         redirect_downloads: bool,
         unsafe_redirect: Option<String>,
         download_auth_leaked: bool,
@@ -1069,6 +1191,22 @@ mod tests {
             path: request.target.clone(),
             body: request.body.clone(),
         });
+        if request.method == "POST" && suffix == "/generate-notes" {
+            if let Some((status, body)) = &state.lookup_failure {
+                return Reply {
+                    status: *status,
+                    body: body.clone(),
+                    location: None,
+                };
+            }
+            return reply(
+                200,
+                state
+                    .generated_notes
+                    .clone()
+                    .unwrap_or_else(|| json!({"body": NOTES})),
+            );
+        }
         if request.method == "POST" && suffix.is_empty() {
             let mut release: Value = serde_json::from_slice(&request.body).unwrap();
             release["id"] = json!(7);

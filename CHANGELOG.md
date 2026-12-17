@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#47](https://github.com/dblock/rust-crate-release/pull/47): Add `changelog-format = "github-release-notes"` to generate and retain GitHub's PR-based release notes for numeric releases, without a checked-in changelog - [@dblock](https://github.com/dblock).
+
 ## [0.2.1] - 2026-12-16
 
 ### Changed

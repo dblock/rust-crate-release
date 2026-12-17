@@ -93,6 +93,7 @@ pub fn check(binary: &Path) -> Result {
             check_without_configuration(binary, None, None)
         }),
         ("Semantic Release", check_semantic),
+        ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
         ("Unknown Changelogs", check_unknown_changelog),
@@ -950,6 +951,11 @@ fn check_configuration(binary: &Path) -> Result {
         "publication = \"github\"\npublish-command = [\"must-not-run\"]\n",
         "branches = [\"\"]\n",
         "workflow = \"semantic\"\nbranches = [\"master\"]\n",
+        "release-notes = \"pull-requests\"\n",
+        "workflow = \"semantic\"\nchangelog-format = \"github-release-notes\"\n",
+        "changelog-format = \"github-release-notes\"\nsections = [\"Added\"]\n",
+        "changelog-format = \"github-release-notes\"\nplaceholder = \"- Your contribution here.\"\n",
+        "changelog-format = \"generated\"\n",
     ] {
         let path = fixture.temporary_directory().join("invalid.toml");
         fs::write(&path, config)?;
@@ -960,6 +966,35 @@ fn check_configuration(binary: &Path) -> Result {
             .output()?;
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
+        git.assert_clean()?;
+    }
+    for (config, test_registry, message) in [
+        (
+            "changelog-format = \"github-release-notes\"\n",
+            false,
+            "GitHub release notes require a GitHub repository",
+        ),
+        (
+            "changelog-format = \"github-release-notes\"\ngithub-repository = \"owner/repository\"\n",
+            true,
+            "simulated publication requires a loopback GitHub notes API",
+        ),
+    ] {
+        let path = fixture.temporary_directory().join("github-notes.toml");
+        fs::write(&path, config)?;
+        let mut command = process(binary, fixture.root());
+        if test_registry {
+            command
+                .arg("--test-registry")
+                .arg(fixture.temporary_directory().join("github-notes-registry"));
+        }
+        let output = command.arg("--config").arg(path).arg("prepare").output()?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         git.assert_clean()?;
     }
     let flags = process(binary, fixture.root())
@@ -1119,6 +1154,90 @@ fn check_patch_branch(binary: &Path) -> Result {
     let hosted: Value =
         serde_json::from_slice(&fs::read(host.join("v0.1.0").join("release.json"))?)?;
     assert_eq!(hosted["commit"], released);
+    Ok(())
+}
+
+fn check_pull_request_notes(binary: &Path) -> Result {
+    let fixture = github_project()?;
+    let root = fixture.root();
+    let git = Git::new(root, "master", "origin")?;
+    let previous = git.inspect()?.head;
+    git.ensure_tag("v0.0.1", &previous)?;
+    let config = root.join("rcr.toml");
+    fs::write(
+        &config,
+        format!(
+            "{}\ngithub-repository = \"owner/repository\"\nchangelog-format = \"github-release-notes\"\n",
+            fs::read_to_string(&config)?,
+        ),
+    )?;
+    fs::remove_file(root.join("CHANGELOG.md"))?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Internal implementation detail"],
+        vec!["push", "origin", "master"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    let merged = git.inspect()?.head;
+    let api = artifacts::Server::new(Vec::new())?;
+    let expected_notes = "## What's Changed\n\n* Support isolated sessions by @dev in https://github.com/owner/repository/pull/42\n";
+    api.metadata.lock().unwrap()["generated_notes"] = serde_json::json!({"body":expected_notes});
+    let host = fixture
+        .temporary_directory()
+        .join("pull-request-notes-host");
+    let invoke = || {
+        let mut command = process(binary, root);
+        command
+            .arg("--test-host")
+            .arg(&host)
+            .arg("--test-github-api")
+            .arg(&api.endpoint);
+        command
+    };
+    let prepared = success(
+        invoke()
+            .args(["prepare", "--save-inputs", ".git/rcr/pr-notes.json"])
+            .output()?,
+    )?;
+    assert_eq!(prepared["version"], "0.1.0");
+    {
+        let requests = api.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /repos/owner/repository/releases/generate-notes "));
+        let parameters: Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1)?;
+        assert_eq!(parameters["tag_name"], "v0.1.0");
+        assert_eq!(parameters["target_commitish"], merged);
+        assert_eq!(parameters["previous_tag_name"], "v0.0.1");
+    }
+    api.metadata.lock().unwrap()["generated_notes"] =
+        serde_json::json!({"body":"Different notes after preparation."});
+    let release = || {
+        let mut command = invoke();
+        command.args(["release", "--inputs", ".git/rcr/pr-notes.json"]);
+        command
+    };
+    let completed = success(release().output()?)?;
+    assert_eq!(completed["version"], "0.1.0");
+    assert_eq!(completed["next_version"], "0.1.1");
+    let hosted: Value = serde_json::from_slice(&fs::read(host.join("v0.1.0/release.json"))?)?;
+    let notes = hosted["notes"].as_str().unwrap();
+    assert_eq!(notes, expected_notes);
+    assert!(!root.join("CHANGELOG.md").exists());
+    assert_eq!(
+        completed["captured"]["release_notes"],
+        prepared["captured"]["release_notes"]
+    );
+    assert_eq!(success(release().output()?)?["commit"], completed["commit"]);
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
+    git.assert_clean()?;
     Ok(())
 }
 

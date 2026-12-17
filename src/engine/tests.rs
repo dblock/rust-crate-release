@@ -143,7 +143,16 @@ fn numeric_release_reconciles_real_outputs_and_verifies_after_manifest_advances(
 fn disabled_changelog_preserves_existing_files_and_releases_without_any_path() -> Result {
     use crate::changelog::NoChangelog;
 
-    for semantic in [false, true] {
+    struct Notes(AtomicUsize);
+    impl ReleaseNotes for Notes {
+        fn generate(&self, _: &str, _: &Version) -> Result<String> {
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+            Ok("- release without a changelog, from the PR description".into())
+        }
+    }
+
+    for mode in 0..3 {
+        let semantic = mode == 1;
         let mut fixture = Fixture::new()?;
         let path = fixture.project.root().join("CHANGELOG.md");
         if semantic {
@@ -156,6 +165,11 @@ fn disabled_changelog_preserves_existing_files_and_releases_without_any_path() -
         } else {
             fs::write(&path, "Not a valid changelog.\n")?;
         }
+        if mode == 2 {
+            fixture.engine = fixture
+                .engine
+                .release_notes(Arc::new(Notes(AtomicUsize::new(0))));
+        }
         let original = fs::read(&path).ok();
         let tree = fixture.git.stage_changes()?;
         fixture
@@ -165,11 +179,19 @@ fn disabled_changelog_preserves_existing_files_and_releases_without_any_path() -
         fixture.engine.components.changelog = Arc::new(NoChangelog);
         let output = fixture.engine.release(ReleaseRequest::default())?;
         assert_eq!(fs::read(&path).ok(), original);
-        assert!(output.notes().contains(if semantic {
+        assert!(output.notes().contains(if mode != 0 {
             "release without a changelog"
         } else {
             "Release 0.1.0."
         }));
+        assert_eq!(
+            output.release().version(),
+            &Version::new(
+                if semantic { 1 } else { 0 },
+                if semantic { 0 } else { 1 },
+                0
+            )
+        );
         assert!(matches!(
             output.verification(),
             Verification::Verified { .. }
@@ -182,6 +204,37 @@ fn disabled_changelog_preserves_existing_files_and_releases_without_any_path() -
         })?;
         assert_eq!(fixture.publisher.publication_count(), 1);
         assert_eq!(fs::read(&path).ok(), original);
+        if mode == 2 {
+            let rejected = |engine: &ReleaseWorkflow, captured: CapturedInputs| {
+                engine
+                    .release(ReleaseRequest {
+                        captured: Some(captured),
+                        ..ReleaseRequest::default()
+                    })
+                    .unwrap_err()
+                    .to_string()
+            };
+            let mut missing = output.captured().clone();
+            missing.release_notes = None;
+            assert!(
+                rejected(&fixture.engine, missing)
+                    .contains("captured source inputs are missing generated release notes")
+            );
+            let provider = fixture.engine.components.release_notes.take();
+            assert!(
+                rejected(&fixture.engine, output.captured().clone())
+                    .contains("captured release notes require a release notes provider")
+            );
+            fixture.engine.components.release_notes = provider;
+            fixture.engine = fixture
+                .engine
+                .semantic(Arc::new(GitHistory::new((*fixture.git).clone())));
+            assert!(
+                rejected(&fixture.engine, output.captured().clone())
+                    .contains("custom release notes require a numeric workflow")
+            );
+            assert_eq!(fixture.publisher.publication_count(), 1);
+        }
         NoChangelog.release_file(
             fixture.project.root(),
             &Version::new(0, 1, 0),

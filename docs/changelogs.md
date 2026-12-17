@@ -20,7 +20,7 @@ Before each release, replace the empty section with real notes. rcr turns `[Unre
 
 Intridea headings such as `## 0.1.1 (Next)` with a `- Your contribution here.` placeholder are also detected automatically. Matching dated version headings allow detection during recovery after the unreleased section has been consumed. Detection uses real Markdown headings, not examples inside code blocks or quotes.
 
-An existing empty, unknown, or mixed-format file stops the release before source edits. Set `changelog-format = "keep-a-changelog"` or `"intridea"` to select a format explicitly, or `"disabled"` to leave the file untouched. Explicit handwritten formats still require a valid changelog with meaningful notes. The `changelog` setting selects another path; automatic detection uses that path rather than scanning other files.
+An existing empty, unknown, or mixed-format file stops the release before source edits. Set `changelog-format = "keep-a-changelog"` or `"intridea"` to select a format explicitly, `"github-release-notes"` to use [GitHub Release Notes](#github-release-notes) instead of a file, or `"disabled"` to leave the file untouched. Explicit handwritten formats still require a valid changelog with meaningful notes. The `changelog` setting selects another path; automatic detection uses that path rather than scanning other files.
 
 Semantic releases generate notes and update the changelog by default, including when `automatic` is explicitly selected. To generate notes from commit messages, follow [Semantic Releases](semantic.md). Set `changelog-format = "disabled"` to keep generated notes without file updates.
 
@@ -37,6 +37,18 @@ The `Changelog` trait separates source transformations from file edits. `release
 `IntrideaChangelog::default()` releases a unique `X.Y.Z (Next)` heading as `X.Y.Z (YYYY/MM/DD)`. At least one real `- Your contribution here.` prompt is required; all matching prompts outside code, quotes, and HTML examples are removed. `IntrideaChangelog::new(prompt)?` selects another single-line prompt. Next-development preparation carries direct category headings and adds a prompt below each, without copying historical notes or deeper subsections. Heading levels are retained.
 
 Matching existing release sections are reused without changing their dates; supplied captured notes must match. Duplicate or malformed release headings, ambiguous pending sections, empty notes, conflicting next sections, and non-increasing next versions fail. Keep a Changelog updates an optional HTTP comparison definition from `vOLD...BRANCH` to `vNEW...BRANCH` and adds the released comparison. Before a first release there is no earlier tag to compare with, so `[Unreleased]` may link the branch history instead, as in `https://github.com/acme/widget/commits/main`. The first release changes it to `vNEW...BRANCH` and links the new version to its release page, `releases/tag/vNEW`. Unprefixed numeric tags and other tag prefixes are also supported; next-development preparation verifies the comparison baseline. Duplicate, multiline, and unsupported link definitions fail rather than being guessed.
+
+## GitHub Release Notes
+
+Numeric releases can use GitHub's PR-based release notes without changing version selection. Set this option in `rcr.toml` to publish notes without maintaining a changelog file:
+
+```toml
+changelog-format = "github-release-notes"
+```
+
+The [GitHub generator](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes) uses merged pull requests, their authors, and repository release-note configuration rather than individual commit subjects. The request uses the captured source SHA and the highest reachable stable `vX.Y.Z` tag as its baseline. Without a stable tag, GitHub selects its default baseline. The manifest or explicit override still selects the release version, and next-development preparation keeps its numeric defaults.
+
+Generation happens during preparation and requires full Git history, a GitHub repository, and GitHub authentication through `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth`. It uses the same Contents write permission as release publication, but creates no tag or release. An API error or empty notes stops preparation. The generated text is retained with the source inputs; publication and retries reuse it even after PRs, repository configuration, tags, or the manifest change. Any existing changelog file is left untouched. This format does not accept `placeholder` or `sections` and cannot be combined with semantic mode.
 
 ## Generated Changelogs
 

@@ -11,7 +11,7 @@ use crate::engine::{
 use crate::execution::{ExecutionContext, execution_provider};
 use crate::git::{Git, GitHistory, ReleaseRepository};
 use crate::hooks::LifecycleHook;
-use crate::hosting::GitHubReleaseHost;
+use crate::hosting::{GitHubPullRequestNotes, GitHubReleaseHost};
 use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject};
 use crate::registry::{CratesIoPublisher, PackagePublisher};
 use crate::store::DirectoryReleaseStore;
@@ -52,6 +52,9 @@ pub struct Cli {
     /// Explicit isolated hosting adapter; never contacts GitHub.
     #[arg(long, global = true, hide = true)]
     pub test_host: Option<PathBuf>,
+    /// Explicit loopback GitHub PR API; never reads real credentials.
+    #[arg(long, global = true, hide = true)]
+    pub test_github_api: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -120,6 +123,7 @@ pub enum ChangelogFormat {
     KeepAChangelog,
     Intridea,
     Generated,
+    GithubReleaseNotes,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -308,8 +312,14 @@ impl Configuration {
         }
         match (config.workflow, config.changelog_format) {
             (Mode::Numeric, Some(ChangelogFormat::Generated))
-            | (Mode::Semantic, Some(ChangelogFormat::Intridea | ChangelogFormat::KeepAChangelog)) =>
-            {
+            | (
+                Mode::Semantic,
+                Some(
+                    ChangelogFormat::Intridea
+                    | ChangelogFormat::KeepAChangelog
+                    | ChangelogFormat::GithubReleaseNotes,
+                ),
+            ) => {
                 return Err(Error::invalid(
                     "changelog format is incompatible with workflow",
                 ));
@@ -331,11 +341,13 @@ impl Configuration {
                 "generated changelogs do not accept handwritten templates",
             ));
         }
-        if matches!(config.changelog_format(), ChangelogFormat::Disabled)
-            && (config.placeholder.is_some() || !config.sections.is_empty())
+        if matches!(
+            config.changelog_format(),
+            ChangelogFormat::Disabled | ChangelogFormat::GithubReleaseNotes
+        ) && (config.placeholder.is_some() || !config.sections.is_empty())
         {
             return Err(Error::invalid(
-                "disabled changelogs do not accept handwritten templates",
+                "disabled changelogs and GitHub release notes do not accept handwritten templates",
             ));
         }
         config.verifier()?;
@@ -956,29 +968,54 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     };
     if matches!(config.workflow, Mode::Semantic) {
         workflow = workflow.semantic(Arc::new(GitHistory::new((*repository).clone())));
-    }
-    workflow.components.changelog =
-        match config.changelog_format() {
-            ChangelogFormat::Automatic => Arc::new(AutomaticChangelog::new(
-                ChangelogTemplate::new(config.placeholder.clone(), config.sections.clone())?,
-            )),
-            ChangelogFormat::Disabled => Arc::new(NoChangelog),
-            ChangelogFormat::Intridea => {
-                if !config.sections.is_empty() {
-                    return Err(Error::invalid("Intridea sections are not configurable"));
-                }
-                Arc::new(IntrideaChangelog::new(
-                    config
-                        .placeholder
-                        .clone()
-                        .unwrap_or_else(|| "- Your contribution here.".into()),
-                )?)
-            }
-            ChangelogFormat::Generated => Arc::new(GeneratedChangelog),
-            ChangelogFormat::KeepAChangelog => Arc::new(KeepAChangelog::new(
-                ChangelogTemplate::new(config.placeholder.clone(), config.sections.clone())?,
-            )),
+    } else if matches!(
+        config.changelog_format(),
+        ChangelogFormat::GithubReleaseNotes
+    ) {
+        let name = config
+            .github_repository
+            .as_ref()
+            .or(hosting_repository.as_ref())
+            .ok_or_else(|| Error::invalid("GitHub release notes require a GitHub repository"))?;
+        if (cli.test_host.is_some() || cli.test_registry.is_some()) && cli.test_github_api.is_none()
+        {
+            return Err(Error::invalid(
+                "simulated publication requires a loopback GitHub notes API",
+            ));
+        }
+        let github = if let Some(endpoint) = &cli.test_github_api {
+            GitHubReleaseHost::for_test_server(name, endpoint)?
+        } else {
+            GitHubReleaseHost::new(name)?
         };
+        workflow = workflow.release_notes(Arc::new(GitHubPullRequestNotes::new(
+            Arc::new(GitHistory::new((*repository).clone())),
+            github,
+        )));
+    }
+    workflow.components.changelog = match config.changelog_format() {
+        ChangelogFormat::Automatic => Arc::new(AutomaticChangelog::new(ChangelogTemplate::new(
+            config.placeholder.clone(),
+            config.sections.clone(),
+        )?)),
+        ChangelogFormat::Disabled | ChangelogFormat::GithubReleaseNotes => Arc::new(NoChangelog),
+        ChangelogFormat::Intridea => {
+            if !config.sections.is_empty() {
+                return Err(Error::invalid("Intridea sections are not configurable"));
+            }
+            Arc::new(IntrideaChangelog::new(
+                config
+                    .placeholder
+                    .clone()
+                    .unwrap_or_else(|| "- Your contribution here.".into()),
+            )?)
+        }
+        ChangelogFormat::Generated => Arc::new(GeneratedChangelog),
+        ChangelogFormat::KeepAChangelog => Arc::new(KeepAChangelog::new(ChangelogTemplate::new(
+            config.placeholder.clone(),
+            config.sections.clone(),
+        )?)),
+    };
     let next = config.next()?;
     let verifier = config.verifier()?;
     workflow.components.changelog_path = config.changelog;

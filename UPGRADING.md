@@ -1,5 +1,23 @@
 # Upgrading
 
+## 0.2.1 to 0.3.0
+
+[#47](https://github.com/dblock/rust-crate-release/pull/47) adds `changelog-format = "github-release-notes"` for GitHub-generated PR notes. Existing configurations and workflow constructors retain their defaults. SDK callers constructing `CapturedInputs` or `ReleaseComponents` with struct literals must add `release_notes: None` to keep their previous behavior. Previously saved inputs omit this field and continue to deserialize.
+
+To replace a handwritten changelog with hosted PR-based notes, change the configuration from:
+
+```toml
+changelog-format = "keep-a-changelog"
+```
+
+to:
+
+```toml
+changelog-format = "github-release-notes"
+```
+
+This format leaves any existing changelog file untouched. It makes preparation call GitHub's generate-notes API and require GitHub authentication. It does not change numeric version selection or require new Actions permissions beyond Contents write. Retain the saved source inputs for retries; their captured notes prevent regeneration after tags or PRs change.
+
 ## 0.1.2 to 0.2.0
 
 [#39](https://github.com/dblock/rust-crate-release/pull/39) adds opt-in GitHub-only releases without a Cargo archive or registry publisher. Existing CLI configurations continue to publish exact Cargo archives to crates.io by default.

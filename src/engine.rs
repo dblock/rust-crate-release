@@ -1,11 +1,11 @@
 #![doc = include_str!("../docs/releases.md")]
 
-use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog};
+use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog, NoChangelog};
 use crate::command;
 use crate::execution::{ExecutionContext, ExecutionProvider, LocalExecutionProvider, StepOutcome};
 use crate::git::{ReleaseRepository, RepositoryState};
 use crate::hooks::LifecycleHooks;
-use crate::hosting::ReleaseHost;
+use crate::hosting::{ReleaseHost, ReleaseNotes};
 use crate::package::{Artifact, PackageProject};
 use crate::registry::PackagePublisher;
 use crate::semantic::{SemanticDecision, SemanticHistory, SemanticRelease};
@@ -298,6 +298,8 @@ pub struct CapturedInputs {
     pub date: String,
     pub version_override: Option<Version>,
     pub semantic: Option<SemanticDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -385,6 +387,7 @@ pub struct ReleaseComponents {
     pub host: Option<Arc<dyn ReleaseHost>>,
     pub semantic: Option<Arc<SemanticRelease>>,
     pub history: Option<Arc<dyn SemanticHistory>>,
+    pub release_notes: Option<Arc<dyn ReleaseNotes>>,
 }
 
 #[derive(Clone, Default)]
@@ -455,6 +458,7 @@ impl ReleaseWorkflow {
                 host: None,
                 semantic: None,
                 history: None,
+                release_notes: None,
             },
             hooks: ReleaseHooks::default(),
             observers: Vec::new(),
@@ -466,6 +470,14 @@ impl ReleaseWorkflow {
         self.components.history = Some(history);
         self.components.changelog = Arc::new(GeneratedChangelog);
         self.components.next_version = Arc::new(NextVersion::Disabled);
+        self
+    }
+
+    /// Captures generated notes without changing numeric version selection.
+    /// Leaves changelog files untouched and retains the notes for recovery.
+    pub fn release_notes(mut self, provider: Arc<dyn ReleaseNotes>) -> Self {
+        self.components.release_notes = Some(provider);
+        self.components.changelog = Arc::new(NoChangelog);
         self
     }
 
@@ -707,6 +719,28 @@ fn changelog_path(components: &ReleaseComponents) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn generated_notes(
+    components: &ReleaseComponents,
+    inputs: &CapturedInputs,
+) -> Result<Option<String>> {
+    if components.release_notes.is_some() {
+        return inputs
+            .release_notes
+            .clone()
+            .ok_or_else(|| Error::invalid("missing captured release notes"))
+            .map(Some);
+    }
+    inputs
+        .semantic
+        .as_ref()
+        .map(|decision| {
+            decision
+                .require_release()
+                .map(|(_, notes)| notes.to_owned())
+        })
+        .transpose()
+}
+
 fn read_changelog(components: &ReleaseComponents) -> Result<String> {
     if !components.changelog.enabled() {
         return Ok(String::new());
@@ -766,6 +800,11 @@ impl Step<ReleaseRequest> for CaptureStep {
             ));
         }
         let inputs = if let Some(inputs) = request.captured {
+            if components.release_notes.is_some() && inputs.release_notes.is_none() {
+                return Err(Error::invalid(
+                    "captured source inputs are missing generated release notes",
+                ));
+            }
             if inputs.name != package.name
                 || inputs.version_override != request.version
                 || inputs.source_date_epoch
@@ -797,6 +836,7 @@ impl Step<ReleaseRequest> for CaptureStep {
                 date: components.clock.date()?,
                 version_override: request.version,
                 semantic: None,
+                release_notes: None,
             }
         };
         let archive = request.archive.filter(|path| !path.as_os_str().is_empty());
@@ -819,6 +859,16 @@ impl Step<Captured> for AnalyzeStep {
     }
     fn run(&self, mut capture: Captured, _: &ExecutionContext) -> Result<Analyzed> {
         let components = &self.0;
+        if components.release_notes.is_some() && components.semantic.is_some() {
+            return Err(Error::invalid(
+                "custom release notes require a numeric workflow",
+            ));
+        }
+        if components.release_notes.is_none() && capture.inputs.release_notes.is_some() {
+            return Err(Error::invalid(
+                "captured release notes require a release notes provider",
+            ));
+        }
         let version = if let Some(semantic) = &components.semantic {
             let decision = if let Some(decision) = &capture.inputs.semantic {
                 decision.clone()
@@ -884,6 +934,12 @@ impl Step<Captured> for AnalyzeStep {
                 "remote changed concurrently before preparation",
             ));
         }
+        if let Some(provider) = &components.release_notes
+            && capture.inputs.release_notes.is_none()
+        {
+            capture.inputs.release_notes =
+                Some(provider.generate(&capture.inputs.source_commit, release.version())?);
+        }
         let data = RunData {
             capture,
             release,
@@ -933,18 +989,12 @@ impl Step<Analyzed> for EditStep {
             components.package.set_version(data.release.version())?;
         }
         let source = read_changelog(components)?;
-        let generated = data
-            .capture
-            .inputs
-            .semantic
-            .as_ref()
-            .map(|decision| decision.require_release().map(|(_, notes)| notes))
-            .transpose()?;
+        let generated = generated_notes(components, &data.capture.inputs)?;
         let edit = components.changelog.release(
             &source,
             data.release.version(),
             data.release.date(),
-            generated,
+            generated.as_deref(),
         )?;
         if let Some(decision) = &data.capture.inputs.semantic {
             decision.validate_prepared(
@@ -1006,18 +1056,12 @@ impl Step<Analyzed> for PrepareStep {
             ));
         }
         let source = read_changelog(components)?;
-        let generated = data
-            .capture
-            .inputs
-            .semantic
-            .as_ref()
-            .map(|decision| decision.require_release().map(|(_, notes)| notes))
-            .transpose()?;
+        let generated = generated_notes(components, &data.capture.inputs)?;
         let edit = components.changelog.release(
             &source,
             data.release.version(),
             data.release.date(),
-            generated,
+            generated.as_deref(),
         )?;
         if edit.source != source {
             return Err(Error::invalid(
