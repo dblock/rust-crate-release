@@ -1,5 +1,7 @@
 # GitHub Actions and Trusted Publishing
 
+The composite action supplies its GitHub token during preparation as well as publication, in every configuration, so preparation commands and hooks can also read it. [GitHub release notes](changelogs.md#github-release-notes) use it to call the generate-notes API. No additional repository permission is required.
+
 For installers or archives distributed only through GitHub Releases, configure [GitHub-Only Binary Releases](cli.md#github-only-binary-releases). The same Actions entry points preserve and independently verify every retained file before pushing release refs or publishing assets. No crates.io setup, stored token, or OIDC exchange is used. The composite action can run with only `actions: read` and `contents: write`; the shared reusable workflow still declares `id-token: write` for compatibility with its default registry mode, but binary releases never request an identity token. Manual default-branch dispatch, the `release` environment, and non-canceling serialization still apply.
 
 Follow [README Usage](../README.md#usage) for setup. This guide adds permissions, troubleshooting, and customization details. Examples use crate `widget`, repository `acme/widget`, and branch `main`; replace these with yours.

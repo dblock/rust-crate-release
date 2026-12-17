@@ -82,7 +82,7 @@ Add meaningful release notes to the `[Unreleased]` section of `CHANGELOG.md` bef
 - Add widget serialization.
 ```
 
-rcr detects this Keep a Changelog format, gives the notes a version and date, then creates a fresh `[Unreleased]` section for your next changes. Unknown or mixed formats stop with configuration guidance before release edits. To leave an existing changelog untouched, set `changelog-format = "disabled"` in `rcr.toml`. Other formats and generated notes are covered in [Changelogs](docs/changelogs.md).
+rcr detects this Keep a Changelog format, gives the notes a version and date, then creates a fresh `[Unreleased]` section for your next changes. Unknown or mixed formats stop with configuration guidance before release edits. To generate GitHub's PR-based release notes without a changelog file, set `changelog-format = "github-release-notes"` in `rcr.toml`. This option requires GitHub authentication during preparation. Other formats and generated notes are covered in [Changelogs](docs/changelogs.md).
 
 ### 5. Run a Release
 
@@ -102,7 +102,7 @@ Check the run's summary and your crate on crates.io. If a release fails, [check 
 
 For custom before/after release behavior, including editing files, see [Custom Hooks](docs/releases.md#custom-hooks). Use [CLI and Configuration](docs/cli.md) for local commands and overrides, or [Semantic Releases](docs/semantic.md) to choose versions from commit messages. To release patches from a maintenance branch, see [Patch Branches](docs/cli.md#patch-branches).
 
-For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). SDK users upgrading from 0.1.2 should read [Upgrading](UPGRADING.md).
+For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). SDK users upgrading from an earlier version should read [Upgrading](UPGRADING.md).
 
 ## Configuration
 

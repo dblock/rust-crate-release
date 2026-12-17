@@ -72,6 +72,16 @@ impl Server {
                     }
                     request.push(byte[0]);
                 }
+                let header = String::from_utf8_lossy(&request);
+                let length = header
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, length)| length.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                request.extend(body);
                 let request = String::from_utf8_lossy(&request).into_owned();
                 requests.lock().unwrap().push(request.clone());
                 let target = request.split_whitespace().nth(1).unwrap_or("");
@@ -83,6 +93,13 @@ impl Server {
                     )
                 } else if target == "/download?sig=private-location" {
                     ("200 OK", String::new(), bytes.lock().unwrap().clone())
+                } else if target == "/repos/owner/repository/releases/generate-notes" {
+                    let metadata = metadata.lock().unwrap();
+                    (
+                        "200 OK",
+                        "Content-Type: application/json\r\n".into(),
+                        serde_json::to_vec(&metadata["generated_notes"]).unwrap(),
+                    )
                 } else if target.ends_with("/artifacts/123") {
                     (
                         "200 OK",
