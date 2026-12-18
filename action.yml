@@ -44,6 +44,9 @@ inputs:
   failure-command:
     description: Optional terminal failure callback as JSON argv
     default: ''
+  dry-run:
+    description: Stop after preparation and preservation, without pushing or publishing
+    default: 'false'
 outputs:
   name:
     description: Released product name
@@ -63,6 +66,15 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check Dry Run Input
+      shell: bash
+      env:
+        RCR_DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        if [[ "$RCR_DRY_RUN" != true && "$RCR_DRY_RUN" != false ]]; then
+          echo "dry-run must be true or false." >&2
+          exit 1
+        fi
     - name: Set Up Rust
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
@@ -125,6 +137,7 @@ runs:
         path: ${{ steps.prepare.outputs.preservation-paths }}
     - name: Verify Preservation and Run Release
       id: release
+      if: inputs.dry-run != 'true'
       shell: bash
       env:
         RCR_ROOT: ${{ inputs.root }}
@@ -150,7 +163,7 @@ runs:
         path: |
           ${{ steps.paths.outputs.directory }}/*
     - name: Notify Release Result
-      if: always()
+      if: always() && inputs.dry-run != 'true'
       shell: bash
       env:
         RCR_ROOT: ${{ inputs.root }}

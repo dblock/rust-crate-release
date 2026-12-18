@@ -347,6 +347,113 @@ mod tests {
     }
 
     #[test]
+    fn release_job_runs_on_the_selected_runner_and_container() {
+        let workflow =
+            YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();
+        let inputs = &workflow[0]["on"]["workflow_call"]["inputs"];
+        assert_eq!(inputs["runs-on"]["default"].as_str(), Some("ubuntu-latest"));
+        for name in ["container", "system-setup-command"] {
+            assert_eq!(inputs[name]["default"].as_str(), Some(""));
+        }
+        assert_eq!(inputs["dry-run"]["default"].as_bool(), Some(false));
+        let job = &workflow[0]["jobs"]["release"];
+        assert_eq!(job["runs-on"].as_str(), Some("${{ inputs.runs-on }}"));
+        assert_eq!(job["container"].as_str(), Some("${{ inputs.container }}"));
+        let steps = job["steps"].as_vec().unwrap();
+        let names: Vec<_> = steps
+            .iter()
+            .map(|step| step["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names[..3],
+            [
+                "Keep Container Search Path",
+                "Set Up System",
+                "Check Out Consumer"
+            ]
+        );
+        assert_eq!(steps[0]["if"].as_str(), Some("inputs.container != ''"));
+        assert_eq!(
+            steps[1]["if"].as_str(),
+            Some("inputs.system-setup-command != ''")
+        );
+        assert_eq!(
+            steps[1]["env"]["RCR_SYSTEM_SETUP_COMMAND"].as_str(),
+            Some("${{ inputs.system-setup-command }}")
+        );
+        let release = steps
+            .iter()
+            .find(|step| step["id"].as_str() == Some("release"))
+            .unwrap();
+        assert_eq!(
+            release["with"]["dry-run"].as_str(),
+            Some("${{ inputs.dry-run }}")
+        );
+        let action = YamlLoader::load_from_str(include_str!("../../action.yml")).unwrap();
+        assert_eq!(
+            action[0]["inputs"]["dry-run"]["default"].as_str(),
+            Some("false")
+        );
+        assert_eq!(
+            composite_step("Verify Preservation and Run Release")["if"].as_str(),
+            Some("inputs.dry-run != 'true'")
+        );
+        assert_eq!(
+            composite_step("Notify Release Result")["if"].as_str(),
+            Some("always() && inputs.dry-run != 'true'")
+        );
+        for step in ["Prepare Release", "Preserve Exact Release"] {
+            assert!(
+                composite_step(step)["if"].is_badvalue(),
+                "{step} always runs"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composite_dry_run_accepts_only_true_or_false() {
+        use std::process::Command;
+
+        let action = YamlLoader::load_from_str(include_str!("../../action.yml")).unwrap();
+        let steps = action[0]["runs"]["steps"].as_vec().unwrap();
+        assert_eq!(steps[0]["name"].as_str(), Some("Check Dry Run Input"));
+        assert_eq!(
+            steps[0]["env"]["RCR_DRY_RUN"].as_str(),
+            Some("${{ inputs.dry-run }}")
+        );
+        let script = steps[0]["run"].as_str().unwrap();
+        for (value, accepted) in [
+            ("true", true),
+            ("false", true),
+            ("True", false),
+            ("yes", false),
+            ("", false),
+        ] {
+            let output = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    script,
+                ])
+                .env("RCR_DRY_RUN", value)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), accepted, "dry-run={value:?}");
+            if !accepted {
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr),
+                    "dry-run must be true or false.\n"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn self_release_and_lint_share_rust_setup() -> Result {
         let workflow =
             YamlLoader::load_from_str(include_str!("../../.github/workflows/publish.yml"))?;
