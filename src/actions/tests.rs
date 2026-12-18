@@ -154,7 +154,7 @@ fn artifact_fixture_waits_for_complete_request_headers() -> TestResult {
 fn rest_download_uses_real_remote_bytes_without_forwarding_authentication() -> TestResult {
     let server = Server::new(b"remote exact bytes".to_vec())?;
     let preserver = GitHubArtifacts::for_test_server(123, &server.endpoint)?;
-    let bytes = preserver.download(
+    let bytes = preserver.http.download(
         Url::parse(&format!(
             "{}/repos/fixture/project/actions/artifacts/123/zip",
             server.endpoint
@@ -165,6 +165,7 @@ fn rest_download_uses_real_remote_bytes_without_forwarding_authentication() -> T
     *server.bytes.lock().unwrap() = b"truncated".to_vec();
     assert!(
         preserver
+            .http
             .download(
                 Url::parse(&format!(
                     "{}/repos/fixture/project/actions/artifacts/123/zip",
@@ -203,6 +204,7 @@ fn rest_download_uses_real_remote_bytes_without_forwarding_authentication() -> T
     }
     assert!(
         preserver
+            .http
             .download(Url::parse(&format!("{}/missing", server.endpoint))?, 18)
             .is_err()
     );

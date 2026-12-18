@@ -1,5 +1,23 @@
 # Upgrading
 
+## 0.3.0 to 0.4.0
+
+[#49](https://github.com/dblock/rust-crate-release/pull/49) adds `download` to `rcr.toml` for binary releases. Existing configurations keep their behavior. SDK callers that construct `BinaryPackage` must wrap the package command in `Some` and pass no downloads, and struct literals of `Configuration` must add `download: Vec::new()`.
+
+Before:
+
+```rust,ignore
+BinaryPackage::new(root, manifest, package_command, check_command, assets)?
+```
+
+After:
+
+```rust,ignore
+BinaryPackage::new(root, manifest, Some(package_command), check_command, assets, Vec::new(), None)?
+```
+
+To download files instead of building them, pass validated `download::Download` entries and a `download::Fetch` implementation, such as `download::GitHubFetch`. `package_command` may then be `None`.
+
 ## 0.2.1 to 0.3.0
 
 [#47](https://github.com/dblock/rust-crate-release/pull/47) adds `changelog-format = "github-release-notes"` for GitHub-generated PR notes. Existing configurations and workflow constructors retain their defaults. SDK callers constructing `CapturedInputs` or `ReleaseComponents` with struct literals must add `release_notes: None` to keep their previous behavior. Previously saved inputs omit this field and continue to deserialize.

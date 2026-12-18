@@ -355,6 +355,64 @@ impl GitHubReleaseHost {
         ))
     }
 
+    /// Every uploaded asset of the published release `tag` whose name `matches`, checked against GitHub's size and digest.
+    pub fn download_assets(
+        &self,
+        tag: &str,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<crate::download::Fetched>> {
+        let token = self.token()?;
+        let mut url = self.url("/tags")?;
+        url.path_segments_mut()
+            .map_err(|_| Error::invalid("invalid GitHub API path"))?
+            .push(tag);
+        let response = send(
+            self.request(self.client.get(url), &token)?,
+            "GitHub release lookup",
+        )?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(Error::invalid(format!(
+                "this repository has no published release {tag}"
+            )));
+        }
+        expect_status(&response, StatusCode::OK, "GitHub release lookup")?;
+        let hosted: HostedRelease = decode(response, "GitHub release lookup")?;
+        if hosted.id == 0 || hosted.tag_name != tag || hosted.draft {
+            return Err(Error::invalid(format!(
+                "GitHub returned a release other than the published {tag}"
+            )));
+        }
+        let mut fetched = Vec::new();
+        for asset in self.assets(hosted.id, &token)? {
+            if !matches(&asset.name) {
+                continue;
+            }
+            if asset.state != "uploaded" || asset.size > crate::download::DOWNLOAD_LIMIT {
+                return Err(Error::invalid(format!(
+                    "asset {} of release {tag} is incomplete or too large",
+                    asset.name
+                )));
+            }
+            let bytes = self.download(asset.id, asset.size, &token)?;
+            if bytes.len() as u64 != asset.size
+                || asset
+                    .digest
+                    .as_ref()
+                    .is_some_and(|digest| !digest[7..].eq_ignore_ascii_case(&checksum(&bytes)))
+            {
+                return Err(Error::invalid(format!(
+                    "asset {} of release {tag} differs from its size or digest",
+                    asset.name
+                )));
+            }
+            fetched.push(crate::download::Fetched {
+                name: asset.name,
+                bytes,
+            });
+        }
+        Ok(fetched)
+    }
+
     fn create(
         &self,
         release: &Release,

@@ -68,6 +68,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
 | `github-repository = "acme/widget"` | Override automatic GitHub repository discovery. |
+| `[[download]]` | Download files that other jobs, releases, or pinned URLs provide into a binary release. See [Download Files Built Elsewhere](#download-files-built-elsewhere). |
 
 Unknown settings, invalid values, and incompatible changelog/workflow choices are rejected. Validation commands are argument arrays, not shell scripts; use an explicit shell command if you need shell syntax.
 
@@ -164,6 +165,45 @@ Use the existing `prepare`, `release`, and Actions entry points. GitHub publicat
 One product is versioned, not the whole workspace. Its explicit manifest version and local Cargo.lock identity/dependency references are updated together with version-qualified path references to that product in workspace member manifests, target-specific dependency tables, and `[workspace.dependencies]`. Simple full-version requirements with optional `=`, `^`, or `~` are supported; complex requirements and inherited package versions fail closed.
 
 For read-only historical checks, use `rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json` with `publication = "github"` and `github-repository` configured. Keep the inventory beside its assets. This checks released GitHub bytes and source identity without discovering the current manifest or advancing HEAD.
+
+### Download Files Built Elsewhere
+
+A binary release can include files that rcr doesn't build: binaries that other jobs built on Windows or macOS runners, assets of an earlier release, or a pinned file from the web. List them in `download`, and rcr downloads them right before `package-command`, after the release commit. Each entry names one source and an `into` directory:
+
+```toml
+publication = "github"
+artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
+assets = ["target/release-assets/*"]
+
+# Every artifact of this workflow run whose name matches, each ZIP extracted.
+[[download]]
+artifact = "binary-*"
+into = "target/release-assets"
+
+# Every asset of this repository's published release v1.2.0 whose name matches.
+[[download]]
+release = "v1.2.0"
+asset = "widget-1.2.0-*.tar.gz"
+into = "target/previous"
+
+# One file, which must have this SHA-256.
+[[download]]
+url = "https://example.com/tools/signer-2.1.tar.gz"
+sha256 = "<64 hexadecimal digits>"
+into = "target/tools"
+```
+
+With `download`, `package-command` is optional: without one, `assets` selects the downloaded files as they are. With one, it runs after the downloads, so it can repackage them or add files it builds. `artifact-check-command` still checks every retained file.
+
+| Setting | Downloads |
+| --- | --- |
+| `artifact` | Every artifact of the current GitHub Actions run whose name matches, a name or a glob, in which `*`, `?`, `[`, and `{` are glob characters. Each ZIP is extracted into `into`. rcr's own `rcr-release-*` and `rcr-diagnostics-*` artifacts never match. The run must have at least one match, none expired, and no two with the same name. |
+| `release` and `asset` | Every uploaded asset of this repository's published release with that tag whose name matches `asset`, a name or a glob. There must be at least one match. |
+| `url`, `sha256`, and `name` | One HTTPS file, saved as `name`, which defaults to the URL's last path segment. The download fails unless its SHA-256 equals `sha256`. |
+
+Before downloading anything, rcr checks that every `into` is a repository-relative directory that Git ignores, such as one under `target/`, and that it is empty or doesn't exist yet. Files land under it unchanged. Two downloads that produce the same path fail rather than replace each other, and a ZIP entry that isn't a regular file or that leaves its directory is rejected. Artifact downloads use `GITHUB_TOKEN`. Release downloads use `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth`. Both check GitHub's size and SHA-256 digest when GitHub provides one. Neither the token nor any other credential reaches a signed storage location or a `url` download, and redirects must stay on HTTPS.
+
+Artifact downloads work only inside GitHub Actions and need the `actions: read` permission that the release job already has. The earlier jobs build the dispatched commit, before rcr's release commit, so release the version already in your manifest, and don't let their files depend on what rcr edits, such as the changelog. rcr retains and checks the downloaded files like any other asset, but can't prove which source an earlier job built them from. A retry in the same attempt reuses the retained assets and downloads nothing again; a new attempt downloads again, and a failed download leaves files that you remove before retrying in the same checkout. See [Release Files Built by Other Jobs](actions.md#release-files-built-by-other-jobs) for a workflow.
 
 ## Project Runners
 

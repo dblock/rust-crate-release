@@ -261,11 +261,16 @@ fn notify(cli: &Cli) -> Result<Value> {
 /// The ID selects real remote bytes; it is not a trusted completion receipt.
 pub struct GitHubArtifacts {
     id: u64,
+    http: ArtifactApi,
+    source_only: bool,
+    binary_assets: bool,
+}
+
+/// Authenticated artifact API requests and ZIP downloads that never forward the token to storage.
+struct ArtifactApi {
     api: Url,
     client: Client,
     test_server: bool,
-    source_only: bool,
-    binary_assets: bool,
 }
 
 #[derive(Deserialize)]
@@ -321,20 +326,35 @@ impl GitHubArtifacts {
 
     /// Explicit loopback simulator; never reads production credentials.
     pub fn for_test_server(id: u64, endpoint: &str) -> Result<Self> {
-        let url =
-            Url::parse(endpoint).map_err(|_| Error::invalid("invalid artifact test endpoint"))?;
-        if !crate::http::is_loopback_origin(&url) {
-            return Err(Error::invalid(
-                "artifact test endpoint must be a bare loopback origin",
-            ));
-        }
-        Self::at(id, url, true)
+        Self::at(id, test_endpoint_url(endpoint)?, true)
     }
 
     fn at(id: u64, api: Url, test_server: bool) -> Result<Self> {
         if id == 0 {
             return Err(Error::invalid("GitHub artifact ID must be positive"));
         }
+        Ok(Self {
+            id,
+            http: ArtifactApi::new(api, test_server)?,
+            source_only: false,
+            binary_assets: false,
+        })
+    }
+}
+
+/// Parses an explicit loopback artifact simulator origin.
+fn test_endpoint_url(endpoint: &str) -> Result<Url> {
+    let url = Url::parse(endpoint).map_err(|_| Error::invalid("invalid artifact test endpoint"))?;
+    if !crate::http::is_loopback_origin(&url) {
+        return Err(Error::invalid(
+            "artifact test endpoint must be a bare loopback origin",
+        ));
+    }
+    Ok(url)
+}
+
+impl ArtifactApi {
+    fn new(api: Url, test_server: bool) -> Result<Self> {
         let mut builder = Client::builder()
             .user_agent("rust-crate-release")
             .redirect(reqwest::redirect::Policy::none())
@@ -344,15 +364,18 @@ impl GitHubArtifacts {
             builder = builder.no_proxy();
         }
         Ok(Self {
-            id,
             api,
             test_server,
-            source_only: false,
-            binary_assets: false,
             client: builder
                 .build()
                 .map_err(|_| Error::invalid("artifact HTTP client failed"))?,
         })
+    }
+
+    fn url(&self, path: &str) -> Result<Url> {
+        self.api
+            .join(path)
+            .map_err(|_| Error::invalid("invalid artifact API URL"))
     }
 
     fn request(&self, url: Url) -> Result<Response> {
@@ -410,6 +433,136 @@ impl GitHubArtifacts {
             ));
         }
         Ok(bytes)
+    }
+}
+
+#[derive(Deserialize)]
+struct ListedArtifacts {
+    artifacts: Vec<StoredArtifact>,
+}
+
+/// Downloads artifacts that earlier jobs of the current workflow run uploaded.
+pub struct RunArtifacts {
+    http: ArtifactApi,
+    repository: String,
+    run: u64,
+}
+
+impl RunArtifacts {
+    /// Selects the run from `GITHUB_REPOSITORY` and `GITHUB_RUN_ID`; `GITHUB_TOKEN` is read per request.
+    ///
+    /// `test_endpoint` selects an explicit loopback simulator that never receives real credentials.
+    pub fn from_environment(test_endpoint: Option<&str>) -> Result<Self> {
+        let run = environment("GITHUB_RUN_ID")?
+            .parse()
+            .map_err(|_| Error::invalid("GITHUB_RUN_ID must be a run number"))?;
+        let repository = environment("GITHUB_REPOSITORY")?;
+        match test_endpoint {
+            Some(endpoint) => Self::at(test_endpoint_url(endpoint)?, true, repository, run),
+            None => Self::at(
+                Url::parse("https://api.github.com").unwrap(),
+                false,
+                repository,
+                run,
+            ),
+        }
+    }
+
+    /// Explicit loopback simulator; never reads production credentials.
+    pub fn for_test_server(endpoint: &str, repository: &str, run: u64) -> Result<Self> {
+        Self::at(test_endpoint_url(endpoint)?, true, repository.into(), run)
+    }
+
+    fn at(api: Url, test_server: bool, repository: String, run: u64) -> Result<Self> {
+        crate::hosting::validate_repository(&repository)?;
+        if run == 0 {
+            return Err(Error::invalid("GitHub run ID must be positive"));
+        }
+        Ok(Self {
+            http: ArtifactApi::new(api, test_server)?,
+            repository,
+            run,
+        })
+    }
+
+    fn select(&self, matches: &dyn Fn(&str) -> bool) -> Result<Vec<StoredArtifact>> {
+        let mut selected = Vec::new();
+        let mut names = BTreeSet::new();
+        for page in 1..=100 {
+            let mut url = self.http.url(&format!(
+                "/repos/{}/actions/runs/{}/artifacts",
+                self.repository, self.run
+            ))?;
+            url.query_pairs_mut()
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let listed: ListedArtifacts =
+                serde_json::from_slice(&read_response(self.http.request(url)?, JSON_LIMIT)?)
+                    .map_err(|_| Error::invalid("invalid GitHub artifact listing"))?;
+            let complete = listed.artifacts.len() < 100;
+            for artifact in listed.artifacts {
+                if artifact.id == 0 || artifact.workflow_run.id != self.run {
+                    return Err(Error::invalid("GitHub listed an artifact of another run"));
+                }
+                if !matches(&artifact.name) {
+                    continue;
+                }
+                if artifact.expired {
+                    return Err(Error::invalid(format!(
+                        "artifact {} has expired",
+                        artifact.name
+                    )));
+                }
+                if artifact.size_in_bytes == 0 || artifact.size_in_bytes > ZIP_LIMIT {
+                    return Err(Error::invalid(format!(
+                        "artifact {} is empty or too large",
+                        artifact.name
+                    )));
+                }
+                if !names.insert(artifact.name.clone()) {
+                    return Err(Error::invalid(format!(
+                        "this run has more than one artifact named {}",
+                        artifact.name
+                    )));
+                }
+                selected.push(artifact);
+            }
+            if complete {
+                return Ok(selected);
+            }
+        }
+        Err(Error::invalid(
+            "GitHub artifact listing exceeded the bounded page limit",
+        ))
+    }
+
+    /// Every unexpired artifact of the run whose name `matches`, as verified ZIP bytes.
+    pub fn download(
+        &self,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<crate::download::Fetched>> {
+        self.select(matches)?
+            .into_iter()
+            .map(|artifact| {
+                let url = self.http.url(&format!(
+                    "/repos/{}/actions/artifacts/{}/zip",
+                    self.repository, artifact.id
+                ))?;
+                let bytes = self.http.download(url, artifact.size_in_bytes)?;
+                if let Some(digest) = &artifact.digest
+                    && *digest != format!("sha256:{}", checksum(&bytes))
+                {
+                    return Err(Error::invalid(format!(
+                        "artifact {} differs from its digest",
+                        artifact.name
+                    )));
+                }
+                Ok(crate::download::Fetched {
+                    name: artifact.name,
+                    bytes,
+                })
+            })
+            .collect()
     }
 }
 
@@ -562,25 +715,19 @@ impl ArtifactPreserver for GitHubArtifacts {
             }
             Some(archive)
         };
-        let url = self
-            .api
-            .join(&format!(
-                "/repos/{repository}/actions/artifacts/{}",
-                self.id
-            ))
-            .map_err(|_| Error::invalid("invalid artifact API URL"))?;
+        let url = self.http.url(&format!(
+            "/repos/{repository}/actions/artifacts/{}",
+            self.id
+        ))?;
         let stored: StoredArtifact =
-            serde_json::from_slice(&read_response(self.request(url.clone())?, JSON_LIMIT)?)
+            serde_json::from_slice(&read_response(self.http.request(url)?, JSON_LIMIT)?)
                 .map_err(|_| Error::invalid("invalid GitHub artifact metadata"))?;
         stored.validate(self.id, &run, &attempt)?;
-        let download_url = self
-            .api
-            .join(&format!(
-                "/repos/{repository}/actions/artifacts/{}/zip",
-                self.id
-            ))
-            .map_err(|_| Error::invalid("invalid artifact download URL"))?;
-        let bytes = self.download(download_url, stored.size_in_bytes)?;
+        let download_url = self.http.url(&format!(
+            "/repos/{repository}/actions/artifacts/{}/zip",
+            self.id
+        ))?;
+        let bytes = self.http.download(download_url, stored.size_in_bytes)?;
         if let Some(digest) = stored.digest
             && digest != format!("sha256:{}", checksum(&bytes))
         {

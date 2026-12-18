@@ -256,6 +256,76 @@ setup-command: '["bash", "ci/prepare.sh"]'
 
 The image must use glibc, because GitHub runs JavaScript actions such as checkout and the artifact upload with its own Node.js inside the container. When an image defines no `PATH`, the job keeps the search path the container starts with. Steps run as the image's user, usually root, so `setup-command` can install more system packages, and validation runs as that user too.
 
+### Release Files Built by Other Jobs
+
+A [GitHub-only binary release](cli.md#github-only-binary-releases) can include binaries that only another operating system builds. Build each in a job that the release job `needs`, upload it with `actions/upload-artifact`, and list the artifacts in `rcr.toml` with [`download`](cli.md#download-files-built-elsewhere). The workflow needs no other change, and the release job's existing `actions: read` permission is enough:
+
+```yaml
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+
+jobs:
+  binaries:
+    name: Build Binary
+    runs-on: ${{ matrix.entry.os }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        entry:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, suffix: .exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, suffix: '' }
+    steps:
+      - name: Check Out Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.entry.target }}
+          SUFFIX: ${{ matrix.entry.suffix }}
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          mkdir dist
+          cp "target/$TARGET/release/widget$SUFFIX" "dist/widget-$TARGET$SUFFIX"
+      - name: Upload Binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.entry.target }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+  release:
+    needs: binaries
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.3.0
+    with:
+      tool-ref: v0.3.0
+```
+
+The project's `rcr.toml` downloads both artifacts and builds the Linux binary in the release job:
+
+```toml
+publication = "github"
+package-command = ["bash", "-c", "cargo build --locked --release && cp target/release/widget target/release-assets/widget-x86_64-unknown-linux-gnu"]
+artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
+assets = ["target/release-assets/*"]
+
+[[download]]
+artifact = "binary-*"
+into = "target/release-assets"
+```
+
+Give the files of different artifacts different names, since two files at the same path fail the release. A release fails when two artifacts of the run share a name, so upload with `overwrite: true`: re-running all jobs then replaces each artifact instead of adding another, and re-running only the failed release job downloads the earlier jobs' artifacts again. Artifacts don't keep executable permissions, so a `package-command` that repackages downloaded binaries sets them again. A composite-action job works the same way, since rcr downloads the files itself during preparation.
+
 ### Dry Run a Release
 
 Both entry points accept `dry-run`, which must be `true` or `false`. Set it to `true` to stop after preparation and preservation. Unlike `cargo publish --dry-run`, a dry run is not read-only: the job runs setup, validation, release preparation, and the artifact upload. It then skips the step that verifies the upload, pushes, tags, and publishes, and runs no terminal callbacks. Preparation commits and tags only in the job's checkout, which the runner discards. A dry run still needs manual dispatch from a branch rcr allows, and still uses the `release` environment, which GitHub creates when a repository has none. The environment's protection rules still apply, so its required reviewers approve the dry run, and its deployment branches must include the dry run's branch. Do a dry run in a fork or on a scratch branch listed in [`branches`](cli.md#patch-branches) to check a new runner, container, or setup before a real release. The `version` and `verification` outputs are empty.
