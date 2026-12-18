@@ -3,6 +3,26 @@ name: Release
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: GitHub-hosted runner label for the release job
+        required: false
+        default: ubuntu-latest
+        type: string
+      container:
+        description: Optional container image for the release job, such as an image pinned by digest
+        required: false
+        default: ''
+        type: string
+      system-setup-command:
+        description: Optional trusted system setup command as JSON argv, run before checkout
+        required: false
+        default: ''
+        type: string
+      dry-run:
+        description: Stop after preparation and preservation, without pushing or publishing
+        required: false
+        default: false
+        type: boolean
       toolchain:
         description: Rust toolchain for tool and project, at least 1.99.1
         required: false
@@ -98,12 +118,41 @@ jobs:
   release:
     name: Release Crate
     if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on }}
+    container: ${{ inputs.container }}
     environment: release
     outputs:
       version: ${{ steps.release.outputs.version }}
       verification: ${{ steps.release.outputs.verification }}
     steps:
+      - name: Keep Container Search Path
+        if: inputs.container != ''
+        shell: sh
+        # GitHub replaces PATH in a container once a step adds to it, starting from the image's
+        # PATH. An image without one would then lose its system directories.
+        run: echo "$PATH" >> "$GITHUB_PATH"
+      - name: Set Up System
+        if: inputs.system-setup-command != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RCR_SYSTEM_SETUP_COMMAND: ${{ inputs.system-setup-command }}
+        with:
+          script: |
+            let argv;
+            try {
+              argv = JSON.parse(process.env.RCR_SYSTEM_SETUP_COMMAND);
+            } catch {}
+            if (!Array.isArray(argv) || argv.length === 0 || argv[0] === '' || !argv.every((arg) => typeof arg === 'string')) {
+              throw new Error('system-setup-command must be JSON argv.');
+            }
+            // The command gets no action inputs, such as the repository token, and no
+            // ACTIONS_* runner credentials for the cache, artifacts, or OIDC.
+            const env = Object.fromEntries(
+              Object.entries(process.env).filter(([name]) => !name.startsWith('INPUT_') && !name.startsWith('ACTIONS_')),
+            );
+            const result = require('child_process').spawnSync(argv[0], argv.slice(1), { env, stdio: 'inherit' });
+            if (result.error) throw result.error;
+            if (result.status !== 0) throw new Error(`system-setup-command exited with ${result.status ?? result.signal}.`);
       - name: Check Out Consumer
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,3 +190,4 @@ jobs:
           runner: ${{ inputs.runner }}
           success-command: ${{ inputs.success-command }}
           failure-command: ${{ inputs.failure-command }}
+          dry-run: ${{ inputs.dry-run }}

@@ -7,6 +7,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - [#47](https://github.com/dblock/rust-crate-release/pull/47): Add `changelog-format = "github-release-notes"` to generate and retain GitHub's PR-based release notes for numeric releases, without a checked-in changelog - [@dblock](https://github.com/dblock).
+- [#48](https://github.com/dblock/rust-crate-release/pull/48): Run the reusable workflow's release job on a selected runner and container image with `runs-on` and `container`, install system packages before checkout with `system-setup-command`, and stop before pushing or publishing with `dry-run` - [@dblock](https://github.com/dblock).
 
 ## [0.2.1] - 2026-12-16
 

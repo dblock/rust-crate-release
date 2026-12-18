@@ -108,7 +108,7 @@ jobs:
 
 Both refs select the tool's release, not your crate's version. Keep `uses` and `tool-ref` pinned to the same reviewed tag or commit. The optional `version` input selects your crate's release version; when empty, numeric releases use the manifest version. An optional `config` input selects another configuration file relative to your project root.
 
-The reusable workflow supplies an Ubuntu GitHub-hosted runner, full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch from a branch. rcr then stops the run unless that branch is the actual default branch or is listed in [`branches`](cli.md#patch-branches). It exposes `version` and JSON `verification` outputs.
+The reusable workflow supplies a GitHub-hosted runner, `ubuntu-latest` unless you [select another](#run-on-a-pinned-runner-or-container), full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch from a branch. rcr then stops the run unless that branch is the actual default branch or is listed in [`branches`](cli.md#patch-branches). It exposes `version` and JSON `verification` outputs.
 
 | Permission | Purpose |
 | --- | --- |
@@ -231,7 +231,7 @@ Names are immutable within a run/attempt; conflicts fail rather than overwrite r
 
 ## Customize Release Phases
 
-The reusable workflow accepts `toolchain` (default `1.99.1`, which is the minimum), `git-user-name`, and `git-user-email`. These select the project/tool runtime and release commit identity without editing the shared workflow. A composite-action caller configures its own Git identity.
+The reusable workflow accepts `toolchain` (default `1.99.1`, which is the minimum), `git-user-name`, and `git-user-email`. These select the project/tool runtime and release commit identity without editing the shared workflow. It also accepts `runs-on`, `container`, and `system-setup-command`, described below. A composite-action caller configures its own Git identity.
 
 Both entry points accept an optional `setup-command` as JSON argv. For a project-owned Rust setup task, add this beside `tool-ref` in the reusable-workflow caller:
 
@@ -240,6 +240,25 @@ setup-command: '["cargo", "xtask", "setup"]'
 ```
 
 The command runs once in the project root after Rust/tool installation and the caller guard, before preparation or validation. Use it to install your dependencies and tools; other consumers do not inherit them. A failure blocks preparation and publication and selects the failure callback. Setup must leave the source tree clean. Empty input skips setup; shell syntax requires an explicit shell program in argv.
+
+### Run on a Pinned Runner or Container
+
+By default the release job runs on `ubuntu-latest`. To release on the same environment as your CI, pin the runner label with `runs-on` and run the job in a container image with `container`. The label must name one GitHub-hosted runner, such as `ubuntu-24.04` or a larger runner: rcr refuses to release on a self-hosted runner. Pin the image by digest. An empty `container` runs the job on the runner itself.
+
+A minimal image may lack the tools the release needs before your `setup-command` runs. Checkout needs Git 2.18 or later, the Cargo cache needs `tar` and `gzip`, the toolchain step needs Bash and `curl`, and building rcr needs a C compiler and linker. Install them with `system-setup-command`, JSON argv that runs first in the job, as the container's user, before any checkout. It can't call a file from your repository, which isn't checked out yet. It gets no action inputs, such as the repository token, and no `ACTIONS_*` runner credentials for the cache, artifacts, or OIDC. For example, on Azure Linux:
+
+```yaml
+runs-on: ubuntu-24.04
+container: mcr.microsoft.com/azurelinux/core:4-2026120601@sha256:a240a9f782f535099cbf4d60d0e5876914c225d17d5953928cd0b32e826644d5
+system-setup-command: '["tdnf", "install", "-y", "ca-certificates", "gcc", "git", "glibc-devel", "gzip", "tar"]'
+setup-command: '["bash", "ci/prepare.sh"]'
+```
+
+The image must use glibc, because GitHub runs JavaScript actions such as checkout and the artifact upload with its own Node.js inside the container. When an image defines no `PATH`, the job keeps the search path the container starts with. Steps run as the image's user, usually root, so `setup-command` can install more system packages, and validation runs as that user too.
+
+### Dry Run a Release
+
+Both entry points accept `dry-run`, which must be `true` or `false`. Set it to `true` to stop after preparation and preservation. Unlike `cargo publish --dry-run`, a dry run is not read-only: the job runs setup, validation, release preparation, and the artifact upload. It then skips the step that verifies the upload, pushes, tags, and publishes, and runs no terminal callbacks. Preparation commits and tags only in the job's checkout, which the runner discards. A dry run still needs manual dispatch from a branch rcr allows, and still uses the `release` environment, which GitHub creates when a repository has none. The environment's protection rules still apply, so its required reviewers approve the dry run, and its deployment branches must include the dry run's branch. Do a dry run in a fork or on a scratch branch listed in [`branches`](cli.md#patch-branches) to check a new runner, container, or setup before a real release. The `version` and `verification` outputs are empty.
 
 Both entry points accept direct JSON argv inputs: `validate-command` replaces the configured validation argv, `test-command` appends an additional source/development validation command, `prepare-command` edits files after release metadata preparation, and `bump-command` edits files after optional next-development metadata preparation. Edit commands finish before trusted staging and real validation. Their environment provides `RCR_RELEASE_VERSION` and, for development, `RCR_NEXT_VERSION`. Omitted/empty inputs retain existing behavior. `prepare-command`, `publish-command`, and `bump-command` also accept TOML argv configuration; `RCR_*_COMMAND` environment selections take precedence. Shell syntax requires an explicit shell program in argv.
 
@@ -253,7 +272,7 @@ The composite and reusable workflows accept `success-command` and `failure-comma
 
 Callbacks receive `RCR_STATUS` and `RCR_EXECUTION_CONTEXT`, a JSON execution snapshot. It contains allowlisted run/ref/SHA/job/workflow/event fields and actual external step `outcome`/`conclusion` values, including continued failures, skipped steps, and cancellation. Step outputs and arbitrary environment variables are never included. External step IDs are a map projection, not a chronological history; the engine's own ordered `history` remains separate. These observations cannot authorize skipping release verification.
 
-If Rust setup or tool installation fails, an explicit `failure-command` input still runs through the hosted Ubuntu runner's Bash/jq argv adapter, with the same filtered context. Configuration-only callbacks require the installed tool; checkout failure or cancellation can also prevent a project program from being available. Keep notification commands independent of the failing setup where necessary. A failing failure callback cannot change an already-failed release into success or replace its original engine error. A success callback failure makes the operation fail.
+If Rust setup or tool installation fails, an explicit `failure-command` input still runs through a Bash/jq argv adapter, with the same filtered context. A container must provide `jq` for this adapter. Configuration-only callbacks require the installed tool; checkout failure or cancellation can also prevent a project program from being available. Keep notification commands independent of the failing setup where necessary. A failing failure callback cannot change an already-failed release into success or replace its original engine error. A success callback failure makes the operation fail.
 
 Library `WorkflowObserver::success` runs once after a whole composed workflow succeeds; `failure` remains best-effort and preserves the original error. This is separate from per-step `after`.
 
