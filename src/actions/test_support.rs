@@ -100,6 +100,12 @@ impl Server {
                         "Content-Type: application/json\r\n".into(),
                         serde_json::to_vec(&metadata["generated_notes"]).unwrap(),
                     )
+                } else if target.starts_with("/repos/fixture/project/actions/runs/42/artifacts?") {
+                    (
+                        "200 OK",
+                        "Content-Type: application/json\r\n".into(),
+                        serde_json::to_vec(&metadata.lock().unwrap()["run_artifacts"]).unwrap(),
+                    )
                 } else if target.ends_with("/artifacts/123") {
                     (
                         "200 OK",

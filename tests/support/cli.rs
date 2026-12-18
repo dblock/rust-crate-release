@@ -101,6 +101,7 @@ pub fn check(binary: &Path) -> Result {
         ("GitHub-Only Actions", check_github_actions),
         ("GitHub-Only Binary Workspace", check_binary),
         ("GitHub-Only Binary Actions", check_binary_actions),
+        ("GitHub-Only Binary Downloads", check_binary_downloads),
     ];
     #[cfg(unix)]
     {
@@ -270,6 +271,117 @@ fn check_binary_actions(binary: &Path) -> Result {
     for (name, bytes) in artifact.asset_bytes()? {
         assert_eq!(fs::read(hosted.join(name))?, bytes);
     }
+    Git::new(fixture.root(), "master", "origin")?.assert_clean()?;
+    Ok(())
+}
+
+/// Releases files that an earlier job built, downloaded from this run's artifacts with no package command.
+fn check_binary_downloads(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let built = Command::new("cargo")
+        .args([
+            "run",
+            "--locked",
+            "--offline",
+            "--package",
+            "xtask",
+            "--",
+            "package",
+        ])
+        .env("RCR_RELEASE_VERSION", "0.1.0")
+        .env_remove("CARGO_TARGET_DIR")
+        .current_dir(fixture.root())
+        .output()?;
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let files: Vec<(String, Vec<u8>)> = ["installer.tar.gz", "SHA256SUMS"]
+        .into_iter()
+        .map(|name| {
+            Ok((
+                name.to_owned(),
+                fs::read(fixture.root().join("target/package").join(name))?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    fs::remove_dir_all(fixture.root().join("target/package"))?;
+    let configuration = fixture.root().join("rcr.toml");
+    let source = fs::read_to_string(&configuration)?;
+    let source = source
+        .lines()
+        .filter(|line| !line.starts_with("package-command"))
+        .map(|line| {
+            if line.starts_with("assets") {
+                "assets = [\"target/release-assets/*\"]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(
+        &configuration,
+        format!(
+            "{source}\n\n[[download]]\nartifact = \"binary-*\"\ninto = \"target/release-assets\"\n"
+        ),
+    )?;
+    commit(fixture.root())?;
+    let zip = artifacts::zip_files(&files)?;
+    let server = artifacts::Server::new(zip.clone())?;
+    server.metadata.lock().unwrap()["run_artifacts"] = serde_json::json!({"artifacts": [
+        {"id": 5, "name": "binary-linux", "expired": false, "size_in_bytes": zip.len(), "workflow_run": {"id": 42}},
+        {"id": 123, "name": "rcr-release-42-1", "expired": false, "size_in_bytes": zip.len(), "workflow_run": {"id": 42}},
+    ]});
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .env("GITHUB_OUTPUT", &outputs)
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint);
+        command
+    };
+    success(action().args(["actions", "guard"]).output()?)?;
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+        prepared["archive"].as_str().unwrap(),
+    ))?;
+    let mut retained = artifact.asset_bytes()?;
+    retained.retain(|(name, _)| !name.ends_with(".assets.json"));
+    retained.sort();
+    let mut expected = files.clone();
+    expected.sort();
+    assert_eq!(retained, expected);
+    let requests = server.requests.lock().unwrap().clone();
+    let listing: Vec<_> = requests
+        .iter()
+        .filter(|request| request.contains("/actions/runs/42/artifacts?"))
+        .collect();
+    assert_eq!(listing.len(), 1);
+    assert!(
+        listing[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer rcr-loopback-test-token")
+    );
+    let downloads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.starts_with("GET /download?"))
+        .collect();
+    assert_eq!(
+        downloads.len(),
+        1,
+        "only binary-linux downloads: {requests:?}"
+    );
+    assert!(!downloads[0].to_ascii_lowercase().contains("authorization"));
+    assert!(
+        requests
+            .iter()
+            .any(|request| request
+                .starts_with("GET /repos/fixture/project/actions/artifacts/5/zip "))
+    );
     Git::new(fixture.root(), "master", "origin")?.assert_clean()?;
     Ok(())
 }

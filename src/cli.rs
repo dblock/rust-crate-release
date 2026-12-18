@@ -4,6 +4,7 @@ use crate::changelog::{
     AutomaticChangelog, ChangelogTemplate, GeneratedChangelog, IntrideaChangelog, KeepAChangelog,
     NoChangelog,
 };
+use crate::download::{Download, DownloadEntry, Fetch, GitHubFetch, Source, Web};
 use crate::engine::{
     Analyzed, Captured, CapturedInputs, CommandValidator, Edited, Hosted, NextEdited, NextVersion,
     RegistryVerifier, ReleaseRequest, ReleaseWorkflow, SystemClock,
@@ -133,6 +134,8 @@ pub struct Configuration {
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
+    /// Files that binary packaging downloads before `package_command`.
+    pub download: Vec<DownloadEntry>,
     pub prepare_command: Option<Vec<String>>,
     pub publish_command: Option<Vec<String>>,
     pub bump_command: Option<Vec<String>>,
@@ -168,6 +171,7 @@ impl Default for Configuration {
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
+            download: Vec::new(),
             prepare_command: None,
             publish_command: None,
             bump_command: None,
@@ -801,6 +805,41 @@ pub fn main_with(configure: impl Fn(&mut ReleaseWorkflow) -> Result) -> std::pro
     }
 }
 
+/// Builds only the fetchers that `downloads` use, so each source's requirements apply only when used.
+fn downloader(
+    test_artifact_api: Option<&str>,
+    test_github_api: Option<&str>,
+    downloads: &[Download],
+    repository: Option<String>,
+) -> Result<Option<Arc<dyn Fetch>>> {
+    if downloads.is_empty() {
+        return Ok(None);
+    }
+    let uses = |kind: fn(&Source) -> bool| downloads.iter().any(|download| kind(&download.source));
+    // A retry with retained assets downloads nothing, so a missing run identity matters only when used.
+    let artifacts = if uses(|source| matches!(source, Source::Artifact { .. })) {
+        crate::actions::RunArtifacts::from_environment(test_artifact_api)
+            .map_err(|error| error.to_string())
+    } else {
+        Err("no artifact downloads are configured".into())
+    };
+    let releases = if uses(|source| matches!(source, Source::Release { .. })) {
+        let repository = repository
+            .ok_or_else(|| Error::invalid("release downloads require a GitHub repository"))?;
+        Some(match test_github_api {
+            Some(endpoint) => GitHubReleaseHost::for_test_server(repository, endpoint)?,
+            None => GitHubReleaseHost::new(repository)?,
+        })
+    } else {
+        None
+    };
+    Ok(Some(Arc::new(GitHubFetch {
+        artifacts,
+        releases,
+        web: Web::new()?,
+    })))
+}
+
 /// Configures trusted project providers/hooks without replacing CLI orchestration.
 pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) -> Result<Value> {
     if let Command::Actions { command } = &cli.command {
@@ -917,22 +956,45 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         ));
     }
     let package: Arc<dyn PackageProject> = if github_only && !config.assets.is_empty() {
+        let downloads = config
+            .download
+            .iter()
+            .map(DownloadEntry::validate)
+            .collect::<Result<Vec<_>>>()?;
+        let fetch = downloader(
+            cli.test_artifact_api.as_deref(),
+            cli.test_github_api.as_deref(),
+            &downloads,
+            config
+                .github_repository
+                .clone()
+                .or_else(|| hosting_repository.clone()),
+        )?;
+        if config.package_command.is_none() && downloads.is_empty() {
+            return Err(Error::invalid(
+                "binary releases require package-command or download",
+            ));
+        }
         Arc::new(BinaryPackage::new(
             &root,
             &root.join(&config.manifest),
-            config
-                .package_command
-                .clone()
-                .ok_or_else(|| Error::invalid("package-command is required"))?,
+            config.package_command.clone(),
             config
                 .artifact_check_command
                 .clone()
                 .ok_or_else(|| Error::invalid("artifact-check-command is required"))?,
             config.assets.clone(),
+            downloads,
+            fetch,
         )?)
     } else {
         if config.package_command.is_some() || config.artifact_check_command.is_some() {
             return Err(Error::invalid("binary commands require nonempty assets"));
+        }
+        if !config.download.is_empty() {
+            return Err(Error::invalid(
+                "download requires publication = \"github\" and nonempty assets",
+            ));
         }
         if github_only {
             Arc::new(CargoPackage::for_github_release(
@@ -1166,6 +1228,54 @@ mod tests {
         }
         assert!(!project.root().join("isolated-host").exists());
         assert!(!project.root().join(".git/rcr").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_require_binary_github_releases_and_replace_the_package_command() -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root().to_str().unwrap();
+        let github = "publication = \"github\"\ngithub-repository = \"owner/repo\"\n";
+        let check = "artifact-check-command = [\"true\"]\nassets = [\"target/in/*\"]\n";
+        let artifact = "[[download]]\nartifact = \"binary-*\"\ninto = \"target/in\"\n";
+        for (config, message) in [
+            (
+                artifact.to_owned(),
+                "download requires publication = \"github\"",
+            ),
+            (
+                format!("{github}{artifact}"),
+                "download requires publication = \"github\"",
+            ),
+            (
+                format!("{github}{check}"),
+                "require package-command or download",
+            ),
+            (
+                format!("{github}{check}[[download]]\nartifact = \"a\"\ninto = \"/tmp\"\n"),
+                "repository-relative",
+            ),
+            (
+                format!("{github}{check}[[download]]\nrelease = \"v1\"\ninto = \"target/in\"\n"),
+                "requires asset",
+            ),
+        ] {
+            let file = project.temporary_directory().join("download.toml");
+            fs::write(&file, &config)?;
+            let cli = Cli::try_parse_from([
+                "rcr",
+                "--root",
+                root,
+                "--config",
+                file.to_str().unwrap(),
+                "prepare",
+            ])
+            .unwrap();
+            let error = run_with(cli, &|_| panic!("invalid downloads must fail first"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{config}: {error}");
+        }
         Ok(())
     }
 

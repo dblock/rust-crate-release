@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#49](https://github.com/dblock/rust-crate-release/pull/49): Download files into a binary release with `download` in `rcr.toml`: artifacts that other jobs of the run uploaded, assets of this repository's releases, and SHA-256-pinned HTTPS files. A binary release with downloads no longer needs a `package-command` - [@dblock](https://github.com/dblock).
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

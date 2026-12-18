@@ -1,5 +1,7 @@
 use super::*;
+use crate::download::{Download, Fetch};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,27 +127,37 @@ impl Artifact {
 pub struct BinaryPackage {
     package: CargoPackage,
     root: PathBuf,
-    package_command: Vec<String>,
+    package_command: Option<Vec<String>>,
     check_command: Vec<String>,
     assets: Vec<String>,
+    downloads: Vec<Download>,
+    fetch: Option<Arc<dyn Fetch>>,
 }
 
 impl BinaryPackage {
+    /// `downloads` run before `package_command`, which is optional only when there are downloads.
     pub fn new(
         root: &Path,
         manifest: &Path,
-        package_command: Vec<String>,
+        package_command: Option<Vec<String>>,
         check_command: Vec<String>,
         assets: Vec<String>,
+        downloads: Vec<Download>,
+        fetch: Option<Arc<dyn Fetch>>,
     ) -> Result<Self> {
         if assets.is_empty()
-            || [&package_command, &check_command]
+            || package_command.is_none() && downloads.is_empty()
+            || package_command
                 .iter()
+                .chain([&check_command])
                 .any(|argv| argv.first().is_none_or(String::is_empty))
         {
             return Err(Error::invalid(
-                "binary releases require package/check commands and assets",
+                "binary releases require assets, an artifact-check-command, and a package-command or downloads",
             ));
+        }
+        if !downloads.is_empty() && fetch.is_none() {
+            return Err(Error::invalid("downloads require a fetcher"));
         }
         for pattern in &assets {
             if Path::new(pattern).is_absolute()
@@ -165,6 +177,8 @@ impl BinaryPackage {
             package_command,
             check_command,
             assets,
+            downloads,
+            fetch,
         })
     }
 
@@ -240,7 +254,12 @@ impl PackageProject for BinaryPackage {
         }
         fs::create_dir_all(directory)?;
         let directory = dunce::canonicalize(directory)?;
-        self.command(&self.package_command, &directory, Some(epoch), None)?;
+        if let Some(fetch) = &self.fetch {
+            crate::download::run(&self.root, &self.downloads, fetch.as_ref())?;
+        }
+        if let Some(package_command) = &self.package_command {
+            self.command(package_command, &directory, Some(epoch), None)?;
+        }
         let metadata = self.metadata()?;
         let commit = crate::command::text(crate::command::run(
             &self.root,

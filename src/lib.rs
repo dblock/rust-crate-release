@@ -4,6 +4,7 @@ pub mod actions;
 pub mod changelog;
 pub mod cli;
 pub mod command;
+pub mod download;
 pub mod engine;
 mod error;
 pub mod execution;
