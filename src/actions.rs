@@ -81,21 +81,63 @@ fn environment(key: &str) -> Result<String> {
         .ok_or_else(|| Error::invalid(format!("Actions requires {key}")))
 }
 
+/// The tested commit of a `workflow_run` event that a channel build releases.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TestedCommit {
+    branch: String,
+    sha: String,
+}
+
 /// `branches` are the exact configured release branches; empty selects only the default branch.
-fn guard(values: &impl Fn(&str) -> Option<String>, branches: &[String]) -> Result {
+///
+/// A prerelease channel build may also run from a `workflow_run` event of a successful run for a push
+/// to a release branch of this repository; it then returns the tested branch and commit.
+pub(crate) fn guard(
+    values: &impl Fn(&str) -> Option<String>,
+    branches: &[String],
+    channel: bool,
+) -> Result<Option<TestedCommit>> {
     let value = |key| values(key).unwrap_or_default();
     let default = value("RCR_DEFAULT_BRANCH");
-    let reference = value("GITHUB_REF");
-    let allowed = if branches.is_empty() {
-        reference == format!("refs/heads/{default}")
-    } else {
-        branches
-            .iter()
-            .any(|branch| reference == format!("refs/heads/{branch}"))
+    let listed = |name: &str| {
+        if branches.is_empty() {
+            name == default
+        } else {
+            branches.iter().any(|branch| branch == name)
+        }
     };
+    let tested = if channel && value("GITHUB_EVENT_NAME") == "workflow_run" {
+        let path = values("GITHUB_EVENT_PATH")
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| Error::invalid("Actions requires GITHUB_EVENT_PATH"))?;
+        let event: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let run = &event["workflow_run"];
+        let text = |key: &str| run[key].as_str().unwrap_or_default().to_owned();
+        let sha = text("head_sha");
+        if text("conclusion") != "success"
+            || text("event") != "push"
+            || run["head_repository"]["full_name"].as_str() != Some(&value("GITHUB_REPOSITORY"))
+            || value("GITHUB_REPOSITORY").is_empty()
+            || !listed(&text("head_branch"))
+            || sha.len() != 40
+            || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::invalid(
+                "a channel build from workflow_run needs a successful run for a push to a release branch of this repository",
+            ));
+        }
+        Some(TestedCommit {
+            branch: text("head_branch"),
+            sha,
+        })
+    } else {
+        None
+    };
+    let reference = value("GITHUB_REF");
+    let allowed = tested.is_some() || reference.strip_prefix("refs/heads/").is_some_and(listed);
     if value("GITHUB_ACTIONS") != "true"
         || value("GITHUB_SERVER_URL") != "https://github.com"
-        || value("GITHUB_EVENT_NAME") != "workflow_dispatch"
+        || (tested.is_none() && value("GITHUB_EVENT_NAME") != "workflow_dispatch")
         || default.is_empty()
         || !allowed
         || value("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -107,7 +149,38 @@ fn guard(values: &impl Fn(&str) -> Option<String>, branches: &[String]) -> Resul
             "releases require manual dispatch from a branch listed in branches on github.com hosted runners"
         }));
     }
+    Ok(tested)
+}
+
+/// Checks out the tested commit on its branch, so the release reads and moves a local branch as usual.
+fn attach(root: &Path, tested: &TestedCommit) -> Result {
+    let head = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
+    if head != tested.sha {
+        return Err(Error::invalid(format!(
+            "the checkout is at {head}, not the tested commit {}; check out github.event.workflow_run.head_sha",
+            tested.sha
+        )));
+    }
+    crate::command::run(
+        root,
+        "git",
+        &["check-ref-format", "--branch", &tested.branch],
+    )?;
+    crate::command::run(
+        root,
+        "git",
+        &["switch", "--no-guess", "--force-create", &tested.branch],
+    )?;
     Ok(())
+}
+
+/// The `version` input: an exact version, a declared channel, or nothing.
+fn version_request() -> Result<Option<crate::cli::VersionRequest>> {
+    std::env::var("RCR_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse())
+        .transpose()
 }
 
 fn output(name: &str, value: &str) -> Result {
@@ -138,7 +211,16 @@ pub(crate) fn run(
             .map(Into::into)
     });
     let config = crate::cli::Configuration::load(&root, path.as_deref())?;
-    guard(&|key| std::env::var(key).ok(), &config.branches)?;
+    let request = version_request()?;
+    let (_, channel) = config.resolve(request.as_ref())?;
+    let tested = guard(
+        &|key| std::env::var(key).ok(),
+        &config.branches,
+        channel.is_some(),
+    )?;
+    if let (ActionCommand::Guard, Some(tested)) = (mode, &tested) {
+        attach(&root, tested)?;
+    }
     if matches!(mode, ActionCommand::Preflight) {
         return preflight(cli, &root, &config);
     }
@@ -169,8 +251,10 @@ pub(crate) fn run(
     }
     let inputs = directory.join("source-inputs.json");
     let attestation = if matches!(mode, ActionCommand::Release) {
-        // A source-only GitHub release publishes no files to attest.
-        let source_only = config.github_only() && config.assets.is_empty();
+        // A source-only GitHub release publishes no files to attest, and neither does a channel
+        // build of a crate, which publishes only a GitHub prerelease of its source.
+        let binary = config.github_only() && !config.assets.is_empty();
+        let source_only = (config.github_only() || channel.is_some()) && !binary;
         attestation_input(&|key| std::env::var(key).ok(), source_only)?
     } else {
         None
@@ -184,11 +268,7 @@ pub(crate) fn run(
     }
     command.command = if matches!(mode, ActionCommand::Prepare) {
         Command::Prepare(ReleaseArgs {
-            release_version: std::env::var("RCR_VERSION")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(|value| value.parse())
-                .transpose()?,
+            release_version: request,
             archive: None,
             inputs: None,
             save_inputs: Some(inputs),
@@ -385,6 +465,11 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         || config.publish_command.is_some();
     let git = Git::new(root, &branch, &config.remote)?;
     let mut checks = vec![Git::check_clean_checkout(root)?];
+    if let Some(request) = version_request()?
+        && let (_, Some(channel)) = config.resolve(Some(&request))?
+    {
+        return channel_preflight(cli, root, config, &git, &channel, &request, checks);
+    }
     checks.push(if config.github_only() {
         "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
     } else if publish_command {
@@ -429,6 +514,44 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
     if tag.is_none() {
         checks.push("Skipped tag rules: a semantic release decides its version later".into());
+    }
+    for check in &checks {
+        eprintln!("{check}");
+    }
+    Ok(json!({"operation":"actions-preflight","checks":checks}))
+}
+
+/// A channel build pushes only a new tag and publishes no registry version, so only the tag matters.
+fn channel_preflight(
+    cli: &Cli,
+    root: &Path,
+    config: &crate::cli::Configuration,
+    git: &Git,
+    channel: &crate::channel::PrereleaseChannel,
+    request: &crate::cli::VersionRequest,
+    mut checks: Vec<String>,
+) -> Result<Value> {
+    let selected = crate::cli::channel_command(root, config, request, false)?;
+    let tag = selected["tag"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("missing channel build tag"))?
+        .to_owned();
+    checks.push(format!(
+        "Skipped crates.io trusted publishing and branch checks: the {} channel build pushes only tag {tag}",
+        channel.name()
+    ));
+    if selected["existing"].as_bool() == Some(true) {
+        checks.push(format!("Reusing the existing build {tag} of this commit"));
+    } else {
+        checks.push(git.check_tag_push(&tag)?);
+        let repository = environment("GITHUB_REPOSITORY")?;
+        let host = match &cli.test_github_api {
+            Some(endpoint) => {
+                crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint)?
+            }
+            None => crate::hosting::GitHubReleaseHost::new(repository)?,
+        };
+        checks.push(host.check_tag_rules(&tag)?);
     }
     for check in &checks {
         eprintln!("{check}");

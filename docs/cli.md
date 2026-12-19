@@ -15,9 +15,11 @@ cargo install --locked rust-crate-release --version 0.3.0
 | `rcr release` | Prepares, publishes, pushes, and prepares the next development version in one invocation. |
 | `rcr prepare` | Prepares locally without publishing or pushing. It still edits files, commits, and creates a tag: it is **not** a read-only dry run. |
 | `rcr verify --name widget --release-version 0.1.1 --archive PATH` | Checks a published version against an archive without changing anything. |
+| `rcr channel next` | Prints the next build of the `next` [pre-release channel](#pre-release-channels) without changing anything. |
+| `rcr set-version next` | Writes the next build's version into the manifest, `Cargo.lock`, and version references, so a job can build files for it. |
 | `rcr --version` | Prints the installed tool version. |
 
-Use `--release-version` to select your crate's version, not the tool version. For a first publication with Cargo's saved credentials, follow [First-Time Publication](actions.md#publish-a-new-crate-once).
+Use `--release-version` to select your crate's version, not the tool version, or a [pre-release channel](#pre-release-channels) such as `next`. For a first publication with Cargo's saved credentials, follow [First-Time Publication](actions.md#publish-a-new-crate-once).
 
 Run commands from your project root, or set `--root PATH`. Paths are relative to that root unless absolute. `--config FILE` selects a different configuration file; a missing explicitly selected file is an error. Without it, a missing `rcr.toml` is fine.
 
@@ -66,6 +68,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `changelog-format = "github-release-notes"` | Capture GitHub's PR-based generated notes during preparation instead of using a changelog file; requires GitHub authentication. See [GitHub Release Notes](changelogs.md#github-release-notes). |
 | `workflow = "semantic"` | Choose versions and notes from [commit messages](semantic.md). |
 | `manifest = "crates/widget/Cargo.toml"` | Select a workspace member with an explicit version. |
+| `[channels.next]` | Declare the `next` [pre-release channel](#pre-release-channels), which publishes a GitHub prerelease of every tested commit. |
 | `crates = ["widget-core"]` | Release other workspace members with the `manifest` package, under one version and tag. See [Several Crates per Release](#several-crates-per-release). |
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
@@ -116,6 +119,45 @@ A numeric release can publish a SemVer prerelease, such as `1.2.0-rc.1`. Set it 
 - With `next-version = "patch"`, the next development version is the next prerelease: `1.2.0-rc.1` becomes `1.2.0-rc.2`, and a prerelease that doesn't end in a number gains one, so `1.2.0-beta` becomes `1.2.0-beta.1`.
 
 To release the final version, set the manifest version to `1.2.0`, refresh `Cargo.lock`, and release as usual; or pass `1.2.0` as the explicit version. Semantic workflows release only stable versions and reject a prerelease manifest version or override. Build metadata, such as `1.2.0+build.1`, is rejected in every workflow.
+
+### Pre-Release Channels
+
+A channel publishes a build of every tested commit, such as `0.2.0-next.14`, without a release. Declare it in `rcr.toml`:
+
+```toml
+[channels.next]
+```
+
+Then pass the channel name as the version: `rcr release --release-version next`, or `version: next` in Actions. An empty declaration publishes GitHub prereleases only. The name has lowercase letters, digits, and hyphens, starts with a letter, and can't be a version word such as `patch`.
+
+A channel build differs from a release:
+
+- Its version is the manifest version, the next release, with `-<channel>.<n>`: `0.2.0-next.14` for manifest version `0.2.0`. `<n>` is one more than the highest `v0.2.0-next.N` tag on the remote, starting at 1. Gaps don't matter. Stable tags, other channels, and prereleases such as `v0.2.0-rc.1` don't count. The manifest version must be stable and not released yet.
+- rcr commits the version change on top of the tested commit and pushes only its tag, `v0.2.0-next.14`. No branch gets the commit, the changelog is untouched, and there is no next development version.
+- The GitHub Release is a prerelease and never the latest release. A [binary release](#github-only-binary-releases) attaches its assets as usual, with `download` and `artifact-check-command`. A crates.io project's build attaches no files: rcr builds and publishes no crate archive.
+- Notes list the commits since the highest stable tag, or with `changelog-format = "github-release-notes"`, GitHub's notes since that tag. The tag keeps them.
+- The tested commit may be behind the branch. A run on a non-default branch needs it in [`branches`](#patch-branches).
+- A run on a commit that already has a build reconciles that build instead of numbering another, so a rerun after a failure finishes the same build. If another run pushes the same tag first, the run fails and asks for a concurrency group. If the base version is released while a build runs, the build stops before it pushes.
+
+An exact version that names a build of a declared channel, such as `0.2.0-next.14`, is that channel's build and must be its next build. Any other prerelease, such as `0.2.0-rc.1`, is a [prerelease release](#prerelease-versions).
+
+`rcr channel next` prints the next build's version, tag, and number without changing anything except fetching the channel's tags. `rcr set-version next` writes it into the manifest, `Cargo.lock`, and version references, for a job that builds release files with the build's version. Both accept a build version, such as `0.2.0-next.14`, and fail unless it is still the next build.
+
+#### Using Pre-Release Builds
+
+GitHub's latest release skips prereleases, so `/releases/latest` never points to a channel build. To find the newest build of the `next` channel, list the releases and keep the channel's tags:
+
+```bash
+gh release list --repo OWNER/REPO --exclude-drafts --limit 100 --json tagName,isPrerelease,createdAt --jq '[.[] | select(.isPrerelease and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-next\\.[0-9]+$")))] | max_by(.createdAt) | .tagName'
+```
+
+The releases page, `https://github.com/OWNER/REPO/releases`, lists the builds too, marked Pre-release. Download a build's files with its tag:
+
+```bash
+gh release download v0.2.0-next.14 --repo OWNER/REPO --dir downloads
+```
+
+Each build is a tag of a commit that only changes versions on top of the tested commit, so `git checkout v0.2.0-next.14` gets its exact source.
 
 ### Several Crates per Release
 

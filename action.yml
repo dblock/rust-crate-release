@@ -33,7 +33,7 @@ inputs:
     description: Optional rcr.toml path relative to the project root
     default: ''
   version:
-    description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1
+    description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next
     default: ''
   runner:
     description: Optional trusted project runner as JSON argv
@@ -116,6 +116,7 @@ runs:
       env:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
+        RCR_VERSION: ${{ inputs.version }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
       run: '"$RUNNER_TEMP/rcr-tool/bin/rcr" --root "$RCR_ROOT" actions guard'
@@ -126,6 +127,7 @@ runs:
       env:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
+        RCR_VERSION: ${{ inputs.version }}
         RCR_SETUP_COMMAND: ${{ inputs.setup-command }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
@@ -180,6 +182,7 @@ runs:
       env:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
+        RCR_VERSION: ${{ inputs.version }}
         RCR_RUNNER: ${{ inputs.runner }}
         RCR_VALIDATE_COMMAND: ${{ inputs.validate-command }}
         RCR_PREPARE_COMMAND: ${{ inputs.prepare-command }}

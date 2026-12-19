@@ -485,7 +485,7 @@ impl SemanticNotes for GeneratedReleaseNotes {
     }
 }
 
-fn escape_markdown(value: &str) -> String {
+pub(crate) fn escape_markdown(value: &str) -> String {
     let mut escaped = String::new();
     for character in value.chars() {
         if "\\`*_[]<>#!|".contains(character) {

@@ -79,9 +79,17 @@ pub struct GitHubExecutionProvider {
     reference: Option<String>,
     default_branch: String,
     summary: Option<PathBuf>,
+    workflow_run: bool,
 }
 
 impl GitHubExecutionProvider {
+    /// Also accepts a `workflow_run` event, whose tested branch and commit the Actions guard has checked,
+    /// for a channel build after a successful CI run.
+    pub fn channel_build(mut self) -> Self {
+        self.workflow_run = true;
+        self
+    }
+
     pub fn from_environment(default_branch: impl Into<String>) -> Self {
         Self::from_values(std::env::vars().collect(), default_branch.into())
     }
@@ -113,6 +121,7 @@ impl GitHubExecutionProvider {
             reference: value("GITHUB_REF"),
             default_branch,
             summary: value("GITHUB_STEP_SUMMARY").map(PathBuf::from),
+            workflow_run: false,
         }
     }
 }
@@ -195,6 +204,9 @@ impl ExecutionProvider for GitHubExecutionProvider {
     }
 
     fn validate(&self) -> Result {
+        if self.workflow_run && self.event.as_deref() == Some("workflow_run") {
+            return Ok(());
+        }
         if self.event.as_deref() != Some("workflow_dispatch")
             || self.reference.as_deref()
                 != Some(format!("refs/heads/{}", self.default_branch).as_str())
