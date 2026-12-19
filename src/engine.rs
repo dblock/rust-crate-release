@@ -987,6 +987,32 @@ fn channel_version(
     Ok(version)
 }
 
+/// Pushes a channel build's tag, unless the remote already has it at the build commit.
+fn push_channel_tag(
+    components: &ReleaseComponents,
+    channel: &PrereleaseChannel,
+    data: &RunData,
+) -> Result {
+    let commit = data.release_commit()?;
+    if components
+        .repository
+        .remote_tag(data.release.tag())?
+        .as_deref()
+        == Some(commit)
+    {
+        return Ok(());
+    }
+    // A release of the base may have been pushed since analysis, by a run in another group.
+    let stable = format!("v{}", data.capture.inputs.manifest_version);
+    if components.repository.remote_tag(&stable)?.is_some() {
+        return Err(Error::invalid(format!(
+            "{stable} was released while this {} build ran; nothing was pushed or published",
+            channel.name()
+        )));
+    }
+    components.repository.push_tag(commit, data.release.tag())
+}
+
 /// The annotated tag message that keeps generated notes: a `Release X.Y.Z.` subject, an empty line, and the notes.
 fn tag_message(release: &Release, notes: &str) -> String {
     format!("Release {}.\n\n{notes}\n", release.version())
@@ -1640,6 +1666,11 @@ impl Step<Preserved> for PublishStep {
                     "binary assets cannot be published to a Cargo registry",
                 ));
             }
+            // Registry versions are permanent, so a channel build claims its number with its tag
+            // first. A rerun of the same commit then reconciles the same version.
+            if let Some(channel) = &components.channel {
+                push_channel_tag(components, channel, data)?;
+            }
             let companions = components
                 .package
                 .companions(components.store.directory(), data.release.version())?;
@@ -1705,17 +1736,7 @@ operation!(
     [],
     |components, data, _execution| {
         if let Some(channel) = &components.channel {
-            // A release of the base may have been pushed since analysis, by a run in another group.
-            let stable = format!("v{}", data.capture.inputs.manifest_version);
-            if components.repository.remote_tag(&stable)?.is_some() {
-                return Err(Error::invalid(format!(
-                    "{stable} was released while this {} build ran; nothing was pushed",
-                    channel.name()
-                )));
-            }
-            components
-                .repository
-                .push_tag(data.release_commit()?, data.release.tag())?;
+            push_channel_tag(components, channel, &data)?;
         } else {
             components.repository.push_release(
                 data.release_commit()?,
