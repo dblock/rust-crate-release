@@ -1247,3 +1247,217 @@ fn indexed_waits_for_the_registry_listing_without_downloading() -> Result {
     assert!(verifier.indexed(&release, &conflicting, &registry).is_err());
     Ok(())
 }
+
+/// A GitHub-only source release of the fixture on the `next` channel, as a fresh CI checkout would run it.
+fn channel_fixture() -> Result<(Fixture, ReleaseWorkflow)> {
+    let fixture = Fixture::new()?;
+    let mut engine = ReleaseWorkflow::github(
+        fixture.git.clone(),
+        fixture.package.clone(),
+        fixture.store.clone(),
+    )
+    .prerelease_channel(crate::channel::PrereleaseChannel::new("next")?);
+    engine.components.host = Some(fixture.host.clone());
+    engine.components.clock = Arc::new(FixedClock);
+    engine.components.validator = Arc::new(CommandValidator {
+        commands: vec![vec!["git".into(), "--version".into()]],
+    });
+    Ok((fixture, engine))
+}
+
+fn push_change(root: &Path, file: &str) -> Result<String> {
+    fs::write(root.join(file), file)?;
+    command::run(root, "git", &["add", "--all"])?;
+    command::run(root, "git", &["commit", "-m", &format!("Add {file}")])?;
+    command::run(root, "git", &["push", "origin", "master"])?;
+    command::text(command::run(root, "git", &["rev-parse", "HEAD"])?)
+}
+
+fn hosted(fixture: &Fixture, tag: &str) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&fs::read(
+        fixture
+            .project
+            .temporary_directory()
+            .join("host")
+            .join(tag)
+            .join("release.json"),
+    )?)?)
+}
+
+#[test]
+fn channel_builds_push_only_a_new_tag_and_leave_the_branch_and_changelog_alone() -> Result {
+    let (fixture, engine) = channel_fixture()?;
+    let root = fixture.project.root();
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    let source = fixture.git.inspect()?.head;
+    let output = engine.release(ReleaseRequest::default())?;
+    assert_eq!(output.release().version(), &Version::parse("0.1.0-next.1")?);
+    let commit = output.commit().unwrap().to_owned();
+    assert_eq!(output.next_version(), None);
+    // The build commit holds only the version change on top of the source, and no branch has it.
+    assert_eq!(
+        command::text(command::run(
+            root,
+            "git",
+            &["rev-parse", &format!("{commit}^")]
+        )?)?,
+        source
+    );
+    assert_eq!(
+        command::text(command::run(
+            root,
+            "git",
+            &["diff", "--name-only", &source, &commit]
+        )?)?,
+        "Cargo.lock\nCargo.toml"
+    );
+    assert_eq!(fixture.git.remote_head()?, source);
+    assert_eq!(
+        fixture.git.remote_tag("v0.1.0-next.1")?,
+        Some(commit.clone())
+    );
+    assert_eq!(
+        command::text(command::run(
+            fixture.project.remote(),
+            "git",
+            &["branch", "--contains", &commit]
+        )?)?,
+        ""
+    );
+    assert_eq!(
+        command::text(command::run(
+            root,
+            "git",
+            &["show", &format!("{commit}:CHANGELOG.md")]
+        )?)? + "\n",
+        changelog
+    );
+    let release = hosted(&fixture, "v0.1.0-next.1")?;
+    assert_eq!(release["prerelease"], true);
+    assert_eq!(release["commit"], commit.as_str());
+    assert_eq!(fixture.host.publication_count(), 1);
+
+    // A rerun on a fresh checkout of the same source reconciles the same build.
+    command::run(root, "git", &["reset", "--hard", &source])?;
+    command::run(root, "git", &["tag", "--delete", "v0.1.0-next.1"])?;
+    let again = engine.release(ReleaseRequest::default())?;
+    assert_eq!(again.release().version(), output.release().version());
+    assert_eq!(again.commit(), Some(commit.as_str()));
+    assert_eq!(fixture.host.publication_count(), 1);
+
+    // The next tested commit gets the next build number, even after the branch moves past it.
+    command::run(root, "git", &["reset", "--hard", &source])?;
+    let tested = push_change(root, "first.txt")?;
+    push_change(root, "second.txt")?;
+    command::run(root, "git", &["reset", "--hard", &tested])?;
+    let second = engine.release(ReleaseRequest::default())?;
+    assert_eq!(second.release().version(), &Version::parse("0.1.0-next.2")?);
+    assert_eq!(
+        command::text(command::run(
+            root,
+            "git",
+            &["rev-parse", &format!("{}^", second.commit().unwrap())]
+        )?)?,
+        tested
+    );
+    assert_ne!(fixture.git.remote_head()?, tested);
+    assert_eq!(hosted(&fixture, "v0.1.0-next.2")?["prerelease"], true);
+    Ok(())
+}
+
+#[test]
+fn channel_builds_fail_clearly_on_taken_tags_wrong_versions_and_released_bases() -> Result {
+    let (fixture, engine) = channel_fixture()?;
+    let root = fixture.project.root();
+    let source = fixture.git.inspect()?.head;
+    // Another run pushes the same build number between preparation and publication.
+    let prepared = engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(
+        prepared.release().version(),
+        &Version::parse("0.1.0-next.1")?
+    );
+    command::run(root, "git", &["reset", "--hard", &source])?;
+    let other = push_change(root, "other.txt")?;
+    command::run(
+        root,
+        "git",
+        &[
+            "push",
+            "origin",
+            &format!("{other}:refs/tags/v0.1.0-next.1"),
+        ],
+    )?;
+    command::run(
+        root,
+        "git",
+        &["reset", "--hard", prepared.commit().unwrap()],
+    )?;
+    let error = engine
+        .release(Fixture::request(&prepared))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("v0.1.0-next.1 already exists for another build"),
+        "{error}"
+    );
+    assert!(error.contains("concurrency group"), "{error}");
+    assert_eq!(
+        fixture.git.remote_tag("v0.1.0-next.1")?,
+        Some(other.clone())
+    );
+    assert_eq!(fixture.host.publication_count(), 0);
+
+    // An explicit version must be the build that the channel selects.
+    command::run(root, "git", &["reset", "--hard", &other])?;
+    command::run(root, "git", &["tag", "--delete", "v0.1.0-next.1"])?;
+    let error = engine
+        .prepare(ReleaseRequest {
+            version: Some(Version::parse("0.1.0-next.9")?),
+            ..ReleaseRequest::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("is not the next build on the next channel, 0.1.0-next.2"),
+        "{error}"
+    );
+    command::run(root, "git", &["reset", "--hard", &other])?;
+    let explicit = engine.release(ReleaseRequest {
+        version: Some(Version::parse("0.1.0-next.2")?),
+        ..ReleaseRequest::default()
+    })?;
+    assert_eq!(
+        explicit.release().version(),
+        &Version::parse("0.1.0-next.2")?
+    );
+
+    // A release of the base pushed while a build runs stops the build before its push.
+    command::run(root, "git", &["reset", "--hard", &other])?;
+    let third = push_change(root, "third.txt")?;
+    let racing = engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(racing.release().version(), &Version::parse("0.1.0-next.3")?);
+    command::run(
+        root,
+        "git",
+        &["push", "origin", &format!("{other}:refs/tags/v0.1.0")],
+    )?;
+    let error = engine
+        .release(Fixture::request(&racing))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("v0.1.0 was released while this next build ran; nothing was pushed"),
+        "{error}"
+    );
+    assert_eq!(fixture.git.remote_tag("v0.1.0-next.3")?, None);
+
+    // A released base needs the next version in the manifest first.
+    command::run(root, "git", &["reset", "--hard", &other])?;
+    let error = engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("v0.1.0 is already released"), "{error}");
+    assert_eq!(fixture.git.remote_head()?, third);
+    Ok(())
+}

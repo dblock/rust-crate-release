@@ -26,7 +26,7 @@ When GitHub omits an asset digest, the provider downloads through the authentica
 
 ## Reconciliation and Failure Recovery
 
-Only a structured GitHub `404` with `"message": "Not Found"` authorizes creating a missing release. Authentication, transport, malformed metadata, and other errors fail closed. Creation uses the captured tag, explicit commit, tag as title, supplied notes, and `draft: false`/`prerelease: false`; existing releases are patched only for differing expected metadata. Changing release metadata does not move an existing tag.
+Only a structured GitHub `404` with `"message": "Not Found"` authorizes creating a missing release. Authentication, transport, malformed metadata, and other errors fail closed. Creation uses the captured tag, explicit commit, tag as title, supplied notes, `draft: false`, and `prerelease` set from the version; a prerelease, such as `1.2.0-rc.1` or a channel build, also gets `make_latest: "false"`; existing releases are patched only for differing expected metadata. Changing release metadata does not move an existing tag.
 
 `GitHubReleaseHost::new("owner/repository")?.latest(false)` adds `make_latest: "false"` to creation and metadata updates, so the release never becomes the repository's latest release. The default sends no such field and leaves the choice to GitHub. The built-in commands pass `false` when releasing from a listed branch other than the default; see [Patch Branches](cli.md#patch-branches). The latest flag is not read back or verified.
 

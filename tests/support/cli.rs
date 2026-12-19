@@ -37,6 +37,7 @@ fn process(binary: &Path, root: &Path) -> Command {
         "RCR_ATTESTATIONS",
         "RCR_ATTESTATION_ID",
         "RCR_ATTESTATION_URL",
+        "RCR_VERSION",
     ] {
         command.env_remove(key);
     }
@@ -108,6 +109,7 @@ pub fn check(binary: &Path) -> Result {
         ("GitHub-Only Binary Workspace", check_binary),
         ("GitHub-Only Binary Actions", check_binary_actions),
         ("GitHub-Only Binary Downloads", check_binary_downloads),
+        ("Prerelease Channel Build", check_channel),
     ];
     #[cfg(unix)]
     {
@@ -342,6 +344,180 @@ fn check_binary_actions(binary: &Path) -> Result {
         &names,
         "fixture/project",
     )?;
+    Ok(())
+}
+
+fn git_text(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").args(args).current_dir(root).output()?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+}
+
+/// A channel build after a successful CI run, as a `workflow_run` caller of the reusable workflow runs it.
+fn check_channel(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(root.join("rcr.toml"), format!("{config}[channels.next]\n"))?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    // A tag whose name only ends like a build is not one, so it neither counts nor fails.
+    git_text(
+        root,
+        &["push", "origin", "HEAD:refs/tags/x/refs/tags/v0.1.0-next.5"],
+    )?;
+    // A job that builds release files selects and applies the version first.
+    let selected = success(process(binary, root).args(["channel", "next"]).output()?)?;
+    assert_eq!(selected["version"], "0.1.0-next.1");
+    assert_eq!(selected["tag"], "v0.1.0-next.1");
+    assert_eq!(selected["existing"], false);
+    let applied = success(
+        process(binary, root)
+            .args(["set-version", "0.1.0-next.1"])
+            .output()?,
+    )?;
+    assert_eq!(applied["applied"], true);
+    assert!(
+        fs::read_to_string(root.join("product/Cargo.toml"))?.contains("version = \"0.1.0-next.1\"")
+    );
+    assert!(fs::read_to_string(root.join("Cargo.toml"))?.contains("version = \"=0.1.0-next.1\""));
+    git_text(root, &["checkout", "--", "."])?;
+    let stale = process(binary, root)
+        .args(["set-version", "0.1.0-next.2"])
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&stale.stderr)
+            .contains("the next build on the next channel is 0.1.0-next.1")
+    );
+    let undeclared = process(binary, root)
+        .args(["channel", "nightly"])
+        .output()?;
+    assert!(String::from_utf8_lossy(&undeclared.stderr).contains("declared channels: next"));
+
+    // actions/checkout leaves the tested commit detached.
+    git_text(root, &["switch", "--detach", "HEAD"])?;
+    let event = fixture.temporary_directory().join("event.json");
+    fs::write(
+        &event,
+        serde_json::to_vec(&serde_json::json!({"workflow_run": {
+            "conclusion": "success", "event": "push", "head_branch": "master", "head_sha": source,
+            "head_repository": {"full_name": "fixture/project"},
+        }}))?,
+    )?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .env("GITHUB_OUTPUT", &outputs)
+            .env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("GITHUB_EVENT_PATH", &event)
+            .env("RCR_VERSION", "next");
+        command
+    };
+    let release_run = action()
+        .env_remove("RCR_VERSION")
+        .args(["actions", "guard"])
+        .output()?;
+    assert!(
+        !release_run.status.success(),
+        "only a channel build runs from workflow_run"
+    );
+    success(action().args(["actions", "guard"]).output()?)?;
+    assert_eq!(
+        git_text(root, &["symbolic-ref", "--short", "HEAD"])?,
+        "master"
+    );
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    assert_eq!(prepared["version"], "0.1.0-next.1");
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+        prepared["archive"].as_str().unwrap(),
+    ))?;
+    let directory = artifact.path().parent().unwrap();
+    let mut files = artifact.asset_bytes()?;
+    for name in ["product-0.1.0-next.1.bundle", "source-inputs.json"] {
+        files.push((name.into(), fs::read(directory.join(name))?));
+    }
+    let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+    let released = success(
+        action()
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"])
+            .output()?,
+    )?;
+    assert_eq!(released["version"], "0.1.0-next.1");
+    assert_eq!(released["next_version"], Value::Null);
+    let commit = released["commit"].as_str().unwrap();
+    // Only the tag reaches the remote: the branch and the changelog stay as they were.
+    let remote = Git::new(root, "master", "origin")?;
+    assert_eq!(remote.remote_head()?, source);
+    assert_eq!(remote.remote_tag("v0.1.0-next.1")?.as_deref(), Some(commit));
+    assert_eq!(
+        git_text(root, &["rev-parse", &format!("{commit}^")])?,
+        source
+    );
+    assert_eq!(
+        git_text(root, &["show", &format!("{commit}:CHANGELOG.md")])? + "\n",
+        changelog
+    );
+    let hosted = fixture.temporary_directory().join("hosting/v0.1.0-next.1");
+    let metadata: Value = serde_json::from_slice(&fs::read(hosted.join("release.json"))?)?;
+    assert_eq!(metadata["prerelease"], true);
+    assert!(
+        metadata["notes"]
+            .as_str()
+            .unwrap()
+            .starts_with("Changes since the first commit:"),
+        "{metadata}"
+    );
+    for (name, bytes) in artifact.asset_bytes()? {
+        assert_eq!(fs::read(hosted.join(name))?, bytes);
+    }
+    // The next run of the same commit reconciles the same build instead of numbering another.
+    git_text(root, &["reset", "--hard", &source])?;
+    let again = success(process(binary, root).args(["channel", "next"]).output()?)?;
+    assert_eq!(again["version"], "0.1.0-next.1");
+    assert_eq!(again["existing"], true);
+    check_crate_channel(binary)
+}
+
+/// A channel build of a crates.io project publishes only a GitHub prerelease of its source.
+fn check_crate_channel(binary: &Path) -> Result {
+    let fixture = GitProject::cargo_library()?;
+    let root = fixture.root();
+    fs::write(
+        root.join("rcr.toml"),
+        "validation = [[\"cargo\", \"check\", \"--locked\", \"--offline\"]]\n[channels.next]\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let host = fixture.temporary_directory().join("host");
+    let released = success(
+        process(binary, root)
+            .arg("--test-host")
+            .arg(&host)
+            .args(["release", "--release-version", "next"])
+            .output()?,
+    )?;
+    let version = released["version"].as_str().unwrap();
+    assert!(version.ends_with("-next.1"), "{released}");
+    assert_eq!(released["next_version"], Value::Null);
+    let remote = Git::new(root, "master", "origin")?;
+    assert_eq!(remote.remote_head()?, source);
+    let metadata: Value = serde_json::from_slice(&fs::read(
+        host.join(format!("v{version}")).join("release.json"),
+    )?)?;
+    assert_eq!(metadata["prerelease"], true);
+    // No crate archive is built or published, and no files are attached.
+    let attached: Vec<_> = fs::read_dir(host.join(format!("v{version}")))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    assert_eq!(attached, ["release.json"]);
     Ok(())
 }
 

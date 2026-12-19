@@ -548,6 +548,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn channel_builds_run_only_for_successful_pushes_of_this_repository() {
+        let workflow =
+            YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();
+        let job = &workflow[0]["jobs"]["release"];
+        let condition = job["if"].as_str().unwrap();
+        for check in [
+            "github.event_name == 'workflow_run' && inputs.version != ''",
+            "github.event.workflow_run.conclusion == 'success'",
+            "github.event.workflow_run.event == 'push'",
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+        ] {
+            assert!(condition.contains(check), "{check}");
+        }
+        let checkout = job["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"].as_str() == Some("Check Out Consumer"))
+            .unwrap();
+        assert_eq!(
+            checkout["with"]["ref"].as_str(),
+            Some(
+                "${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}"
+            )
+        );
+        assert!(
+            workflow[0]["concurrency"]["group"]
+                .as_str()
+                .unwrap()
+                .contains("github.event_name == 'workflow_run' && '-workflow-run'")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn composite_attestations_accept_only_known_kinds() {

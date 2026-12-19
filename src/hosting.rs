@@ -638,38 +638,7 @@ impl GitHubReleaseHost {
             }
         }
         if let Some(tag) = tag {
-            let reference = format!("refs/tags/{tag}");
-            for summary in self.read_list(
-                &["rulesets"],
-                "",
-                "targets=tag&includes_parents=true",
-                &token,
-            )? {
-                let id = summary["id"]
-                    .as_u64()
-                    .ok_or_else(|| Error::invalid("GitHub tag ruleset has no ID"))?;
-                let ruleset = self.ruleset(id, &token)?;
-                if ruleset["enforcement"].as_str() != Some("active")
-                    || !ruleset_matches(&ruleset, &reference)?
-                    || bypassed(&ruleset)
-                {
-                    continue;
-                }
-                let types: Vec<_> = ruleset["rules"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|rule| rule["type"].as_str())
-                    .filter(|kind| TAG_BLOCKERS.contains(kind))
-                    .collect();
-                if !types.is_empty() {
-                    failures.push(format!(
-                        "tag {tag}: {} requires {}",
-                        ruleset_name(&ruleset, id),
-                        types.join(", ")
-                    ));
-                }
-            }
+            failures.extend(self.tag_failures(tag, &token)?);
         }
         if !failures.is_empty() {
             return Err(Error::invalid(format!(
@@ -695,6 +664,55 @@ impl GitHubReleaseHost {
             ));
         }
         Ok(report)
+    }
+
+    /// Reads the tag rulesets that would reject creating `tag`, for a channel build that pushes no branch.
+    pub fn check_tag_rules(&self, tag: &str) -> Result<String> {
+        let failures = self.tag_failures(tag, &self.token()?)?;
+        if !failures.is_empty() {
+            return Err(Error::invalid(format!(
+                "GitHub rules would reject the release push: {}",
+                failures.join("; ")
+            )));
+        }
+        Ok(format!("Verified no GitHub rule blocks pushing tag {tag}"))
+    }
+
+    fn tag_failures(&self, tag: &str, token: &SecretToken) -> Result<Vec<String>> {
+        let reference = format!("refs/tags/{tag}");
+        let mut failures = Vec::new();
+        for summary in self.read_list(
+            &["rulesets"],
+            "",
+            "targets=tag&includes_parents=true",
+            token,
+        )? {
+            let id = summary["id"]
+                .as_u64()
+                .ok_or_else(|| Error::invalid("GitHub tag ruleset has no ID"))?;
+            let ruleset = self.ruleset(id, token)?;
+            if ruleset["enforcement"].as_str() != Some("active")
+                || !ruleset_matches(&ruleset, &reference)?
+                || bypassed(&ruleset)
+            {
+                continue;
+            }
+            let types: Vec<_> = ruleset["rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|rule| rule["type"].as_str())
+                .filter(|kind| TAG_BLOCKERS.contains(kind))
+                .collect();
+            if !types.is_empty() {
+                failures.push(format!(
+                    "tag {tag}: {} requires {}",
+                    ruleset_name(&ruleset, id),
+                    types.join(", ")
+                ));
+            }
+        }
+        Ok(failures)
     }
 
     /// `/repos/{repository}/{prefix...}/{branch segments...}`, encoding each segment.

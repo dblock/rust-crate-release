@@ -2,6 +2,15 @@
 
 ## 0.3.0 to 0.4.0
 
+[#60](https://github.com/dblock/rust-crate-release/pull/60) adds pre-release channels. Existing configurations and workflows keep their behavior. SDK callers see these changes:
+
+- `ReleaseArgs::release_version` is an `Option<VersionRequest>`, an exact `Version` or a channel name. Wrap a version in `VersionRequest::Version`. `ReleaseArgs` also implements `Default`.
+- `Command` has the new `Channel` and `SetVersion` variants, so exhaustive matches add them.
+- `Configuration` has a `channels` map; struct literals add `channels: BTreeMap::new()`.
+- `ReleaseComponents` has a `channel` field, `None` for releases.
+- `CapturedInputs` has a `channel_version` field; struct literals add `channel_version: None`. Saved source inputs without it still load.
+- `ReleaseRepository` has the `channel_builds`, `adopt`, and `push_tag` methods. Their defaults fail, so custom repositories work as before and only need them for channel builds.
+
 [#59](https://github.com/dblock/rust-crate-release/pull/59) makes `publication` in `rcr.toml` a list of destinations and removes `github-release`. rcr stops with the replacement when it reads an old setting:
 
 | 0.3.0 | 0.4.0 |

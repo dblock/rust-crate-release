@@ -106,9 +106,9 @@ jobs:
       version: ${{ inputs.version }}
 ```
 
-Both refs select the tool's release, not your crate's version. Keep `uses` and `tool-ref` pinned to the same reviewed tag or commit. The optional `version` input selects your crate's release version; when empty, numeric releases use the manifest version. An optional `config` input selects another configuration file relative to your project root.
+Both refs select the tool's release, not your crate's version. Keep `uses` and `tool-ref` pinned to the same reviewed tag or commit. The optional `version` input selects your crate's release version, or a [pre-release channel](#pre-release-channel-builds) such as `next`; when empty, numeric releases use the manifest version. An optional `config` input selects another configuration file relative to your project root.
 
-The reusable workflow supplies a GitHub-hosted runner, `ubuntu-latest` unless you [select another](#run-on-a-pinned-runner-or-container), full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch from a branch. rcr then stops the run unless that branch is the actual default branch or is listed in [`branches`](cli.md#patch-branches). It exposes `version` and JSON `verification` outputs.
+The reusable workflow supplies a GitHub-hosted runner, `ubuntu-latest` unless you [select another](#run-on-a-pinned-runner-or-container), full-history consumer checkout, sibling tooling checkout, bot commit identity, the `release` environment, and non-canceling repository/ref concurrency. It runs only for manual dispatch from a branch, or for a [channel build](#pre-release-channel-builds) after a successful CI run. rcr then stops the run unless that branch is the actual default branch or is listed in [`branches`](cli.md#patch-branches). It exposes `version` and JSON `verification` outputs.
 
 | Permission | Purpose |
 | --- | --- |
@@ -166,6 +166,104 @@ gh workflow run release.yml --repo acme/widget --ref 1-2-stable
 ```
 
 The release commit, tag, and next development version are pushed to the maintenance branch. The default branch is not touched, and the GitHub Release is not marked as the latest release.
+
+## Pre-Release Channel Builds
+
+A [pre-release channel](cli.md#pre-release-channels) publishes a build of every commit that passes CI. Call the reusable workflow from a `workflow_run` trigger with `version` set to the channel name:
+
+```yaml
+name: Next
+
+on:
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: next-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  next:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.4.0
+    with:
+      tool-ref: v0.4.0
+      version: next
+```
+
+The workflow checks out the commit that CI tested, `github.event.workflow_run.head_sha`, not the branch head. The reusable workflow runs only when the triggering run succeeded, ran for a push, and came from this repository, so it never checks out a fork's commit. rcr then checks the event again before it changes anything, including that the push was to the default branch or a [listed](cli.md#patch-branches) one, and it refuses `workflow_run` for anything but a channel build. A job that uses the composite action instead must put the same conditions in its own `if` before it checks out `head_sha`. `workflow_run` workflows run from the default branch, so the caller must be there.
+
+The concurrency group runs one build at a time, and `cancel-in-progress: false` lets each finish. Two builds at once would compete for the same number; the second fails without publishing and asks for a concurrency group. A newer build replaces a build that is still waiting, so a busy branch may skip commits. Builds run in the `release` environment like releases do. If it requires reviewers, every build waits for one.
+
+A channel build pushes only a tag, so it needs `contents: write` but no branch push access. A GitHub-only channel needs no `id-token: write` unless `attestations` is set. Attestations name the workflow's commit, `GITHUB_SHA`, which for `workflow_run` is the default branch head rather than the tested commit.
+
+### Build Files with the Build's Version
+
+When other jobs build the release files, they need the build's version before the release job runs. Get it with `rcr channel next`, set it with `rcr set-version`, and pass it to the release job as `version`. Build and upload the files in jobs of the channel workflow itself, as below. A `download` artifact entry reads only the artifacts of the release workflow's own run, never those of the CI run that triggered it, and the CI run's files would carry the manifest version rather than the build's.:
+
+```yaml
+jobs:
+  version:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.channel.outputs.version }}
+    steps:
+      - name: Check Out Tested Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Install rcr
+        run: cargo install --locked rust-crate-release --version 0.4.0
+      - name: Select Build Version
+        id: channel
+        run: echo "version=$(rcr channel next | jq -r .version)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check Out Tested Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Install rcr
+        run: cargo install --locked rust-crate-release --version 0.4.0
+      - name: Set Build Version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: rcr set-version "$VERSION"
+      - name: Build Binary
+        run: |
+          cargo build --locked --release
+          mkdir dist
+          cp target/release/widget dist/widget-aarch64-apple-darwin
+      - name: Upload Binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-aarch64-apple-darwin
+          path: dist/*
+          if-no-files-found: error
+
+  next:
+    needs: [version, build]
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.4.0
+    with:
+      tool-ref: v0.4.0
+      version: ${{ needs.version.outputs.version }}
+```
+
+`rcr channel next` reads the channel's tags from the remote, so the version job keeps the checkout's credentials. `rcr set-version` fails unless its version is still the next build, and so does the release job. A build published meanwhile stops the run before it publishes files built with a stale version. The release job [downloads](cli.md#download-files-built-elsewhere) the artifacts like a release does; its exact version is the channel's build, so it builds on the channel without `version: next`.
 
 ## Troubleshooting
 
