@@ -142,6 +142,34 @@ impl Git {
         Ok(Some(sha.into()))
     }
 
+    /// Asks the remote to accept the current commit on the release branch without sending objects or changing refs.
+    ///
+    /// GitHub authorizes the push connection itself, so a read-only token fails here.
+    pub fn check_push(&self) -> Result<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["push", "--dry-run", "--porcelain", &self.remote])
+            .arg(format!("HEAD:refs/heads/{}", self.branch))
+            .output()?;
+        if output.status.success() {
+            return Ok(format!("Verified push access to {}", self.branch));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(rejected) = stdout.lines().find(|line| line.starts_with('!')) {
+            return Err(Error::invalid(format!(
+                "the remote rejects the release commit on {}; the branch may have moved since dispatch: {}",
+                self.branch,
+                rejected.trim_start_matches('!').trim()
+            )));
+        }
+        Err(Error::invalid(format!(
+            "the release cannot push to {}; grant contents: write:\n{}",
+            self.branch,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )))
+    }
+
     pub fn remote_head(&self) -> Result<String> {
         self.remote_ref(&format!("refs/heads/{}", self.branch))?
             .ok_or_else(|| Error::invalid("configured remote branch does not exist"))
@@ -556,6 +584,59 @@ mod tests {
         fs::write(git.root().join(name), body)?;
         let tree = git.stage_changes()?;
         git.commit(&tree, message)
+    }
+
+    #[test]
+    fn push_check_sends_nothing_and_reports_an_unwritable_remote() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let git = repository(&project)?;
+        let before = git.remote_head()?;
+        edit_commit(&git, "README.md", "Changed\n", "Change")?;
+        assert_eq!(git.check_push()?, "Verified push access to master");
+        assert_eq!(git.remote_head()?, before);
+        let clone = project.temporary_directory().join("moved");
+        command::run(
+            project.root(),
+            "git",
+            &[
+                "clone",
+                "--quiet",
+                project.remote().to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        )?;
+        let moved = Git::new(&clone, "master", "origin")?;
+        command::run(
+            &clone,
+            "git",
+            &["config", "user.email", "moved@example.invalid"],
+        )?;
+        command::run(&clone, "git", &["config", "user.name", "Moved"])?;
+        edit_commit(&moved, "MOVED.md", "Moved\n", "Move ahead")?;
+        command::run(&clone, "git", &["push", "--quiet", "origin", "master"])?;
+        let error = git.check_push().unwrap_err().to_string();
+        assert!(
+            error.contains("rejects the release commit on master; the branch may have moved"),
+            "{error}"
+        );
+        let missing = project.temporary_directory().join("missing.git");
+        command::run(
+            project.root(),
+            "git",
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                missing.to_str().unwrap(),
+            ],
+        )?;
+        let error = git.check_push().unwrap_err().to_string();
+        assert!(
+            error.contains("cannot push to master; grant contents: write"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]

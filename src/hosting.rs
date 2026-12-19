@@ -18,6 +18,17 @@ use std::time::Duration;
 
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
 const TEST_TOKEN: &str = "rcr-loopback-test-token";
+/// Branch rule types that reject a direct release push unless the token can bypass them.
+const BRANCH_BLOCKERS: &[&str] = &[
+    "pull_request",
+    "required_status_checks",
+    "required_signatures",
+    "update",
+    "required_deployments",
+    "merge_queue",
+];
+/// Tag rule types that reject creating an unsigned release tag unless the token can bypass them.
+const TAG_BLOCKERS: &[&str] = &["creation", "required_signatures"];
 
 /// Reads and renders release notes before preparation; the engine retains the result for recovery.
 pub trait ReleaseNotes: Send + Sync {
@@ -594,6 +605,187 @@ impl GitHubReleaseHost {
     }
 }
 
+impl GitHubReleaseHost {
+    /// Reads the repository rules that would reject pushing the release commit to `branch` or creating `tag`,
+    /// without changing anything. Rules the token can always bypass are allowed.
+    ///
+    /// Classic branch protection is readable only with admin access, so a protected branch adds a warning.
+    pub fn check_release_rules(&self, branch: &str, tag: Option<&str>) -> Result<Vec<String>> {
+        let token = self.token()?;
+        let mut blocked = std::collections::BTreeMap::<u64, Vec<String>>::new();
+        for rule in self.read_list(&["rules", "branches"], branch, "", &token)? {
+            let kind = rule["type"].as_str().unwrap_or_default();
+            if BRANCH_BLOCKERS.contains(&kind) {
+                let id = rule["ruleset_id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::invalid("GitHub branch rule has no ruleset ID"))?;
+                let types = blocked.entry(id).or_default();
+                if !types.iter().any(|known| known == kind) {
+                    types.push(kind.into());
+                }
+            }
+        }
+        let mut failures = Vec::new();
+        for (id, types) in blocked {
+            let ruleset = self.ruleset(id, &token)?;
+            if !bypassed(&ruleset) {
+                failures.push(format!(
+                    "branch {branch}: {} requires {}",
+                    ruleset_name(&ruleset, id),
+                    types.join(", ")
+                ));
+            }
+        }
+        if let Some(tag) = tag {
+            let reference = format!("refs/tags/{tag}");
+            for summary in self.read_list(
+                &["rulesets"],
+                "",
+                "targets=tag&includes_parents=true",
+                &token,
+            )? {
+                let id = summary["id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::invalid("GitHub tag ruleset has no ID"))?;
+                let ruleset = self.ruleset(id, &token)?;
+                if ruleset["enforcement"].as_str() != Some("active")
+                    || !ruleset_matches(&ruleset, &reference)?
+                    || bypassed(&ruleset)
+                {
+                    continue;
+                }
+                let types: Vec<_> = ruleset["rules"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|rule| rule["type"].as_str())
+                    .filter(|kind| TAG_BLOCKERS.contains(kind))
+                    .collect();
+                if !types.is_empty() {
+                    failures.push(format!(
+                        "tag {tag}: {} requires {}",
+                        ruleset_name(&ruleset, id),
+                        types.join(", ")
+                    ));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(Error::invalid(format!(
+                "GitHub rules would reject the release push: {}",
+                failures.join("; ")
+            )));
+        }
+        let mut report = vec![match tag {
+            Some(tag) => format!("Verified no GitHub rule blocks pushing {branch} and tag {tag}"),
+            None => format!("Verified no GitHub rule blocks pushing {branch}"),
+        }];
+        let response = send(
+            self.request(
+                self.client.get(self.repository_url(&["branches"], branch)?),
+                &token,
+            )?,
+            "GitHub branch lookup",
+        )?;
+        expect_status(&response, StatusCode::OK, "GitHub branch lookup")?;
+        if response_json(response, "GitHub branch lookup")?["protected"].as_bool() == Some(true) {
+            report.push(format!(
+                "Warning: {branch} has branch protection, which needs admin access to read; confirm the release token may push to it"
+            ));
+        }
+        Ok(report)
+    }
+
+    /// `/repos/{repository}/{prefix...}/{branch segments...}`, encoding each segment.
+    fn repository_url(&self, prefix: &[&str], branch: &str) -> Result<Url> {
+        let mut url = self.api.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| Error::invalid("invalid GitHub API path"))?;
+            segments.clear().push("repos");
+            segments.extend(self.repository.split('/'));
+            segments.extend(prefix);
+            segments.extend(branch.split('/').filter(|segment| !segment.is_empty()));
+        }
+        Ok(url)
+    }
+
+    /// A bounded single page of a rules listing; a missing listing has no rules.
+    fn read_list(
+        &self,
+        prefix: &[&str],
+        branch: &str,
+        query: &str,
+        token: &SecretToken,
+    ) -> Result<Vec<Value>> {
+        let mut url = self.repository_url(prefix, branch)?;
+        url.set_query(Some(&format!(
+            "per_page=100{}{query}",
+            if query.is_empty() { "" } else { "&" }
+        )));
+        let response = send(
+            self.request(self.client.get(url), token)?,
+            "GitHub rules lookup",
+        )?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        expect_status(&response, StatusCode::OK, "GitHub rules lookup")?;
+        match response_json(response, "GitHub rules lookup")? {
+            Value::Array(items) => Ok(items),
+            _ => Err(Error::invalid("GitHub rules lookup response is malformed")),
+        }
+    }
+
+    fn ruleset(&self, id: u64, token: &SecretToken) -> Result<Value> {
+        let mut url = self.repository_url(&["rulesets", &id.to_string()], "")?;
+        url.set_query(Some("includes_parents=true"));
+        let response = send(
+            self.request(self.client.get(url), token)?,
+            "GitHub ruleset lookup",
+        )?;
+        expect_status(&response, StatusCode::OK, "GitHub ruleset lookup")?;
+        response_json(response, "GitHub ruleset lookup")
+    }
+}
+
+fn bypassed(ruleset: &Value) -> bool {
+    matches!(
+        ruleset["current_user_can_bypass"].as_str(),
+        Some("always" | "exempt")
+    )
+}
+
+fn ruleset_name(ruleset: &Value, id: u64) -> String {
+    match ruleset["name"].as_str() {
+        Some(name) => format!("ruleset {name:?}"),
+        None => format!("ruleset {id}"),
+    }
+}
+
+/// GitHub ref conditions are fnmatch patterns, where `*` stops at `/` and `**` crosses it, plus `~ALL`.
+fn ruleset_matches(ruleset: &Value, reference: &str) -> Result<bool> {
+    let names = &ruleset["conditions"]["ref_name"];
+    let matches = |key: &str| -> Result<bool> {
+        for pattern in names[key].as_array().into_iter().flatten() {
+            let pattern = pattern.as_str().unwrap_or_default();
+            if pattern == "~ALL"
+                || globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| Error::invalid("GitHub ruleset has an invalid ref pattern"))?
+                    .compile_matcher()
+                    .is_match(reference)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok(matches("include")? && !matches("exclude")?)
+}
+
 impl ReleaseHost for GitHubReleaseHost {
     fn publish_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -972,6 +1164,140 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn release_rules_fail_on_unbypassable_blockers_and_warn_on_classic_protection() -> Result {
+        let server = Server::new();
+        let branch_rules = "/repos/owner/repository/rules/branches/release/1.x";
+        let read = |path: &str, status: u16, body: Value| {
+            server.edit(|state| state.reads.insert(path.into(), (status, body)));
+        };
+        read(
+            branch_rules,
+            200,
+            json!([
+                {"type": "pull_request", "ruleset_id": 1},
+                {"type": "required_status_checks", "ruleset_id": 1},
+                {"type": "deletion", "ruleset_id": 1},
+                {"type": "pull_request", "ruleset_id": 2},
+            ]),
+        );
+        read(
+            "/repos/owner/repository/rulesets/1",
+            200,
+            json!({"name": "Protect", "current_user_can_bypass": "never"}),
+        );
+        read(
+            "/repos/owner/repository/rulesets/2",
+            200,
+            json!({"name": "Admins", "current_user_can_bypass": "always"}),
+        );
+        read(
+            "/repos/owner/repository/rulesets",
+            200,
+            json!([{"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}]),
+        );
+        read(
+            "/repos/owner/repository/rulesets/3",
+            200,
+            json!({"name": "Tags", "enforcement": "active", "current_user_can_bypass": "pull_requests_only",
+                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": ["refs/tags/v0.*"]}},
+                "rules": [{"type": "creation"}, {"type": "deletion"}]}),
+        );
+        read(
+            "/repos/owner/repository/rulesets/4",
+            200,
+            json!({"enforcement": "evaluate", "conditions": {"ref_name": {"include": ["~ALL"]}},
+                "rules": [{"type": "creation"}]}),
+        );
+        read(
+            "/repos/owner/repository/rulesets/5",
+            200,
+            json!({"enforcement": "active", "conditions": {"ref_name": {"include": ["refs/tags/other", "refs/*"]}},
+                "rules": [{"type": "creation"}]}),
+        );
+        read(
+            "/repos/owner/repository/rulesets/6",
+            200,
+            json!({"enforcement": "active", "current_user_can_bypass": "exempt",
+                "conditions": {"ref_name": {"include": ["~ALL"]}}, "rules": [{"type": "required_signatures"}]}),
+        );
+        read(
+            "/repos/owner/repository/branches/release/1.x",
+            200,
+            json!({"protected": true}),
+        );
+        let error = server
+            .host()
+            .check_release_rules("release/1.x", Some("v1.2.3"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "GitHub rules would reject the release push: branch release/1.x: ruleset \"Protect\" requires pull_request, required_status_checks; tag v1.2.3: ruleset \"Tags\" requires creation"
+        );
+        let queries = server.edit(|state| state.read_queries.clone());
+        assert!(
+            queries.contains(
+                &"/repos/owner/repository/rulesets?per_page=100&targets=tag&includes_parents=true"
+                    .to_owned()
+            )
+        );
+        assert!(queries.contains(&format!("{branch_rules}?per_page=100")));
+
+        read(
+            "/repos/owner/repository/rulesets/1",
+            200,
+            json!({"name": "Protect", "current_user_can_bypass": "always"}),
+        );
+        assert_eq!(
+            server
+                .host()
+                .check_release_rules("release/1.x", Some("v0.9.0"))?,
+            [
+                "Verified no GitHub rule blocks pushing release/1.x and tag v0.9.0",
+                "Warning: release/1.x has branch protection, which needs admin access to read; confirm the release token may push to it",
+            ]
+        );
+        read(branch_rules, 404, json!({"message": "Not Found"}));
+        read(
+            "/repos/owner/repository/branches/release/1.x",
+            200,
+            json!({"protected": false}),
+        );
+        assert_eq!(
+            server.host().check_release_rules("release/1.x", None)?,
+            ["Verified no GitHub rule blocks pushing release/1.x"]
+        );
+        read(branch_rules, 403, json!({"message": "Forbidden"}));
+        assert_eq!(
+            server
+                .host()
+                .check_release_rules("release/1.x", None)
+                .unwrap_err()
+                .to_string(),
+            "GitHub rules lookup failed with HTTP 403"
+        );
+        read(branch_rules, 200, json!([{"type": "pull_request"}]));
+        assert_eq!(
+            server
+                .host()
+                .check_release_rules("release/1.x", None)
+                .unwrap_err()
+                .to_string(),
+            "GitHub branch rule has no ruleset ID"
+        );
+        read(branch_rules, 200, json!({"rules": []}));
+        assert_eq!(
+            server
+                .host()
+                .check_release_rules("release/1.x", None)
+                .unwrap_err()
+                .to_string(),
+            "GitHub rules lookup response is malformed"
+        );
+        Ok(())
+    }
+
     struct Mutation {
         method: String,
         path: String,
@@ -996,6 +1322,8 @@ mod tests {
         lose_upload_response: bool,
         corrupt_uploaded_metadata: bool,
         next_id: u64,
+        reads: BTreeMap<String, (u16, Value)>,
+        read_queries: Vec<String>,
     }
 
     struct Server {
@@ -1178,6 +1506,12 @@ mod tests {
         {
             state.api_authenticated = false;
             return reply(401, json!({"message": "Unauthorized"}));
+        }
+        if request.method == "GET"
+            && let Some((status, body)) = state.reads.get(path)
+        {
+            state.read_queries.push(request.target.clone());
+            return reply(*status, body.clone());
         }
         let suffix = path
             .strip_prefix("/repos/owner/repository/releases")

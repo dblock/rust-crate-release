@@ -200,7 +200,11 @@ impl Default for Configuration {
 }
 
 impl Configuration {
-    fn branch(&self, root: &Path, values: &impl Fn(&str) -> Option<String>) -> Result<String> {
+    pub(crate) fn branch(
+        &self,
+        root: &Path,
+        values: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
         if !self.default_branch.is_empty() {
             return Ok(self.default_branch.clone());
         }
@@ -222,7 +226,7 @@ impl Configuration {
     }
 
     /// Selects the checked-out branch when it is listed; without a list, only the default branch.
-    fn release_branch(&self, root: &Path, default: &str) -> Result<String> {
+    pub(crate) fn release_branch(&self, root: &Path, default: &str) -> Result<String> {
         if self.branches.is_empty() {
             return Ok(default.into());
         }
@@ -672,7 +676,9 @@ pub fn run(cli: Cli) -> Result<Value> {
     if matches!(
         cli.command,
         Command::Actions {
-            command: crate::actions::ActionCommand::Notify | crate::actions::ActionCommand::Setup
+            command: crate::actions::ActionCommand::Notify
+                | crate::actions::ActionCommand::Setup
+                | crate::actions::ActionCommand::Preflight
         }
     ) {
         return run_with(cli, &|_| Ok(()));
@@ -746,6 +752,7 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
             match command {
                 crate::actions::ActionCommand::Guard => "guard",
                 crate::actions::ActionCommand::Setup => "setup",
+                crate::actions::ActionCommand::Preflight => "preflight",
                 crate::actions::ActionCommand::Prepare => "prepare",
                 crate::actions::ActionCommand::Release => "release",
                 crate::actions::ActionCommand::Notify => "notify",

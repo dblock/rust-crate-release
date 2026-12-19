@@ -29,6 +29,8 @@ pub enum ActionCommand {
     Guard,
     /// Install project dependencies/tools before release preparation.
     Setup,
+    /// Check publication credentials, push access, and repository rules without changing anything.
+    Preflight,
     /// Prepare without publication and expose exact upload paths.
     Prepare,
     /// Verify the uploaded artifact and complete publication.
@@ -98,8 +100,11 @@ pub(crate) fn run(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     });
-    let branches = crate::cli::Configuration::load(&root, path.as_deref())?.branches;
-    guard(&|key| std::env::var(key).ok(), &branches)?;
+    let config = crate::cli::Configuration::load(&root, path.as_deref())?;
+    guard(&|key| std::env::var(key).ok(), &config.branches)?;
+    if matches!(mode, ActionCommand::Preflight) {
+        return preflight(cli, &root, &config);
+    }
     if matches!(mode, ActionCommand::Setup) {
         let command = crate::cli::phase_command("RCR_SETUP_COMMAND", None)?;
         if let Some(argv) = &command {
@@ -209,6 +214,65 @@ pub(crate) fn run(
         &serde_json::to_string(&completed["verification"])?,
     )?;
     Ok(completed)
+}
+
+/// Checks what the release needs from GitHub and the registry before any edit, push, or publication.
+fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Result<Value> {
+    use crate::cli::{Mode, Publication};
+    use crate::package::{CargoPackage, PackageProject};
+    let default = config.branch(root, &|key| std::env::var(key).ok())?;
+    let branch = config.release_branch(root, &default)?;
+    let publish_command = std::env::var("RCR_PUBLISH_COMMAND").is_ok_and(|value| !value.is_empty())
+        || config.publish_command.is_some();
+    let mut checks = vec![if config.publication == Publication::Github {
+        "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
+    } else if publish_command {
+        "Skipped crates.io trusted publishing: publish-command owns authentication".to_owned()
+    } else if cli.test_registry.is_some() {
+        "Skipped crates.io trusted publishing: isolated test publication".to_owned()
+    } else {
+        match crate::registry::CratesIoPublisher::new()?.check_trusted_publishing() {
+            Ok(check) => check,
+            // A dry run in a fork or on a scratch branch may have no matching publisher yet.
+            Err(error) if std::env::var("RCR_DRY_RUN").as_deref() == Ok("true") => {
+                format!("Warning: {error}")
+            }
+            Err(error) => return Err(error),
+        }
+    }];
+    checks.push(Git::new(root, &branch, &config.remote)?.check_push()?);
+    let version = match std::env::var("RCR_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        Some(version) => Some(version.parse::<semver::Version>().map_err(|error| {
+            Error::from(error).context("the version input must be a SemVer version such as 1.2.3")
+        })?),
+        None if matches!(config.workflow, Mode::Numeric) => {
+            let manifest = root.join(&config.manifest);
+            let package = if config.publication == Publication::Github {
+                CargoPackage::for_github_release(root, manifest)?
+            } else {
+                CargoPackage::from_manifest(manifest)?
+            };
+            Some(package.metadata()?.version)
+        }
+        None => None,
+    };
+    let repository = environment("GITHUB_REPOSITORY")?;
+    let host = match &cli.test_github_api {
+        Some(endpoint) => crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint)?,
+        None => crate::hosting::GitHubReleaseHost::new(repository)?,
+    };
+    let tag = version.map(|version| format!("v{version}"));
+    checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
+    if tag.is_none() {
+        checks.push("Skipped tag rules: a semantic release decides its version later".into());
+    }
+    for check in &checks {
+        eprintln!("{check}");
+    }
+    Ok(json!({"operation":"actions-preflight","checks":checks}))
 }
 
 fn notify(cli: &Cli) -> Result<Value> {
