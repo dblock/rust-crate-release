@@ -10,7 +10,7 @@ Follow [README Usage](../README.md#usage) for setup. This guide adds permissions
 
 Commit your intended `Cargo.toml` version, `Cargo.lock`, and caller workflow to the default branch. Run `cargo generate-lockfile` if the lockfile is missing, including for a library. No local rcr installation or `rcr.toml` is required.
 
-For a workspace member, set `manifest = "path/to/member/Cargo.toml"` in an optional `rcr.toml`. Each release handles one package with its own explicit version; workspace-inherited versions and coordinated multi-crate releases are not supported.
+For a workspace member, set `manifest = "path/to/member/Cargo.toml"` in an optional `rcr.toml`. Each release handles one package with its own explicit version, and optionally [other workspace members with the same version](cli.md#several-crates-per-release); workspace-inherited versions are not supported.
 
 No changelog is required. If you keep one, add meaningful unreleased notes before releasing; empty notes are rejected. See the [README example](../README.md#4-update-changelog) or [Changelog Editing](changelogs.md) for automatic detection, supported formats, and disabling file updates.
 

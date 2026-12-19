@@ -228,6 +228,17 @@ pub trait ReleaseVerifier: Send + Sync {
         artifact: &Artifact,
         publisher: &dyn PackagePublisher,
     ) -> Result<Verification>;
+    /// Waits until the registry lists the archive's version and checksum, without downloading it.
+    ///
+    /// A release of several crates waits for each crate before it publishes the crates that depend on it.
+    fn indexed(
+        &self,
+        release: &Release,
+        artifact: &Artifact,
+        publisher: &dyn PackagePublisher,
+    ) -> Result<Verification> {
+        self.verify(release, artifact, publisher)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +273,32 @@ impl ReleaseVerifier for RegistryVerifier {
         publisher: &dyn PackagePublisher,
     ) -> Result<Verification> {
         self.verify_archive(release.name(), release.version(), artifact, publisher)
+    }
+
+    fn indexed(
+        &self,
+        release: &Release,
+        artifact: &Artifact,
+        publisher: &dyn PackagePublisher,
+    ) -> Result<Verification> {
+        for attempt in 1..=self.attempts {
+            if let Some(published) = publisher.lookup(release.name(), release.version())? {
+                if published.checksum != artifact.checksum() {
+                    return Err(Error::invalid(
+                        "published identity or checksum conflicts with release",
+                    ));
+                }
+                return Ok(Verification::Verified {
+                    checksum: artifact.checksum().into(),
+                });
+            }
+            if attempt < self.attempts {
+                std::thread::sleep(self.delay);
+            }
+        }
+        Ok(Verification::NotVisible {
+            attempts: self.attempts,
+        })
     }
 }
 
@@ -1279,6 +1316,17 @@ impl Step<Committed> for BuildStep {
                 }
                 components.package.open_artifact(&path)?
             } else if path.exists() {
+                // Packaging again restores a missing archive of another crate and keeps identical ones.
+                if !data.development
+                    && components
+                        .package
+                        .companions(directory, data.release.version())
+                        .is_err()
+                {
+                    components
+                        .package
+                        .build(directory, data.capture.inputs.source_date_epoch)?;
+                }
                 components.package.open_artifact(&path)?
             } else {
                 if data.development {
@@ -1307,6 +1355,21 @@ impl Step<Committed> for BuildStep {
                 .package
                 .audit_contents(&artifact, data.release_commit()?)?;
             components.package.verify_consumer(&artifact)?;
+            for companion in components
+                .package
+                .companions(directory, data.release.version())?
+            {
+                if companion.vcs_source()? != Some((data.release_commit()?.to_owned(), false)) {
+                    return Err(Error::invalid(format!(
+                        "the archive of {} differs from the prepared release commit",
+                        companion.name()
+                    )));
+                }
+                components
+                    .package
+                    .audit_contents(&companion, data.release_commit()?)?;
+                components.package.verify_consumer(&companion)?;
+            }
             components.repository.assert_clean()?;
             data.artifact = Some(artifact);
         }
@@ -1453,20 +1516,49 @@ impl Step<Preserved> for PublishStep {
                     "binary assets cannot be published to a Cargo registry",
                 ));
             }
-            publisher.publish_with_authentication(
-                data.archive()?,
-                components.execution.as_ref(),
-                &|| {
-                    self.authentication_hooks
-                        .before(&input, execution, "authenticate")?;
-                    check_authentication()
-                },
-                &|| {
-                    self.authentication_hooks
-                        .after(&input, execution, "authenticate")?;
-                    check_authentication()
-                },
-            )?;
+            let companions = components
+                .package
+                .companions(components.store.directory(), data.release.version())?;
+            let crates = if companions.is_empty() {
+                vec![data.archive()?.clone()]
+            } else {
+                let mut crates = vec![data.archive()?.clone()];
+                crates.extend(companions);
+                crate::package::publication_order(crates)?
+            };
+            for (index, artifact) in crates.iter().enumerate() {
+                publisher.publish_with_authentication(
+                    artifact,
+                    components.execution.as_ref(),
+                    &|| {
+                        self.authentication_hooks
+                            .before(&input, execution, "authenticate")?;
+                        check_authentication()
+                    },
+                    &|| {
+                        self.authentication_hooks
+                            .after(&input, execution, "authenticate")?;
+                        check_authentication()
+                    },
+                )?;
+                // crates.io rejects a crate whose dependency it doesn't know yet.
+                if index + 1 < crates.len()
+                    && !matches!(
+                        components.verifier.indexed(
+                            &data.release.for_crate(artifact.name())?,
+                            artifact,
+                            publisher.as_ref(),
+                        )?,
+                        Verification::Verified { .. }
+                    )
+                {
+                    return Err(Error::invalid(format!(
+                        "{} {} is not visible in the registry yet; run the release again to publish the crates that depend on it",
+                        artifact.name(),
+                        artifact.version()
+                    )));
+                }
+            }
         }
         data.persist(components, Phase::Publish)?;
         Ok(Published(input.0))
@@ -1655,7 +1747,15 @@ impl Step<Hosted> for NextStep {
 operation!(VerifyStep, Development, Completed, "verify", Complete, [mut], |components, data, _execution| {
     components.repository.assert_clean()?;
     data.verification = if let Some(publisher) = &components.publisher {
-        components.verifier.verify(&data.release, data.archive()?, publisher.as_ref())?
+        let mut verification = components.verifier.verify(&data.release, data.archive()?, publisher.as_ref())?;
+        // The release is verified only when every crate is.
+        for companion in components.package.companions(components.store.directory(), data.release.version())? {
+            let checked = components.verifier.verify(&data.release.for_crate(companion.name())?, &companion, publisher.as_ref())?;
+            if matches!(checked, Verification::NotVisible { .. }) {
+                verification = checked;
+            }
+        }
+        verification
     } else {
         if components.repository.remote_tag(data.release.tag())?.as_deref() != Some(data.release_commit()?) {
             return Err(Error::invalid("remote source release tag differs from released commit"));

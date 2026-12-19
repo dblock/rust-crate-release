@@ -98,6 +98,7 @@ pub fn check(binary: &Path) -> Result {
         ("Semantic Release", check_semantic),
         ("Version References", check_version_references),
         ("Prerelease Version", check_prerelease),
+        ("Several Crates", check_crate_set),
         ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
@@ -1931,6 +1932,191 @@ fn check_without_configuration(
             .output()?,
     )?;
     assert_eq!(verified["verification"]["status"], "verified");
+    Ok(())
+}
+
+/// Releases two workspace crates with one version, one tag, and the dependency published first.
+fn check_crate_set(binary: &Path) -> Result {
+    let fixture = GitProject::new(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\", \"widget\"]\nresolver = \"3\"\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"set-fixture-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Isolated release fixture core\"\n",
+        ),
+        ("core/src/lib.rs", "pub fn answer() -> u8 {\n    42\n}\n"),
+        (
+            "widget/Cargo.toml",
+            "[package]\nname = \"set-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Isolated release fixture\"\n\n[dependencies]\nset-fixture-core = { path = \"../core\", version = \"0.1.0\" }\n",
+        ),
+        (
+            "widget/src/lib.rs",
+            "pub fn answer() -> u8 {\n    set_fixture_core::answer()\n}\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"set-fixture\"\nversion = \"0.1.0\"\ndependencies = [\n \"set-fixture-core\",\n]\n\n[[package]]\nname = \"set-fixture-core\"\nversion = \"0.1.0\"\n",
+        ),
+        (".gitignore", "/target/\n"),
+        (
+            "CHANGELOG.md",
+            "# Changelog\n\n## [Unreleased]\n\n- Initial crates.\n",
+        ),
+        (
+            "rcr.toml",
+            "manifest = \"widget/Cargo.toml\"\ncrates = [\"set-fixture-core\"]\nverification-delay-seconds = 0\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
+        ),
+    ])?;
+    let root = fixture.root();
+    let registry = fixture.temporary_directory().join("registry");
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = process(binary, root);
+        command
+            .arg("--test-registry")
+            .arg(&registry)
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/master")
+            .env("GITHUB_REPOSITORY", "fixture/project")
+            .env("GITHUB_RUN_ID", "42")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "fixture/project/.github/workflows/release.yml@refs/heads/master",
+            )
+            .env("RUNNER_ENVIRONMENT", "github-hosted")
+            .env("RCR_DEFAULT_BRANCH", "master")
+            .env("GITHUB_OUTPUT", &outputs)
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("RCR_VERSION");
+        command
+    };
+    success(action().args(["actions", "guard"]).output()?)?;
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let directory = Path::new(prepared["archive"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_owned();
+    let core = directory.join("set-fixture-core-0.1.0.crate");
+    assert_eq!(
+        prepared["crates"],
+        serde_json::json!([core.to_string_lossy()])
+    );
+    // The upload preserves, and attestation covers, every crate archive.
+    let text = fs::read_to_string(&outputs)?;
+    assert_eq!(
+        attestation_paths(&text),
+        [
+            prepared["archive"].as_str().unwrap().to_owned(),
+            core.to_string_lossy().into_owned()
+        ]
+    );
+    assert!(text.contains(&format!("\n{}\n", core.display())), "{text}");
+    let files = [
+        "set-fixture-0.1.0.crate",
+        "set-fixture-core-0.1.0.crate",
+        "set-fixture-0.1.0.bundle",
+        "source-inputs.json",
+    ]
+    .into_iter()
+    .map(|name| Ok((name.to_owned(), fs::read(directory.join(name))?)))
+    .collect::<Result<Vec<_>>>()?;
+    let without_core: Vec<_> = files
+        .iter()
+        .filter(|(name, _)| name != "set-fixture-core-0.1.0.crate")
+        .cloned()
+        .collect();
+    let server = artifacts::Server::new(artifacts::zip_files(&without_core)?)?;
+    let release = || {
+        let mut command = action();
+        command
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"]);
+        command
+    };
+    // An upload without the other crate's archive publishes nothing.
+    let incomplete = release().output()?;
+    assert!(!incomplete.status.success());
+    assert!(
+        String::from_utf8_lossy(&incomplete.stderr)
+            .contains("preserved artifact is missing required recovery files")
+    );
+    assert!(!registry.exists() || fs::read_dir(&registry)?.next().is_none());
+    let zip = artifacts::zip_files(&files)?;
+    server.metadata.lock().unwrap()["size_in_bytes"] = zip.len().into();
+    *server.bytes.lock().unwrap() = zip;
+    // A retry that finds the manifest archive but not the other one packages both again.
+    fs::remove_file(&core)?;
+    // A retry reuses a crate that an earlier attempt already published.
+    fs::create_dir_all(&registry)?;
+    fs::write(registry.join("set-fixture-core-0.1.0.crate"), &files[1].1)?;
+    let completed = success(release().output()?)?;
+    assert_eq!(completed["version"], "0.1.0");
+    assert_eq!(completed["next_version"], "0.1.1");
+    assert_eq!(completed["verification"]["status"], "verified");
+    for name in ["set-fixture-0.1.0.crate", "set-fixture-core-0.1.0.crate"] {
+        assert_eq!(
+            fs::read(registry.join(name))?,
+            fs::read(directory.join(name))?,
+            "{name}"
+        );
+    }
+    let git = Git::new(root, "master", "origin")?;
+    assert_eq!(
+        git.remote_tag("v0.1.0")?,
+        Some(completed["commit"].as_str().unwrap().into())
+    );
+    assert!(git.remote_tag("set-fixture-core-v0.1.0")?.is_none());
+    // Both crates and the requirement between them advance to the next development version.
+    let core_manifest = fs::read_to_string(root.join("core/Cargo.toml"))?;
+    assert!(
+        core_manifest.contains("version = \"0.1.1\""),
+        "{core_manifest}"
+    );
+    let widget_manifest = fs::read_to_string(root.join("widget/Cargo.toml"))?;
+    assert!(
+        widget_manifest.contains("version = \"0.1.1\"\nedition"),
+        "{widget_manifest}"
+    );
+    assert!(
+        widget_manifest.contains("set-fixture-core = { path = \"../core\", version = \"0.1.1\" }"),
+        "{widget_manifest}"
+    );
+    let lock = fs::read_to_string(root.join("Cargo.lock"))?;
+    assert_eq!(lock.matches("version = \"0.1.1\"").count(), 2, "{lock}");
+    git.assert_clean()?;
+    for (key, value, message) in [
+        (
+            "CRATE_ARCHIVE",
+            "other.crate",
+            "does not accept an archive override",
+        ),
+        (
+            "RCR_PUBLISH_COMMAND",
+            r#"["publish"]"#,
+            "does not accept publish-command",
+        ),
+    ] {
+        let rejected = process(binary, root)
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("prepare")
+            .env(key, value)
+            .output()?;
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+    }
     Ok(())
 }
 

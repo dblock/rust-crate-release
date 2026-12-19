@@ -95,6 +95,18 @@ impl Release {
     pub fn tag(&self) -> &str {
         &self.tag
     }
+    /// The same release of another crate published with this one, under the same version and tag.
+    pub fn for_crate(&self, name: &str) -> Result<Self> {
+        let mut release = Self::new(
+            name,
+            self.version.clone(),
+            self.manifest_version.clone(),
+            self.source_commit.clone(),
+            self.date.clone(),
+        )?;
+        release.tag.clone_from(&self.tag);
+        Ok(release)
+    }
     /// A SemVer prerelease such as `1.2.0-rc.1`, which is never the latest release.
     pub fn is_prerelease(&self) -> bool {
         !self.version.pre.is_empty()

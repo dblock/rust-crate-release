@@ -220,7 +220,19 @@ pub(crate) fn run(
     let mut completed = crate::cli::run_with(command, configure)?;
     if let Some(mut attestation) = attestation {
         if let Some(archive) = completed["archive"].as_str() {
-            attestation["subjects"] = attestation_subjects(&open_artifact(Path::new(archive))?)?;
+            let mut subjects = attestation_subjects(&open_artifact(Path::new(archive))?)?;
+            for companion in completed["crates"].as_array().into_iter().flatten() {
+                let path = companion
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("invalid crate archive path"))?;
+                if let (Some(subjects), Some(more)) = (
+                    subjects.as_array_mut(),
+                    attestation_subjects(&Artifact::open(Path::new(path))?)?.as_array(),
+                ) {
+                    subjects.extend(more.iter().cloned());
+                }
+            }
+            attestation["subjects"] = subjects;
         }
         record(&attestation)?;
         completed["attestation"] = attestation;
@@ -241,8 +253,8 @@ pub(crate) fn run(
         .ok_or_else(|| Error::invalid("missing recovery bundle"))?;
     output("bundle", bundle)?;
     let directory = Path::new(bundle).parent().unwrap();
-    // The files the release publishes: the crate archive, or the binary assets and their inventory.
-    let published: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
+    // The files the release publishes: the crate archives, or the binary assets and their inventory.
+    let mut published: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
         open_artifact(Path::new(archive))?
             .asset_bytes()?
             .into_iter()
@@ -251,6 +263,14 @@ pub(crate) fn run(
     } else {
         Vec::new()
     };
+    for companion in completed["crates"].as_array().into_iter().flatten() {
+        published.push(
+            companion
+                .as_str()
+                .ok_or_else(|| Error::invalid("invalid crate archive path"))?
+                .to_owned(),
+        );
+    }
     let mut paths = published.clone();
     paths.extend([
         bundle.to_owned(),
@@ -470,6 +490,7 @@ pub struct GitHubArtifacts {
     http: ArtifactApi,
     source_only: bool,
     binary_assets: bool,
+    crates: Vec<String>,
 }
 
 /// Authenticated artifact API requests and ZIP downloads that never forward the token to storage.
@@ -526,6 +547,12 @@ impl GitHubArtifacts {
         self
     }
 
+    /// Also requires the retained archives of these other crates of the release.
+    pub fn crates(mut self, names: Vec<String>) -> Self {
+        self.crates = names;
+        self
+    }
+
     pub fn new(id: u64) -> Result<Self> {
         Self::at(id, Url::parse("https://api.github.com").unwrap(), false)
     }
@@ -544,6 +571,7 @@ impl GitHubArtifacts {
             http: ArtifactApi::new(api, test_server)?,
             source_only: false,
             binary_assets: false,
+            crates: Vec::new(),
         })
     }
 }
@@ -959,8 +987,24 @@ impl ArtifactPreserver for GitHubArtifacts {
                     .map(|(name, _)| name),
             );
             verify_snapshot_files(&bytes, directory, &required)?;
-        } else {
+        } else if self.crates.is_empty() {
             verify_snapshot(&bytes, directory, &stem)?;
+        } else {
+            let mut required = vec![
+                format!("{stem}.crate"),
+                format!("{stem}.bundle"),
+                "source-inputs.json".into(),
+            ];
+            required.extend(
+                self.crates
+                    .iter()
+                    .map(|name| format!("{name}-{}.crate", release.version())),
+            );
+            verify_snapshot_files(&bytes, directory, &required)?;
+            for name in &self.crates {
+                Artifact::open(&directory.join(format!("{name}-{}.crate", release.version())))?
+                    .verify()?;
+            }
         }
         if let Some(archive) = archive {
             archive.verify()?;

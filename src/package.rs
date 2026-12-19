@@ -14,7 +14,9 @@ use tar::Archive;
 use toml_edit::{DocumentMut, Item, value};
 
 mod binary;
+mod crates;
 pub use binary::BinaryPackage;
+pub use crates::{CrateSet, publication_order};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageMetadata {
@@ -46,6 +48,10 @@ pub trait PackageProject: Send + Sync {
     }
     fn open_artifact(&self, path: &Path) -> Result<Artifact> {
         Artifact::open(path)
+    }
+    /// The retained archives of the other crates released with this one, from `build`.
+    fn companions(&self, _directory: &Path, _version: &Version) -> Result<Vec<Artifact>> {
+        Ok(Vec::new())
     }
 }
 
@@ -257,6 +263,100 @@ impl CargoPackage {
             require_inside(Path::new(required_string(member, "manifest_path")?))?;
         }
         Ok(package)
+    }
+
+    /// Packages workspace members `names` in one Cargo invocation and retains their archives.
+    ///
+    /// Cargo packages several members in dependency order and compiles each against the archives
+    /// of the others, so a crate can depend on a version of another member that no registry has yet.
+    pub(crate) fn build_packages(
+        &self,
+        names: &[String],
+        directory: &Path,
+        source_date_epoch: i64,
+    ) -> Result<Vec<Artifact>> {
+        if source_date_epoch < 0 {
+            return Err(Error::invalid("SOURCE_DATE_EPOCH cannot be negative"));
+        }
+        let (all, _) = self.cargo_metadata()?;
+        let lock = Path::new(required_string(&all, "workspace_root")?).join("Cargo.lock");
+        if !lock.is_file() {
+            return Err(Error::invalid(
+                "Cargo.lock is required; generate and review it before packaging",
+            ));
+        }
+        let mut identities = Vec::new();
+        for name in names {
+            let package = all["packages"]
+                .as_array()
+                .ok_or_else(|| Error::invalid("missing workspace packages"))?
+                .iter()
+                .find(|package| package["name"].as_str() == Some(name.as_str()))
+                .ok_or_else(|| Error::invalid(format!("{name} is not a workspace member")))?;
+            identities.push((
+                name.clone(),
+                Version::parse(required_string(package, "version")?)?,
+            ));
+        }
+        fs::create_dir_all(directory)?;
+        let directory = dunce::canonicalize(directory)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".rcr-package-")
+            .tempdir_in(&directory)?;
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&self.root)
+            .args([
+                "package",
+                "--locked",
+                "--offline",
+                "--allow-dirty",
+                "--manifest-path",
+            ])
+            .arg(&self.manifest);
+        for name in names {
+            command.args(["--package", name]);
+        }
+        command
+            .arg("--target-dir")
+            .arg(staging.path())
+            .env("SOURCE_DATE_EPOCH", source_date_epoch.to_string());
+        run_cargo(&mut command, "Cargo archive creation and compilation")?;
+        let mut artifacts = Vec::new();
+        for (name, version) in identities {
+            let filename = format!("{name}-{version}.crate");
+            let generated = staging.path().join("package").join(&filename);
+            let artifact = Artifact::open(&generated)?;
+            if artifact.name() != name || artifact.version() != &version {
+                return Err(Error::invalid(
+                    "Cargo generated an unexpected package identity",
+                ));
+            }
+            let bytes = artifact.validated_bytes()?;
+            let destination = directory.join(filename);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+            {
+                Ok(mut file) => {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if fs::symlink_metadata(&destination)?.file_type().is_symlink()
+                        || fs::read(&destination)? != bytes
+                    {
+                        return Err(Error::invalid(
+                            "retained Cargo archive already exists with different bytes",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            artifacts.push(Artifact::open(&destination)?);
+        }
+        Ok(artifacts)
     }
 
     fn cargo_metadata(&self) -> Result<(Value, Value)> {
@@ -607,69 +707,11 @@ impl PackageProject for CargoPackage {
     }
 
     fn build(&self, directory: &Path, source_date_epoch: i64) -> Result<Artifact> {
-        if source_date_epoch < 0 {
-            return Err(Error::invalid("SOURCE_DATE_EPOCH cannot be negative"));
-        }
-        let (all, package) = self.cargo_metadata()?;
-        let lock = Path::new(required_string(&all, "workspace_root")?).join("Cargo.lock");
-        if !lock.is_file() {
-            return Err(Error::invalid(
-                "Cargo.lock is required; generate and review it before packaging",
-            ));
-        }
-        let name = required_string(&package, "name")?;
-        let version = Version::parse(required_string(&package, "version")?)?;
-        fs::create_dir_all(directory)?;
-        let directory = dunce::canonicalize(directory)?;
-        let staging = tempfile::Builder::new()
-            .prefix(".rcr-package-")
-            .tempdir_in(&directory)?;
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(&self.root)
-            .args([
-                "package",
-                "--locked",
-                "--offline",
-                "--allow-dirty",
-                "--manifest-path",
-            ])
-            .arg(&self.manifest)
-            .args(["--package", name, "--target-dir"])
-            .arg(staging.path())
-            .env("SOURCE_DATE_EPOCH", source_date_epoch.to_string());
-        run_cargo(&mut command, "Cargo archive creation and compilation")?;
-        let filename = format!("{name}-{version}.crate");
-        let generated = staging.path().join("package").join(&filename);
-        let artifact = Artifact::open(&generated)?;
-        if artifact.name() != name || artifact.version() != &version {
-            return Err(Error::invalid(
-                "Cargo generated an unexpected package identity",
-            ));
-        }
-        let bytes = artifact.validated_bytes()?;
-        let destination = directory.join(filename);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-        {
-            Ok(mut file) => {
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if fs::symlink_metadata(&destination)?.file_type().is_symlink()
-                    || fs::read(&destination)? != bytes
-                {
-                    return Err(Error::invalid(
-                        "retained Cargo archive already exists with different bytes",
-                    ));
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Artifact::open(&destination)
+        let (_, package) = self.cargo_metadata()?;
+        let name = required_string(&package, "name")?.to_owned();
+        Ok(self
+            .build_packages(&[name], directory, source_date_epoch)?
+            .remove(0))
     }
 
     fn audit_contents(&self, artifact: &Artifact, commit: &str) -> Result {
