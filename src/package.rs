@@ -29,6 +29,14 @@ pub trait PackageProject: Send + Sync {
     fn set_version(&self, version: &Version) -> Result;
     fn build(&self, directory: &Path, source_date_epoch: i64) -> Result<Artifact>;
     fn verify_consumer(&self, artifact: &Artifact) -> Result;
+    /// Checks that the archive holds only files from `commit`, byte for byte, apart from allowed generated files.
+    fn audit_contents(&self, _artifact: &Artifact, _commit: &str) -> Result {
+        Ok(())
+    }
+    /// Whether the content audit allows generated files, which Cargo records as dirty source.
+    fn allows_generated_files(&self) -> bool {
+        false
+    }
     /// Builds a retained asset set when no registry publisher is configured.
     fn builds_assets(&self) -> bool {
         false
@@ -98,9 +106,19 @@ impl Artifact {
 
     /// Reads the clean source commit from the verified retained archive, if recorded.
     pub fn vcs_commit(&self) -> Result<Option<String>> {
+        match self.vcs_source()? {
+            Some((_, true)) => Err(Error::invalid("Cargo archive records dirty source")),
+            source => Ok(source.map(|(commit, _)| commit)),
+        }
+    }
+
+    /// Reads the recorded source commit and whether Cargo packaged uncommitted files.
+    ///
+    /// Only a content audit that allows those files may accept a dirty archive.
+    pub fn vcs_source(&self) -> Result<Option<(String, bool)>> {
         if let Some(binary) = &self.binary {
             self.verify()?;
-            return Ok(Some(binary.commit.clone()));
+            return Ok(Some((binary.commit.clone(), false)));
         }
         let bytes = self.validated_bytes()?;
         let extracted = extract(&bytes)?;
@@ -117,17 +135,15 @@ impl Artifact {
             .get("git")
             .and_then(Value::as_object)
             .ok_or_else(|| Error::invalid("Cargo archive VCS metadata has no valid git object"))?;
-        match git.get("dirty") {
-            None | Some(Value::Bool(false)) => {}
-            Some(Value::Bool(true)) => {
-                return Err(Error::invalid("Cargo archive records dirty source"));
-            }
+        let dirty = match git.get("dirty") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
             _ => {
                 return Err(Error::invalid(
                     "Cargo archive VCS dirty field must be a boolean",
                 ));
             }
-        }
+        };
         let commit = git
             .get("sha1")
             .and_then(Value::as_str)
@@ -140,7 +156,7 @@ impl Artifact {
                     "Cargo archive VCS commit must be a complete 40- or 64-digit hexadecimal hash",
                 )
             })?;
-        Ok(Some(commit.to_ascii_lowercase()))
+        Ok(Some((commit.to_ascii_lowercase(), dirty)))
     }
 
     /// Reads once so the publisher cannot upload different bytes after verification.
@@ -169,7 +185,11 @@ pub struct CargoPackage {
     root: PathBuf,
     manifest: PathBuf,
     registry: bool,
+    generated: Vec<String>,
 }
+
+/// Files that Cargo writes into every archive instead of copying them from the source.
+const CARGO_WRITTEN: &[&str] = &["Cargo.toml", "Cargo.lock", ".cargo_vcs_info.json"];
 
 impl CargoPackage {
     /// Selects the root package, not the default members of a virtual workspace.
@@ -202,7 +222,17 @@ impl CargoPackage {
             root,
             manifest,
             registry: true,
+            generated: Vec::new(),
         })
+    }
+
+    /// Allows archive files that a build generates or downloads instead of taking them from Git.
+    ///
+    /// Patterns are globs relative to the package root, where `*` stops at `/` and `**` crosses it.
+    pub fn generated_files(mut self, patterns: Vec<String>) -> Result<Self> {
+        generated_matcher(&patterns)?;
+        self.generated = patterns;
+        Ok(self)
     }
 
     /// Selects source metadata for a GitHub-only release, including private packages.
@@ -236,6 +266,225 @@ impl CargoPackage {
             validate_publish(&package)?;
         }
         Ok((all, package))
+    }
+}
+
+fn generated_matcher(patterns: &[String]) -> Result<globset::GlobSet> {
+    let mut set = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        if pattern.is_empty() || pattern.starts_with('/') || pattern.contains('\\') {
+            return Err(Error::invalid(
+                "generated-files entries must be relative glob patterns",
+            ));
+        }
+        set.add(
+            globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|_| {
+                    Error::invalid(format!("invalid generated-files pattern {pattern:?}"))
+                })?,
+        );
+    }
+    set.build()
+        .map_err(|_| Error::invalid("invalid generated-files patterns"))
+}
+
+/// Relative `/`-separated paths of every regular file under `root`.
+fn archive_files(root: &Path, prefix: &str, files: &mut Vec<String>) -> Result {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::invalid("archive path must be UTF-8"))?;
+        let relative = format!("{prefix}{name}");
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            archive_files(&entry.path(), &format!("{relative}/"), files)?;
+        } else if kind.is_file() {
+            files.push(relative);
+        } else {
+            return Err(Error::invalid(format!(
+                "archive entry {relative} is not a regular file"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Joins a manifest-relative path such as `../README.md` to the package's Git prefix.
+fn repository_path(prefix: &str, relative: &str) -> Option<String> {
+    let mut parts: Vec<&str> = prefix.split('/').filter(|part| !part.is_empty()).collect();
+    for part in relative.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// One Git repository's tree at a commit, opening submodules at their recorded commits on demand.
+struct SourceTree {
+    directory: PathBuf,
+    commit: String,
+    /// Path to mode and object ID.
+    entries: std::collections::BTreeMap<String, (String, String)>,
+    submodules: std::cell::RefCell<std::collections::BTreeMap<String, SourceTree>>,
+}
+
+/// Why an archive file has no matching bytes in Git.
+type Missing = &'static str;
+
+impl SourceTree {
+    fn open(directory: PathBuf, commit: &str) -> Result<Self> {
+        let listed = crate::command::run(
+            &directory,
+            "git",
+            &["ls-tree", "-r", "-z", "--full-tree", commit],
+        )?;
+        let mut entries = std::collections::BTreeMap::new();
+        for line in listed.stdout.split(|byte| *byte == 0) {
+            // Cargo archives hold only UTF-8 paths, so other paths can never match.
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let (meta, path) = line
+                .split_once('\t')
+                .ok_or_else(|| Error::invalid("unexpected Git tree listing"))?;
+            let fields: Vec<_> = meta.split(' ').collect();
+            let [mode, _, object] = fields.as_slice() else {
+                return Err(Error::invalid("unexpected Git tree listing"));
+            };
+            entries.insert(path.to_owned(), ((*mode).to_owned(), (*object).to_owned()));
+        }
+        Ok(Self {
+            directory,
+            commit: commit.into(),
+            entries,
+            submodules: Default::default(),
+        })
+    }
+
+    /// The checked-out bytes of `path` at the commit, following symbolic links and submodules.
+    fn bytes(&self, path: &str, depth: usize) -> Result<std::result::Result<Vec<u8>, Missing>> {
+        if depth > 16 {
+            return Ok(Err("has too many levels of symbolic links in Git"));
+        }
+        let git = |args: &[&str]| crate::command::run(&self.directory, "git", args);
+        if let Some((mode, object)) = self.entries.get(path) {
+            return match mode.as_str() {
+                // Filters apply the checkout's line-ending conversion, as Cargo read the working tree.
+                "100644" | "100755" => Ok(Ok(git(&[
+                    "cat-file",
+                    "--filters",
+                    &format!("{}:{path}", self.commit),
+                ])?
+                .stdout)),
+                "120000" => {
+                    let Ok(target) = String::from_utf8(git(&["cat-file", "blob", object])?.stdout)
+                    else {
+                        return Ok(Err("is a symbolic link with a non-UTF-8 target in Git"));
+                    };
+                    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    match repository_path(parent, &target).filter(|_| !target.starts_with('/')) {
+                        Some(resolved) => self.bytes(&resolved, depth + 1),
+                        None => Ok(Err("is a symbolic link that leaves its repository in Git")),
+                    }
+                }
+                _ => Ok(Err("is not a regular file in Git")),
+            };
+        }
+        let submodule = self.entries.iter().find(|(name, (mode, _))| {
+            mode == "160000"
+                && path
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        let Some((name, (_, object))) = submodule else {
+            return Ok(Err("is not in Git"));
+        };
+        if !self.submodules.borrow().contains_key(name) {
+            let tree = Self::open(self.directory.join(name), object)?;
+            self.submodules.borrow_mut().insert(name.clone(), tree);
+        }
+        self.submodules.borrow()[name].bytes(&path[name.len() + 1..], depth)
+    }
+}
+
+impl CargoPackage {
+    fn audit(&self, artifact: &Artifact, commit: &str) -> Result {
+        let generated = generated_matcher(&self.generated)?;
+        let bytes = artifact.validated_bytes()?;
+        let extracted = extract(&bytes)?;
+        let mut files = Vec::new();
+        archive_files(&extracted.root, "", &mut files)?;
+        files.sort();
+        let git = |args: &[&str]| -> Result<String> {
+            crate::command::text(crate::command::run(&self.root, "git", args)?)
+        };
+        let prefix = git(&["rev-parse", "--show-prefix"])?;
+        let tree = SourceTree::open(git(&["rev-parse", "--show-toplevel"])?.into(), commit)?;
+        // Cargo copies a readme or license file from outside the package to the archive root.
+        let (_, package) = self.cargo_metadata()?;
+        let mut outside = std::collections::BTreeMap::new();
+        for field in ["readme", "license_file"] {
+            if let Some(relative) = package[field].as_str()
+                && relative.split(['/', '\\']).any(|part| part == "..")
+                && let Some(name) = Path::new(relative)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+            {
+                let path = repository_path(&prefix, relative)
+                    .ok_or_else(|| Error::invalid(format!("{field} leaves the repository")))?;
+                outside.insert(name.to_owned(), path);
+            }
+        }
+        let mut matched = vec![false; self.generated.len()];
+        let mut problems = Vec::new();
+        for file in files {
+            let allowances = generated.matches(&file);
+            for index in &allowances {
+                matched[*index] = true;
+            }
+            if CARGO_WRITTEN.contains(&file.as_str()) {
+                continue;
+            }
+            let source = match (file.as_str(), outside.get(&file)) {
+                ("Cargo.toml.orig", _) => format!("{prefix}Cargo.toml"),
+                (_, Some(path)) => path.clone(),
+                _ => format!("{prefix}{file}"),
+            };
+            // An allowance covers only files that Git lacks; tracked files are always compared.
+            match tree.bytes(&source, 0)? {
+                Ok(expected) if fs::read(extracted.root.join(&file))? != expected => {
+                    problems.push(format!("{file} differs from Git"));
+                }
+                Ok(_) => {}
+                Err(_) if !allowances.is_empty() => {}
+                Err(reason) => problems.push(format!("{file} {reason}")),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Error::invalid(format!(
+                "archive contents differ from the release commit: {}; list files that a build generates or downloads in generated-files",
+                problems.join(", ")
+            )));
+        }
+        if let Some(index) = matched.iter().position(|matched| !matched) {
+            return Err(Error::invalid(format!(
+                "generated-files pattern {:?} matches no file in the archive",
+                self.generated[index]
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -421,6 +670,14 @@ impl PackageProject for CargoPackage {
             Err(error) => return Err(error.into()),
         }
         Artifact::open(&destination)
+    }
+
+    fn audit_contents(&self, artifact: &Artifact, commit: &str) -> Result {
+        self.audit(artifact, commit)
+    }
+
+    fn allows_generated_files(&self) -> bool {
+        !self.generated.is_empty()
     }
 
     fn verify_consumer(&self, artifact: &Artifact) -> Result {
@@ -972,6 +1229,198 @@ pub(crate) mod tests {
     use flate2::write::GzEncoder;
     use std::sync::OnceLock;
     use tar::{Builder, Header};
+
+    #[test]
+    fn content_audit_matches_git_and_names_unexpected_or_changed_files() -> Result {
+        use crate::testing::GitProject;
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let head = |root: &Path| -> Result<String> {
+            crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)
+        };
+        let commit = head(root)?;
+        let output = project.temporary_directory().join("clean");
+        let package = CargoPackage::new(root)?;
+        let artifact = package.build(&output, 0)?;
+        package.audit_contents(&artifact, &commit)?;
+
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn answer() -> u8 {\n    43\n}\n",
+        )?;
+        fs::write(
+            root.join("src/generated.rs"),
+            "pub const BUILT: bool = true;\n",
+        )?;
+        let changed = package.build(&project.temporary_directory().join("changed"), 0)?;
+        let error = package
+            .audit_contents(&changed, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("archive contents differ from the release commit: src/generated.rs is not in Git, src/lib.rs differs from Git; list files"),
+            "{error}"
+        );
+        let allowed = CargoPackage::new(root)?.generated_files(vec!["src/*.rs".into()])?;
+        let error = allowed
+            .audit_contents(&changed, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("archive contents differ from the release commit: src/lib.rs differs from Git; list files"),
+            "{error}"
+        );
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn answer() -> u8 {\n    42\n}\n",
+        )?;
+        let generated = package.build(&project.temporary_directory().join("generated"), 0)?;
+        allowed.audit_contents(&generated, &commit)?;
+        let nested = CargoPackage::new(root)?.generated_files(vec!["*.rs".into()])?;
+        let error = nested
+            .audit_contents(&generated, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("src/generated.rs is not in Git"), "{error}");
+        let stale =
+            CargoPackage::new(root)?.generated_files(vec!["src/*.rs".into(), "data/**".into()])?;
+        assert_eq!(
+            stale
+                .audit_contents(&generated, &commit)
+                .unwrap_err()
+                .to_string(),
+            "generated-files pattern \"data/**\" matches no file in the archive"
+        );
+        for invalid in ["", "/src/lib.rs", "src\\lib.rs", "src/[.rs"] {
+            assert!(
+                CargoPackage::new(root)?
+                    .generated_files(vec![invalid.into()])
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_audit_maps_workspace_members_and_outside_readme_files() -> Result {
+        use crate::testing::GitProject;
+        let project = GitProject::new(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n",
+            ),
+            ("README.md", "# Shared Readme\n"),
+            ("LICENSE", "Shared license.\n"),
+            (
+                "member/Cargo.toml",
+                "[package]\nname = \"audit-member\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"Audit fixture\"\nreadme = \"../README.md\"\nlicense-file = \"../LICENSE\"\n",
+            ),
+            ("member/src/lib.rs", "pub fn answer() -> u8 {\n    42\n}\n"),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"audit-member\"\nversion = \"0.1.0\"\n",
+            ),
+        ])?;
+        let root = project.root();
+        let commit =
+            crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
+        let package = CargoPackage::from_manifest(root.join("member/Cargo.toml"))?;
+        let artifact = package.build(&project.temporary_directory().join("member"), 0)?;
+        package.audit_contents(&artifact, &commit)?;
+        fs::write(root.join("README.md"), "# Changed Readme\n")?;
+        fs::write(root.join("LICENSE"), "Changed license.\n")?;
+        let manifest = root.join("member/Cargo.toml");
+        fs::write(
+            &manifest,
+            format!("# Changed.\n{}", fs::read_to_string(&manifest)?),
+        )?;
+        let changed = package.build(&project.temporary_directory().join("changed"), 0)?;
+        let error = package
+            .audit_contents(&changed, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(": Cargo.toml.orig differs from Git, LICENSE differs from Git, README.md differs from Git;"),
+            "{error}"
+        );
+        assert_eq!(repository_path("member/", "../../README.md"), None);
+        assert_eq!(
+            repository_path("a/b/", "./../docs/README.md").as_deref(),
+            Some("a/docs/README.md")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_audit_follows_symbolic_links_and_submodules() -> Result {
+        use crate::testing::GitProject;
+        let library = GitProject::new(&[("data/table.txt", "Submodule data.\n")])?;
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let run = |args: &[&str]| crate::command::run(root, "git", args);
+        fs::write(root.join("NOTICE"), "Linked notice.\n")?;
+        std::os::unix::fs::symlink("../NOTICE", root.join("src/NOTICE"))?;
+        std::os::unix::fs::symlink("missing.txt", root.join("src/broken.txt"))?;
+        std::os::unix::fs::symlink("/etc/hosts", root.join("src/absolute.txt"))?;
+        run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            library.root().to_str().unwrap(),
+            "vendor/library",
+        ])?;
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "{}include = [\"Cargo.toml\", \"src/lib.rs\", \"src/NOTICE\", \"vendor/library/data/table.txt\"]\n",
+                fs::read_to_string(&manifest)?
+            ),
+        )?;
+        run(&["add", "--all"])?;
+        run(&["commit", "--quiet", "-m", "Link files"])?;
+        let commit = crate::command::text(run(&["rev-parse", "HEAD"])?)?;
+        let package = CargoPackage::new(root)?;
+        let artifact = package.build(&project.temporary_directory().join("linked"), 0)?;
+        package.audit_contents(&artifact, &commit)?;
+        let tree = SourceTree::open(root.to_path_buf(), &commit)?;
+        assert_eq!(
+            tree.bytes("src/NOTICE", 0)?,
+            Ok(b"Linked notice.\n".to_vec())
+        );
+        assert_eq!(tree.bytes("src/broken.txt", 0)?, Err("is not in Git"));
+        assert_eq!(
+            tree.bytes("src/absolute.txt", 0)?,
+            Err("is a symbolic link that leaves its repository in Git")
+        );
+        assert_eq!(
+            tree.bytes("vendor/library", 0)?,
+            Err("is not a regular file in Git")
+        );
+        assert_eq!(
+            tree.bytes("src/NOTICE", 17)?,
+            Err("has too many levels of symbolic links in Git")
+        );
+        assert_eq!(
+            tree.bytes("vendor/library/data/missing.txt", 0)?,
+            Err("is not in Git")
+        );
+        fs::write(root.join("vendor/library/data/table.txt"), "Changed.\n")?;
+        let changed = package.build(&project.temporary_directory().join("changed"), 0)?;
+        let error = package
+            .audit_contents(&changed, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("vendor/library/data/table.txt differs from Git"),
+            "{error}"
+        );
+        Ok(())
+    }
 
     pub(crate) fn fixture(name: &str, binary: bool) -> tempfile::TempDir {
         let parent = std::env::current_dir()

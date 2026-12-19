@@ -8,6 +8,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#49](https://github.com/dblock/rust-crate-release/pull/49): Download files into a binary release with `download` in `rcr.toml`: artifacts that other jobs of the run uploaded, assets of this repository's releases, and SHA-256-pinned HTTPS files. A binary release with downloads no longer needs a `package-command` - [@dblock](https://github.com/dblock).
 - [#50](https://github.com/dblock/rust-crate-release/pull/50): Check release prerequisites in every Actions run, including dry runs, before any edit: exchange and revoke a crates.io trusted publishing token, `git push --dry-run` to the release branch, and read the rulesets that would reject the release branch or tag - [@dblock](https://github.com/dblock).
+- [#51](https://github.com/dblock/rust-crate-release/pull/51): Check that every file in the crate archive matches Git at the release commit before publication, and allow files that a build generates or downloads with `generated-files` in `rcr.toml` - [@dblock](https://github.com/dblock).
 
 ## [0.3.0] - 2026-12-18
 

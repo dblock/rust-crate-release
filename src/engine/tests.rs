@@ -827,6 +827,66 @@ fn archive_overrides_provided_unset_and_empty_use_the_real_retained_consumer_wit
 }
 
 #[test]
+fn content_audit_rejects_ignored_archive_files_before_publication_unless_allowed() -> Result {
+    let mut fixture = Fixture::new()?;
+    let root = fixture.project.root().to_path_buf();
+    let manifest = root.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "{}include = [\"src/**\", \"Cargo.toml\", \"generated.txt\"]\n",
+            fs::read_to_string(&manifest)?
+        ),
+    )?;
+    fs::write(
+        root.join(".gitignore"),
+        "/target/\n/.rcr/\n/generated.txt\n",
+    )?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Include a generated file"],
+        vec!["push", "origin", "master"],
+    ] {
+        crate::command::run(&root, "git", &args)?;
+    }
+    fs::write(root.join("generated.txt"), "built during release\n")?;
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Cargo archive records dirty source"),
+        "{error}"
+    );
+    assert_eq!(fixture.publisher.publication_count(), 0);
+    assert!(fixture.git.local_tag("v0.1.0")?.is_none());
+    crate::command::run(&root, "git", &["reset", "--hard", "HEAD~1"])?;
+    for entry in fs::read_dir(fixture.store.directory())? {
+        fs::remove_file(entry?.path())?;
+    }
+    fixture.engine.components.package =
+        Arc::new(CargoPackage::new(&root)?.generated_files(vec!["generated.txt".into()])?);
+    let prepared = fixture.engine.prepare(ReleaseRequest::default())?;
+    assert!(prepared.artifact().is_some());
+    fs::write(root.join("generated.txt"), "different bytes\n")?;
+    let mut request = Fixture::request(&prepared);
+    request.archive = Some(prepared.artifact().unwrap().path().into());
+    fixture.engine.prepare(request)?;
+    fixture.engine.components.package = fixture.package.clone();
+    let error = fixture
+        .engine
+        .prepare(Fixture::request(&prepared))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Cargo archive records dirty source"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn numeric_override_updates_archive_and_next_without_decreasing_source() -> Result {
     let fixture = Fixture::new()?;
     let output = fixture.engine.release(ReleaseRequest {
