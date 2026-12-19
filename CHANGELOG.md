@@ -19,6 +19,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - [#56](https://github.com/dblock/rust-crate-release/pull/56): The reusable workflow no longer declares a permissions block, so its job uses exactly the permissions the caller grants. Callers must declare `actions: read`, `contents: write`, and `id-token: write`, plus `attestations: write` with `attestations: build-provenance`. SDK callers add `attestations` to `Command::Verify`; see [UPGRADING](UPGRADING.md) - [@dblock](https://github.com/dblock).
+- [#59](https://github.com/dblock/rust-crate-release/pull/59): `publication` in `rcr.toml` is a list of destinations, `["crates-io", "github"]` by default. `["github"]` replaces `publication = "github"`, and `["crates-io"]` replaces `github-release = false`. The old values fail with the new spelling; see [UPGRADING](UPGRADING.md) - [@dblock](https://github.com/dblock).
 
 ## [0.3.0] - 2026-12-18
 
