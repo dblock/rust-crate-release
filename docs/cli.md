@@ -68,6 +68,8 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
 | `github-repository = "acme/widget"` | Override automatic GitHub repository discovery. |
+| `[[version-references]]` | Keep a version in another file, such as a constant, at the release version and then the next development version. See [Version and Release References](#version-and-release-references). |
+| `[[release-references]]` | Point a snippet, such as an installation line in a README, at the latest release. See [Version and Release References](#version-and-release-references). |
 | `generated-files = ["src/bindings.rs"]` | Allow crate archive files that a build generates or downloads instead of committing them. See [Archive Contents](#archive-contents). |
 | `[[download]]` | Download files that other jobs, releases, or pinned URLs provide into a binary release. See [Download Files Built Elsewhere](#download-files-built-elsewhere). |
 
@@ -124,6 +126,25 @@ A GitHub Release created from a listed branch other than the default is not mark
 In GitHub Actions, dispatch the release workflow from the maintenance branch, for example `gh workflow run release.yml --ref 1-2-stable`. See [Release a Patch From a Maintenance Branch](actions.md#release-a-patch-from-a-maintenance-branch).
 
 GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `github-release = false` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
+
+### Version and Release References
+
+A reference is a file and a regular expression with exactly one capture group. rcr replaces the capture group with the version in every match, and a pattern that matches nothing stops the release, so a renamed file or a reworded line cannot go unnoticed:
+
+```toml
+[[version-references]]
+file = "src/version.rs"
+pattern = 'pub const VERSION: &str = "([^"]+)";'
+
+[[release-references]]
+file = "README.md"
+pattern = 'widget = "([^"]+)"'
+```
+
+- `version-references` hold the version of the package itself. They are set to the release version in the release commit, and to the next development version in the commit that starts it.
+- `release-references` point at the latest release. They are set to the release version only.
+
+Paths are relative to the project root, without `.` or `..` parts, and must name regular files that Git tracks, so the release commit includes them. `^` and `$` match at line starts and ends, also with CRLF line endings. The capture group must take part in every match and should capture the whole version, so that running the release again changes nothing. Single-quoted TOML strings keep backslashes as they are. The edits happen before `prepare-command` and `bump-command`, and the changed files are committed with the release or next-development commit.
 
 ### Archive Contents
 

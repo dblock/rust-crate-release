@@ -136,6 +136,10 @@ pub struct Configuration {
     pub assets: Vec<String>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
     pub generated_files: Vec<String>,
+    /// Files whose captured version follows the package: the release version, then the next development version.
+    pub version_references: Vec<Reference>,
+    /// Files whose captured version points at the latest release, updated only to the release version.
+    pub release_references: Vec<Reference>,
     /// Files that binary packaging downloads before `package_command`.
     pub download: Vec<DownloadEntry>,
     pub prepare_command: Option<Vec<String>>,
@@ -174,6 +178,8 @@ impl Default for Configuration {
             artifact_check_command: None,
             assets: Vec::new(),
             generated_files: Vec::new(),
+            version_references: Vec::new(),
+            release_references: Vec::new(),
             download: Vec::new(),
             prepare_command: None,
             publish_command: None,
@@ -294,6 +300,13 @@ impl Configuration {
             return Err(Error::invalid(
                 "generated-files applies to crate archives, which GitHub-only publication does not build",
             ));
+        }
+        for reference in config
+            .version_references
+            .iter()
+            .chain(&config.release_references)
+        {
+            reference.validate()?;
         }
         if config.validation.is_empty()
             || config
@@ -432,6 +445,148 @@ fn execute_phase(root: &Path, argv: &[String], environment: &[(&str, &str)]) -> 
     std::io::stderr().write_all(&output.stdout)?;
     std::io::stderr().write_all(&output.stderr)?;
     Ok(())
+}
+
+/// A file and a regular expression with exactly one capture group, which holds a version.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    /// Path relative to the project root.
+    pub file: PathBuf,
+    /// `^` and `$` match at line starts and ends, also with CRLF line endings.
+    pub pattern: String,
+}
+
+impl Reference {
+    fn regex(&self) -> Result<regex::Regex> {
+        let regex = regex::RegexBuilder::new(&self.pattern)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|_| {
+                Error::invalid(format!(
+                    "the pattern for {} is not a valid regular expression: {}",
+                    self.file.display(),
+                    self.pattern
+                ))
+            })?;
+        if regex.captures_len() != 2 {
+            return Err(Error::invalid(format!(
+                "the pattern for {} must have exactly one capture group: {}",
+                self.file.display(),
+                self.pattern
+            )));
+        }
+        Ok(regex)
+    }
+
+    fn validate(&self) -> Result {
+        if self.file.as_os_str().is_empty()
+            || self
+                .file
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(Error::invalid(format!(
+                "reference file {} must be a relative path inside the project",
+                self.file.display()
+            )));
+        }
+        self.regex().map(|_| ())
+    }
+
+    /// Replaces the capture group of every match with `version`; a pattern that matches nothing fails.
+    pub fn update(&self, root: &Path, version: &Version) -> Result {
+        let regex = self.regex()?;
+        let path = root.join(&self.file);
+        // Writing through a link could change a file outside the release, which Git would never commit.
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(Error::invalid(format!(
+                "reference file {} must be a regular file",
+                self.file.display()
+            )));
+        }
+        let file = self
+            .file
+            .to_str()
+            .ok_or_else(|| Error::invalid("reference file paths must be UTF-8"))?;
+        let tracked = crate::command::run(root, "git", &["ls-files", "--", file])?;
+        if tracked.stdout.is_empty() {
+            return Err(Error::invalid(format!(
+                "reference file {file} must be tracked by Git, so the release commit includes it"
+            )));
+        }
+        let source = fs::read_to_string(&path).map_err(|error| {
+            Error::from(error).context(format!("cannot read reference file {file}"))
+        })?;
+        let captures: Vec<_> = regex.captures_iter(&source).collect();
+        if captures.is_empty() {
+            return Err(Error::invalid(format!(
+                "the pattern for {file} does not match: {}",
+                self.pattern
+            )));
+        }
+        let ranges = captures
+            .iter()
+            .map(|captures| captures.get(1).map(|group| group.range()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "the capture group of the pattern for {file} must take part in every match: {}",
+                    self.pattern
+                ))
+            })?;
+        let mut updated = source.clone();
+        for range in ranges.into_iter().rev() {
+            updated.replace_range(range, &version.to_string());
+        }
+        if updated != source {
+            fs::write(path, updated)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ReferenceEdits {
+    root: PathBuf,
+    version: Vec<Reference>,
+    release: Vec<Reference>,
+}
+
+impl LifecycleHook<Analyzed, Edited> for ReferenceEdits {
+    fn id(&self) -> &str {
+        "references"
+    }
+    fn after(&self, output: &Edited, _: &ExecutionContext) -> Result {
+        let release = output.release().version();
+        // A rerun after the next development version already keeps that version in version references.
+        let current = match output.next_version() {
+            Some(next) if output.development() => next,
+            _ => release,
+        };
+        for reference in &self.version {
+            reference.update(&self.root, current)?;
+        }
+        for reference in &self.release {
+            reference.update(&self.root, release)?;
+        }
+        Ok(())
+    }
+}
+
+impl LifecycleHook<Hosted, NextEdited> for ReferenceEdits {
+    fn id(&self) -> &str {
+        "references"
+    }
+    fn after(&self, output: &NextEdited, _: &ExecutionContext) -> Result {
+        if let Some(next) = output.next_version() {
+            for reference in &self.version {
+                reference.update(&self.root, next)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct EditCommand {
@@ -1140,6 +1295,15 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             root.join(path),
         )?));
     }
+    if !config.version_references.is_empty() || !config.release_references.is_empty() {
+        let references = ReferenceEdits {
+            root: root.clone(),
+            version: config.version_references.clone(),
+            release: config.release_references.clone(),
+        };
+        workflow.hooks.prepare = workflow.hooks.prepare.with(references.clone());
+        workflow.hooks.next = workflow.hooks.next.with(references);
+    }
     if let Some(argv) = phase_command("RCR_PREPARE_COMMAND", config.prepare_command)? {
         workflow.hooks.prepare = workflow.hooks.prepare.with(EditCommand {
             root: root.clone(),
@@ -1219,6 +1383,99 @@ mod tests {
     use super::*;
     use crate::testing::GitProject;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn references_replace_every_captured_version_and_fail_without_a_match() -> Result {
+        let project = GitProject::new(&[
+            (
+                "README.md",
+                "rust-crate-release = \"0.1.0\"\r\nuses: dblock/rust-crate-release@v0.1.0\r\n  version: 0.1.0\r\n",
+            ),
+            ("OTHER.md", "version 0.1.0\n"),
+        ])?;
+        let root = project.root();
+        fs::write(root.join("UNTRACKED.md"), "version 0.1.0\n")?;
+        let reference = |pattern: &str| Reference {
+            file: "README.md".into(),
+            pattern: pattern.into(),
+        };
+        reference(r#"^rust-crate-release = "([^"]+)"$"#).update(root, &Version::new(1, 2, 3))?;
+        reference(r"@v([0-9.]+)").update(root, &Version::new(1, 2, 3))?;
+        reference(r"^\s+version: (.+)$").update(root, &Version::new(10, 0, 0))?;
+        assert_eq!(
+            fs::read_to_string(root.join("README.md"))?,
+            "rust-crate-release = \"1.2.3\"\r\nuses: dblock/rust-crate-release@v1.2.3\r\n  version: 10.0.0\r\n"
+        );
+        let error = |reference: Reference| match reference.validate() {
+            Ok(()) => reference
+                .update(root, &Version::new(1, 0, 0))
+                .unwrap_err()
+                .to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            error(reference("missing (\\d+)")),
+            r"the pattern for README.md does not match: missing (\d+)"
+        );
+        assert_eq!(
+            error(reference("(?:missing(x))?uses")),
+            "the capture group of the pattern for README.md must take part in every match: (?:missing(x))?uses"
+        );
+        assert_eq!(
+            error(reference("v([0-9]+)\\.([0-9]+)")),
+            r"the pattern for README.md must have exactly one capture group: v([0-9]+)\.([0-9]+)"
+        );
+        assert_eq!(
+            error(reference("version")),
+            "the pattern for README.md must have exactly one capture group: version"
+        );
+        assert!(error(reference("(")).contains("is not a valid regular expression"));
+        for file in ["", "../README.md", "/etc/hosts", "./README.md"] {
+            assert!(
+                error(Reference {
+                    file: file.into(),
+                    pattern: "(x)".into()
+                })
+                .contains("must be a relative path inside the project"),
+                "{file:?}"
+            );
+        }
+        let file_error = |file: &str| {
+            error(Reference {
+                file: file.into(),
+                pattern: "version (.+)".into(),
+            })
+        };
+        assert_eq!(
+            file_error("MISSING.md"),
+            "reference file MISSING.md must be a regular file"
+        );
+        assert_eq!(
+            file_error("UNTRACKED.md"),
+            "reference file UNTRACKED.md must be tracked by Git, so the release commit includes it"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("OTHER.md", root.join("LINK.md"))?;
+            assert_eq!(
+                file_error("LINK.md"),
+                "reference file LINK.md must be a regular file"
+            );
+        }
+        let invalid = root.join("rcr.toml");
+        let load = |source: &str| -> String {
+            fs::write(&invalid, source).unwrap();
+            Configuration::load(root, None).unwrap_err().to_string()
+        };
+        assert!(
+            load("[[version-references]]\nfile = \"README.md\"\npattern = \"no group\"\n")
+                .contains("must have exactly one capture group")
+        );
+        let unknown =
+            load("[[release-references]]\nfile = \"README.md\"\npattern = \"(x)\"\nextra = 1\n");
+        assert!(unknown.contains("unknown field `extra`"), "{unknown}");
+        Ok(())
+    }
 
     #[test]
     fn isolated_hosting_and_artifact_flags_cannot_accidentally_enable_production_publication()
