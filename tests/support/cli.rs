@@ -97,6 +97,7 @@ pub fn check(binary: &Path) -> Result {
         }),
         ("Semantic Release", check_semantic),
         ("Version References", check_version_references),
+        ("Prerelease Version", check_prerelease),
         ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
@@ -1930,6 +1931,71 @@ fn check_without_configuration(
             .output()?,
     )?;
     assert_eq!(verified["verification"]["status"], "verified");
+    Ok(())
+}
+
+/// A prerelease gets its own tag and changelog heading, the next prerelease follows, and the final release completes it.
+fn check_prerelease(binary: &Path) -> Result {
+    let fixture = project_without_configuration(Some("## [Unreleased]\n\n- Candidate.\n"))?;
+    let root = fixture.root();
+    let registry = fixture.temporary_directory().join("registry");
+    let git = Git::new(root, "main", "origin")?;
+    let release = |version: &str| -> Result<Value> {
+        success(
+            process(binary, root)
+                .arg("--test-registry")
+                .arg(&registry)
+                .args(["release", "--release-version", version])
+                .output()?,
+        )
+    };
+    let candidate = release("0.2.0-rc.1")?;
+    assert_eq!(candidate["version"], "0.2.0-rc.1");
+    assert_eq!(candidate["next_version"], "0.2.0-rc.2");
+    assert_eq!(candidate["verification"]["status"], "verified");
+    assert!(registry.join("release-fixture-0.2.0-rc.1.crate").is_file());
+    assert_eq!(
+        git.remote_tag("v0.2.0-rc.1")?,
+        Some(candidate["commit"].as_str().unwrap().into())
+    );
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+    assert!(manifest.contains("version = \"0.2.0-rc.2\""), "{manifest}");
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    assert!(
+        changelog.starts_with("## [Unreleased]\n\n## [0.2.0-rc.1] - "),
+        "{changelog}"
+    );
+    // Setting the version to the final release completes the prerelease.
+    fs::write(
+        root.join("CHANGELOG.md"),
+        changelog.replacen("## [Unreleased]\n", "## [Unreleased]\n\n- Final.\n", 1),
+    )?;
+    for args in [
+        vec!["commit", "-am", "Add final release notes"],
+        vec!["push", "origin", "main"],
+    ] {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let complete = release("0.2.0")?;
+    assert_eq!(complete["version"], "0.2.0");
+    assert_eq!(complete["next_version"], "0.2.1");
+    assert!(git.remote_tag("v0.2.0")?.is_some());
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    assert!(changelog.contains("## [0.2.0] - "), "{changelog}");
+    assert!(changelog.contains("## [0.2.0-rc.1] - "), "{changelog}");
+    git.assert_clean()?;
+    // Build metadata is not a release version.
+    let failed = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .args(["release", "--release-version", "0.3.0+build.1"])
+        .output()?;
+    assert!(!failed.status.success());
     Ok(())
 }
 

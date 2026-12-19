@@ -102,9 +102,7 @@ impl ReleaseHost for DirectoryReleaseHost {
             let mut snapshots = artifact.asset_bytes()?;
             snapshots.push((
                 "release.json".into(),
-                serde_json::to_vec(&serde_json::json!({
-                    "tag": release.tag(), "commit": commit, "notes": notes,
-                }))?,
+                binary_host_metadata(release, commit, notes)?,
             ));
             for (name, bytes) in &snapshots {
                 let path = directory.join(name);
@@ -176,6 +174,7 @@ impl ReleaseHost for DirectoryReleaseHost {
             "name": release.name(),
             "version": release.version(),
             "checksum": artifact.checksum(),
+            "prerelease": release.is_prerelease(),
         }))?;
         if fs::read(&metadata_path).ok().as_deref() == Some(metadata.as_slice())
             && fs::read(&archive_path).ok().as_deref() == Some(bytes.as_slice())
@@ -197,9 +196,7 @@ impl ReleaseHost for DirectoryReleaseHost {
         let mut snapshots = artifact.asset_bytes()?;
         snapshots.push((
             "release.json".into(),
-            serde_json::to_vec(&serde_json::json!({
-                "tag": release.tag(), "commit": commit, "notes": notes,
-            }))?,
+            binary_host_metadata(release, commit, notes)?,
         ));
         for (name, bytes) in snapshots {
             let path = directory.join(name);
@@ -213,6 +210,13 @@ impl ReleaseHost for DirectoryReleaseHost {
     }
 }
 
+fn binary_host_metadata(release: &Release, commit: &str, notes: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "tag": release.tag(), "commit": commit, "notes": notes,
+        "prerelease": release.is_prerelease(),
+    }))?)
+}
+
 fn source_host_metadata(release: &Release, commit: &str, notes: &str) -> Result<Vec<u8>> {
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(Error::invalid(
@@ -222,6 +226,7 @@ fn source_host_metadata(release: &Release, commit: &str, notes: &str) -> Result<
     Ok(serde_json::to_vec_pretty(&serde_json::json!({
         "tag": release.tag(), "commit": commit, "notes": notes,
         "name": release.name(), "version": release.version(),
+        "prerelease": release.is_prerelease(),
     }))?)
 }
 
@@ -251,7 +256,6 @@ impl LocalRegistry {
             || !name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-            || !version.pre.is_empty()
             || !version.build.is_empty()
         {
             return Err(Error::invalid("invalid local registry package identity"));

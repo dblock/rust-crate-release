@@ -273,7 +273,7 @@ impl Changelog for NoChangelog {
         date: &str,
         generated_notes: Option<&str>,
     ) -> Result<ChangelogEdit> {
-        validate_stable(version)?;
+        validate_release_version(version)?;
         validate_date(date)?;
         let notes = generated_notes
             .map(str::to_owned)
@@ -400,7 +400,7 @@ fn release_handwritten(
     convention: Convention,
     template: &ChangelogTemplate,
 ) -> Result<ChangelogEdit> {
-    validate_stable(version)?;
+    validate_release_version(version)?;
     validate_date(date)?;
     let document = MarkdownDocument::parse(source)?;
     if matches!(convention, Convention::Keep) {
@@ -422,7 +422,7 @@ fn release_handwritten(
             .text
             .strip_suffix(" (Next)")
             .ok_or_else(|| Error::invalid("Invalid Next heading."))?;
-        validate_stable(&Version::parse(pending_version)?)?;
+        validate_release_version(&Version::parse(pending_version)?)?;
     }
     let notes = clean_notes(
         document.body(current),
@@ -522,8 +522,8 @@ fn next_handwritten(
     convention: Convention,
     template: &ChangelogTemplate,
 ) -> Result<String> {
-    validate_stable(released)?;
-    validate_stable(next)?;
+    validate_release_version(released)?;
+    validate_release_version(next)?;
     if next <= released {
         return Err(Error::invalid(
             "Next development version must exceed the release.",
@@ -618,7 +618,7 @@ impl Changelog for GeneratedChangelog {
         date: &str,
         generated_notes: Option<&str>,
     ) -> Result<ChangelogEdit> {
-        validate_stable(version)?;
+        validate_release_version(version)?;
         validate_date(date)?;
         let notes = generated_notes.ok_or_else(|| {
             Error::invalid("Generated changelog requires captured release notes.")
@@ -676,8 +676,8 @@ impl Changelog for GeneratedChangelog {
     }
 
     fn next(&self, source: &str, released: &Version, next: &Version) -> Result<String> {
-        validate_stable(released)?;
-        validate_stable(next)?;
+        validate_release_version(released)?;
+        validate_release_version(next)?;
         MarkdownDocument::parse(source)?;
         if next <= released {
             return Err(Error::invalid(
@@ -710,11 +710,20 @@ fn validate_notes(notes: &str, captured: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Semantic releases select stable versions only.
 pub(crate) fn validate_stable(version: &Version) -> Result<()> {
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err(Error::invalid(
-            "Only stable numeric versions are supported.",
+            "Semantic releases support only stable versions; release a prerelease such as 1.2.0-rc.1 with the numeric workflow.",
         ));
+    }
+    Ok(())
+}
+
+/// A release version may be a prerelease, such as `1.2.0-rc.1`, but has no build metadata.
+pub(crate) fn validate_release_version(version: &Version) -> Result<()> {
+    if !version.build.is_empty() {
+        return Err(Error::invalid("Build-metadata versions are not supported."));
     }
     Ok(())
 }
@@ -919,12 +928,11 @@ fn comparison(url: &str) -> Result<Comparison<'_>> {
             return None;
         }
         let version = Version::parse(&previous[index..]).ok()?;
-        validate_stable(&version).ok()?;
+        validate_release_version(&version).ok()?;
         Some((index, version))
     });
-    let (number_start, previous_version) = numeric.ok_or_else(|| {
-        Error::invalid("Unreleased comparison requires a stable numeric baseline.")
-    })?;
+    let (number_start, previous_version) = numeric
+        .ok_or_else(|| Error::invalid("Unreleased comparison requires a numeric baseline."))?;
     Ok(Comparison {
         prefix,
         previous,
@@ -1037,6 +1045,68 @@ mod tests {
                 .release(&next, &v("0.2.0"), "2026/11/11", Some("Conflicting notes"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn prereleases_get_their_own_headings_and_the_next_section_continues() {
+        let keep = KeepAChangelog::default();
+        let source = "# Changelog\n\n## [Unreleased]\n\n- Candidate.\n\n## [1.1.0] - 2026-01-01\n\n- Old.\n\n[Unreleased]: https://github.com/acme/crate/compare/v1.1.0...HEAD\n[1.1.0]: https://github.com/acme/crate/releases/tag/v1.1.0\n";
+        let candidate = keep
+            .release(source, &v("1.2.0-rc.1"), "2026/11/11", None)
+            .unwrap();
+        assert!(candidate.source.contains("## [1.2.0-rc.1] - 2026-11-11\n"));
+        assert!(candidate.source.contains("[Unreleased]: https://github.com/acme/crate/compare/v1.2.0-rc.1...HEAD\n[1.2.0-rc.1]: https://github.com/acme/crate/compare/v1.1.0...v1.2.0-rc.1\n"));
+        let next = keep
+            .next(&candidate.source, &v("1.2.0-rc.1"), &v("1.2.0-rc.2"))
+            .unwrap();
+        assert!(next.contains("## [Unreleased]\n\n## [1.2.0-rc.1]"));
+        // The final release follows the candidate in the same file.
+        let pending = next.replace("## [Unreleased]\n", "## [Unreleased]\n\n- Final.\n");
+        let final_release = keep
+            .release(&pending, &v("1.2.0"), "2026/11/20", None)
+            .unwrap();
+        assert!(final_release.source.contains("## [1.2.0] - 2026-11-20\n"));
+        assert!(
+            final_release
+                .source
+                .contains("[1.2.0]: https://github.com/acme/crate/compare/v1.2.0-rc.1...v1.2.0\n")
+        );
+        let intridea = IntrideaChangelog::default();
+        let source =
+            "# Changelog\n\n## 1.2.0-rc.1 (Next)\n\n- Candidate.\n- Your contribution here.\n";
+        let candidate = intridea
+            .release(source, &v("1.2.0-rc.1"), "2026/11/11", None)
+            .unwrap();
+        assert!(candidate.source.contains("## 1.2.0-rc.1 (2026/11/11)\n"));
+        let next = intridea
+            .next(&candidate.source, &v("1.2.0-rc.1"), &v("1.2.0-rc.2"))
+            .unwrap();
+        assert!(next.contains("## 1.2.0-rc.2 (Next)\n\n- Your contribution here.\n"));
+        // Setting the version to 1.2.0 releases the pending section as the final version.
+        let pending = next.replace(
+            "## 1.2.0-rc.2 (Next)\n\n",
+            "## 1.2.0-rc.2 (Next)\n\n- Final.\n",
+        );
+        let final_release = intridea
+            .release(&pending, &v("1.2.0"), "2026/11/20", None)
+            .unwrap();
+        assert!(
+            final_release
+                .source
+                .contains("## 1.2.0 (2026/11/20)\n\n- Final.\n")
+        );
+        assert!(
+            final_release
+                .source
+                .contains("## 1.2.0-rc.1 (2026/11/11)\n")
+        );
+        for changelog in [&keep as &dyn Changelog, &intridea] {
+            assert!(
+                changelog
+                    .release(source, &v("1.2.0+build.1"), "2026/11/11", None)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1305,7 +1375,7 @@ mod tests {
         assert!(validate_date("2000/02/29").is_ok());
         assert!(
             GeneratedChangelog
-                .release("", &v("1.0.0-rc.1"), "2026/11/11", Some("- Note."))
+                .release("", &v("1.0.0+build.1"), "2026/11/11", Some("- Note."))
                 .is_err()
         );
         assert!(

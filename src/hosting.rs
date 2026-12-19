@@ -170,8 +170,8 @@ impl HostedRelease {
         if self.draft {
             changes.insert("draft".into(), json!(false));
         }
-        if self.prerelease {
-            changes.insert("prerelease".into(), json!(false));
+        if self.prerelease != release.is_prerelease() {
+            changes.insert("prerelease".into(), json!(release.is_prerelease()));
         }
         Value::Object(changes)
     }
@@ -256,6 +256,7 @@ impl GitHubReleaseHost {
     /// Passing `false` sends `make_latest: "false"` so the release never becomes the latest.
     ///
     /// The default leaves the choice to GitHub, which marks a new release as the latest.
+    /// A prerelease is created as a GitHub prerelease and never becomes the latest either way.
     pub fn latest(mut self, latest: bool) -> Self {
         self.latest = latest;
         self
@@ -437,9 +438,9 @@ impl GitHubReleaseHost {
             "name": release.tag(),
             "body": notes,
             "draft": false,
-            "prerelease": false,
+            "prerelease": release.is_prerelease(),
         });
-        if !self.latest {
+        if !self.latest || release.is_prerelease() {
             body["make_latest"] = json!("false");
         }
         let request = self.request(self.client.post(self.url("")?).json(&body), token)?;
@@ -467,7 +468,7 @@ impl GitHubReleaseHost {
         if changes.as_object().unwrap().is_empty() {
             return Ok(());
         }
-        if !self.latest {
+        if !self.latest || release.is_prerelease() {
             changes["make_latest"] = json!("false");
         }
         let request = self.request(
@@ -1867,6 +1868,35 @@ mod tests {
         });
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
         server.edit(|state| assert_eq!(state.mutations.len(), 2));
+    }
+
+    #[test]
+    fn prereleases_are_github_prereleases_and_never_the_latest() {
+        let release = Release::new(
+            "source-fixture",
+            Version::parse("0.2.0-rc.1").unwrap(),
+            Version::parse("0.2.0-rc.1").unwrap(),
+            "a".repeat(40),
+            "2026/01/01",
+        )
+        .unwrap();
+        let commit = "b".repeat(40);
+        let server = Server::new();
+        // Even a host allowed to mark the latest release never marks a prerelease.
+        let host = server.host().latest(true);
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        host.verify_source(&release, &commit, NOTES).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(creation["prerelease"], true);
+            assert_eq!(creation["make_latest"], "false");
+            assert_eq!(creation["tag_name"], "v0.2.0-rc.1");
+            state.release.as_mut().unwrap()["prerelease"] = json!(false);
+        });
+        // A prerelease that GitHub lists as a regular release conflicts with it.
+        assert!(host.verify_source(&release, &commit, NOTES).is_err());
     }
 
     #[test]

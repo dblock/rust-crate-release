@@ -101,7 +101,19 @@ These are numeric defaults; branch and repository discovery need no TOML entries
 
 Numeric changelog updates default to `automatic`. Set `keep-a-changelog` or `intridea` to require one format explicitly. Automatic detection uses the configured `changelog` path and rejects empty, unknown, or mixed-format files. Optional `placeholder` and `sections` configure Keep a Changelog templates, including when detected automatically; Intridea accepts a placeholder, defaults to `- Your contribution here.`, and does not accept sections. Templates require an existing file in automatic mode. Semantic mode uses `workflow = "semantic"`, defaults to generated notes and disabled next development, and treats `automatic` as `generated`. Either mode accepts `changelog-format = "disabled"` to avoid all changelog file access while retaining numeric fallback or captured semantic release notes. Numeric mode also accepts `changelog-format = "github-release-notes"`, which captures GitHub's generated notes and never touches the changelog file. Generated, GitHub release notes, and disabled changelogs reject handwritten template settings.
 
-`next-version` accepts `patch`, `disabled`, or an exact stable increasing SemVer. Explicit release overrides must also be stable; numeric releases cannot decrease the original manifest version. Verification bounds are 1–60 attempts and 0–60 seconds between absence-only retries.
+`next-version` accepts `patch`, `disabled`, or an exact increasing SemVer without build metadata. Numeric releases cannot decrease the original manifest version. A release version may be a [prerelease](#prerelease-versions), but never has build metadata. Verification bounds are 1–60 attempts and 0–60 seconds between absence-only retries.
+
+### Prerelease Versions
+
+A numeric release can publish a SemVer prerelease, such as `1.2.0-rc.1`. Set it as the manifest version, or pass it as the explicit version. rcr releases it like any other version, with these differences:
+
+- crates.io accepts it, and Cargo does not select it for a requirement such as `1.2` unless the requirement names a prerelease.
+- The tag is `v1.2.0-rc.1`. The GitHub Release is marked as a prerelease and never as the latest release, even on the default branch.
+- The changelog gets a release heading for the prerelease, such as `## [1.2.0-rc.1] - 2026-11-11`, and the `[Unreleased]` or `Next` section continues after it.
+- [GitHub release notes](changelogs.md#github-release-notes) start from the highest stable tag, so the notes of `1.2.0-rc.2` and of the final `1.2.0` also list the changes of `1.2.0-rc.1`.
+- With `next-version = "patch"`, the next development version is the next prerelease: `1.2.0-rc.1` becomes `1.2.0-rc.2`, and a prerelease that doesn't end in a number gains one, so `1.2.0-beta` becomes `1.2.0-beta.1`.
+
+To release the final version, set the manifest version to `1.2.0`, refresh `Cargo.lock`, and release as usual; or pass `1.2.0` as the explicit version. Semantic workflows release only stable versions and reject a prerelease manifest version or override. Build metadata, such as `1.2.0+build.1`, is rejected in every workflow.
 
 ### Repository Discovery
 

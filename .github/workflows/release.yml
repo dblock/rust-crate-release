@@ -78,7 +78,7 @@ on:
         required: true
         type: string
       version:
-        description: Optional explicit stable crate version
+        description: Optional explicit crate version, such as 1.2.0 or the prerelease 1.2.0-rc.1
         required: false
         default: ''
         type: string

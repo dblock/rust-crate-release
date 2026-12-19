@@ -88,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional explicit stable version
+        description: Optional explicit version
         required: false
         default: ''
         type: string
@@ -130,7 +130,7 @@ The equivalent GitHub CLI command is:
 gh workflow run release.yml --repo acme/widget --ref main
 ```
 
-To explicitly select a higher stable version with the optional input above, use `-f version=0.2.0`. **Running the workflow publishes a real release**, not a dry run.
+To explicitly select a higher version with the optional input above, use `-f version=0.2.0`, or a [prerelease](cli.md#prerelease-versions) such as `-f version=0.2.0-rc.1`. **Running the workflow publishes a real release**, not a dry run.
 
 rcr publishes the version in `Cargo.toml`, not a version incremented beforehand. With `0.1.1` in the manifest, it publishes `0.1.1`, creates tag `v0.1.1` and a GitHub Release, then commits and pushes `0.1.2` for development. Check these results in the run summary, on crates.io, and in your repository. For a minor or major release, commit the intended manifest version and updated lockfile before dispatching.
 
