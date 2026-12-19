@@ -31,10 +31,8 @@ impl Release {
         {
             return Err(Error::invalid("release name must be a Cargo package name"));
         }
-        if !version.pre.is_empty() || !version.build.is_empty() {
-            return Err(Error::invalid(
-                "prerelease and build-metadata versions are unsupported",
-            ));
+        if !version.build.is_empty() {
+            return Err(Error::invalid("build-metadata versions are unsupported"));
         }
         if !matches!(source_commit.len(), 40 | 64)
             || !source_commit.bytes().all(|c| c.is_ascii_hexdigit())
@@ -97,6 +95,10 @@ impl Release {
     pub fn tag(&self) -> &str {
         &self.tag
     }
+    /// A SemVer prerelease such as `1.2.0-rc.1`, which is never the latest release.
+    pub fn is_prerelease(&self) -> bool {
+        !self.version.pre.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -107,7 +109,8 @@ mod tests {
     fn invalid_identity_fails_before_any_operation() {
         for (name, version, source, date) in [
             ("../crate", "1.0.0", "a".repeat(40), "2026/11/12"),
-            ("crate", "1.0.0-alpha", "a".repeat(40), "2026/11/12"),
+            ("crate", "1.0.0+build.1", "a".repeat(40), "2026/11/12"),
+            ("crate", "1.0.0-rc.1+build.1", "a".repeat(40), "2026/11/12"),
             ("crate", "1.0.0", "HEAD".into(), "2026/11/12"),
             ("crate", "1.0.0", "a".repeat(40), "2026-11-12"),
             ("crate", "1.0.0", "a".repeat(40), "2026/02/29"),
@@ -135,5 +138,15 @@ mod tests {
             )
             .is_ok()
         );
+        let prerelease = Release::new(
+            "crate",
+            Version::parse("1.0.0-rc.1").unwrap(),
+            Version::parse("1.0.0-rc.1").unwrap(),
+            "a".repeat(40),
+            "2028/02/29",
+        )
+        .unwrap();
+        assert!(prerelease.is_prerelease());
+        assert_eq!(prerelease.tag(), "v1.0.0-rc.1");
     }
 }

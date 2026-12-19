@@ -375,7 +375,11 @@ impl Default for SemanticVersionSelector {
 
 impl SemanticVersionSelector {
     pub fn new(first_version: Version) -> Result<Self> {
-        validate_stable(&first_version)?;
+        if !first_version.pre.is_empty() || !first_version.build.is_empty() {
+            return Err(Error::invalid(
+                "The first semantic version must be a stable version.",
+            ));
+        }
         Ok(Self { first_version })
     }
 }
@@ -383,7 +387,7 @@ impl SemanticVersionSelector {
 impl SemanticVersionPolicy for SemanticVersionSelector {
     fn select(&self, selection: SemanticSelection<'_>) -> Result<Option<Version>> {
         if let Some(previous) = selection.last_release {
-            validate_stable(previous)?;
+            stable_baseline(previous)?;
         }
         let selected = if let Some(explicit) = selection.explicit_version {
             validate_stable(explicit)?;
@@ -777,10 +781,19 @@ fn validate_commits(commits: &[SemanticCommit]) -> Result<()> {
     Ok(())
 }
 
+fn stable_baseline(version: &Version) -> Result<()> {
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return Err(Error::invalid(
+            "Semantic baseline must be a stable version.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_history(history: &SemanticHistoryData) -> Result<()> {
     validate_commits(&history.commits)?;
     if let Some(previous) = &history.last_release {
-        validate_stable(&previous.version)?;
+        stable_baseline(&previous.version)?;
         validate_sha(&previous.commit)?;
         if previous.tag != format!("v{}", previous.version) {
             return Err(Error::invalid(
@@ -1065,6 +1078,13 @@ mod tests {
             Some(v("0.1.0"))
         );
         assert!(SemanticVersionSelector::new(v("1.0.0-rc.1")).is_err());
+        let error = select(Some("2.3.8"), Some(ReleaseType::Patch), Some("3.0.0-rc.1"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("release a prerelease such as 1.2.0-rc.1 with the numeric workflow"),
+            "{error}"
+        );
     }
 
     #[test]

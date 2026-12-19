@@ -1152,3 +1152,57 @@ fn next_preparation_never_stages_unexpected_edits_from_an_earlier_phase() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn next_patch_version_after_a_prerelease_is_the_next_prerelease() -> Result {
+    let next = |version: &str| -> Result<Option<Version>> {
+        let version = Version::parse(version)?;
+        NextVersion::Patch.next(&Release::new(
+            "widget",
+            version.clone(),
+            version,
+            "a".repeat(40),
+            "2026/11/11",
+        )?)
+    };
+    for (released, expected) in [
+        ("1.2.0", "1.2.1"),
+        ("1.2.0-rc.1", "1.2.0-rc.2"),
+        ("1.2.0-rc.9", "1.2.0-rc.10"),
+        ("1.2.0-beta", "1.2.0-beta.1"),
+        ("1.2.0-1", "1.2.0-2"),
+        ("1.2.0-alpha.beta", "1.2.0-alpha.beta.1"),
+        ("1.2.0-rc.1.alpha", "1.2.0-rc.1.alpha.1"),
+    ] {
+        assert_eq!(
+            next(released)?,
+            Some(Version::parse(expected)?),
+            "{released}"
+        );
+    }
+    let overflow = format!("1.2.0-rc.{}", u64::MAX);
+    assert!(next(&overflow).is_err());
+    // An exact next version may be the final release or another prerelease, but must be greater.
+    let release = Release::new(
+        "widget",
+        Version::parse("1.2.0-rc.1")?,
+        Version::parse("1.2.0-rc.1")?,
+        "a".repeat(40),
+        "2026/11/11",
+    )?;
+    for exact in ["1.2.0", "1.2.0-rc.2"] {
+        let version = Version::parse(exact)?;
+        assert_eq!(
+            NextVersion::Exact(version.clone()).next(&release)?,
+            Some(version)
+        );
+    }
+    for invalid in ["1.2.0-rc.1", "1.2.0-beta", "1.2.0+build"] {
+        assert!(
+            NextVersion::Exact(Version::parse(invalid)?)
+                .next(&release)
+                .is_err()
+        );
+    }
+    Ok(())
+}

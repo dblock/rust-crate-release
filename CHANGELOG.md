@@ -13,6 +13,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#53](https://github.com/dblock/rust-crate-release/pull/53): Keep generated release notes in the annotated release tag, so a run on an existing tag reuses them instead of calling GitHub again - [@dblock](https://github.com/dblock).
 - [#54](https://github.com/dblock/rust-crate-release/pull/54): Keep versions in other files in step with `version-references` and `release-references` in `rcr.toml`: regular expressions with one capture group, updated on release and failing when nothing matches - [@dblock](https://github.com/dblock).
 - [#56](https://github.com/dblock/rust-crate-release/pull/56): Attest the build provenance of every published file before publication with `attestations: build-provenance` in the reusable workflow and the composite action, record the attestation in diagnostics, and check attestations with `rcr verify --attestations build-provenance` - [@dblock](https://github.com/dblock).
+- [#57](https://github.com/dblock/rust-crate-release/pull/57): Release SemVer prerelease versions such as `1.2.0-rc.1` with the numeric workflow, as a GitHub prerelease that is never the latest, with their own changelog heading and the next prerelease as the next development version - [@dblock](https://github.com/dblock).
 
 ### Changed
 

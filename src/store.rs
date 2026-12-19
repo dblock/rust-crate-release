@@ -178,7 +178,7 @@ impl ReleaseReceipt {
         }
         if let Some(next) = &self.next_version {
             let release = self.release.as_ref().unwrap();
-            if next <= &release.version || !next.pre.is_empty() || !next.build.is_empty() {
+            if next <= &release.version || !next.build.is_empty() {
                 return Err(Error::invalid(
                     "invalid next-development diagnostic version",
                 ));
