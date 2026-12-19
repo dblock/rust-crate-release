@@ -350,6 +350,8 @@ macro_rules! states {
             pub fn verification(&self) -> &Verification { &self.0.verification }
             pub fn development_commit(&self) -> Option<&str> { self.0.development_commit.as_deref() }
             pub fn next_version(&self) -> Option<&Version> { self.0.next.as_ref() }
+            /// Whether the checkout already holds the next development version of this existing release.
+            pub fn development(&self) -> bool { self.0.development }
         }
     )+};
 }

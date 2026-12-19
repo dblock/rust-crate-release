@@ -93,6 +93,7 @@ pub fn check(binary: &Path) -> Result {
             check_without_configuration(binary, None, None)
         }),
         ("Semantic Release", check_semantic),
+        ("Version References", check_version_references),
         ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
@@ -1756,6 +1757,84 @@ fn check_without_configuration(
             .output()?,
     )?;
     assert_eq!(verified["verification"]["status"], "verified");
+    Ok(())
+}
+
+fn check_version_references(binary: &Path) -> Result {
+    let fixture = project_without_configuration(None)?;
+    let root = fixture.root();
+    let commit = |root: &Path| -> Result {
+        for args in [
+            vec!["add", "--all"],
+            vec!["commit", "-m", "Configure references"],
+            vec!["push", "origin", "main"],
+        ] {
+            let output = Command::new("git").args(args).current_dir(root).output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    };
+    fs::write(
+        root.join("rcr.toml"),
+        "[[version-references]]\nfile = \"src/version.txt\"\npattern = \"^version: (.+)$\"\n\n[[release-references]]\nfile = \"README.md\"\npattern = 'release-fixture = \"([^\"]+)\"'\n",
+    )?;
+    fs::write(root.join("src/version.txt"), "version: 0.1.0\n")?;
+    fs::write(root.join("README.md"), "release-fixture = \"0.0.1\"\n")?;
+    commit(root)?;
+    let registry = fixture.temporary_directory().join("registry");
+    let completed = success(
+        process(binary, root)
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("release")
+            .output()?,
+    )?;
+    assert_eq!(completed["next_version"], "0.1.1");
+    let show = |reference: &str| -> Result<String> {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(["show", reference])
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert_eq!(show("v0.1.0:src/version.txt")?, "version: 0.1.0\n");
+    assert_eq!(show("v0.1.0:README.md")?, "release-fixture = \"0.1.0\"\n");
+    assert_eq!(show("origin/main:src/version.txt")?, "version: 0.1.1\n");
+    assert_eq!(
+        show("origin/main:README.md")?,
+        "release-fixture = \"0.1.0\"\n"
+    );
+    // The next release starts from the development version and moves both kinds of references on.
+    let next = success(
+        process(binary, root)
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("release")
+            .output()?,
+    )?;
+    assert_eq!(next["version"], "0.1.1");
+    assert_eq!(show("v0.1.1:src/version.txt")?, "version: 0.1.1\n");
+    assert_eq!(show("v0.1.1:README.md")?, "release-fixture = \"0.1.1\"\n");
+    assert_eq!(show("origin/main:src/version.txt")?, "version: 0.1.2\n");
+    fs::write(root.join("README.md"), "No pinned version.\n")?;
+    commit(root)?;
+    let failed = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .arg("release")
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("the pattern for README.md does not match"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
     Ok(())
 }
 
