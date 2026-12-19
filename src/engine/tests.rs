@@ -251,6 +251,86 @@ fn disabled_changelog_preserves_existing_files_and_releases_without_any_path() -
 }
 
 #[test]
+fn generated_notes_live_in_the_annotated_tag_and_reruns_reuse_them() -> Result {
+    use crate::changelog::NoChangelog;
+
+    const NOTES: &str = "- Notes from pull requests.\n\nWith a second paragraph.";
+    struct Notes(AtomicUsize);
+    impl ReleaseNotes for Notes {
+        fn generate(&self, _: &str, _: &Version) -> Result<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NOTES.into())
+        }
+    }
+    let mut fixture = Fixture::new()?;
+    let notes = Arc::new(Notes(AtomicUsize::new(0)));
+    fixture.engine = fixture.engine.release_notes(notes.clone());
+    fixture.engine.components.changelog = Arc::new(NoChangelog);
+    let prepared = fixture.engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(notes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.git.tag_message("v0.1.0")?,
+        Some(format!("Release 0.1.0.\n\n{NOTES}\n"))
+    );
+    // A release that pushed its commit and tag, then stopped, runs again from the tagged commit.
+    let root = fixture.project.root();
+    command::run(
+        root,
+        "git",
+        &["push", "origin", "master", "refs/tags/v0.1.0"],
+    )?;
+    let rerun = fixture.engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(notes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(rerun.captured().release_notes.as_deref(), Some(NOTES));
+    assert_eq!(rerun.commit(), prepared.commit());
+    let mut different = rerun.captured().clone();
+    different.release_notes = Some("- Other notes.".into());
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest {
+            captured: Some(different),
+            ..ReleaseRequest::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("captured release notes differ from the notes kept in release tag v0.1.0"),
+        "{error}"
+    );
+    // A lightweight tag from an earlier version keeps no notes, so they are generated again.
+    command::run(root, "git", &["tag", "--force", "v0.1.0", "HEAD"])?;
+    for entry in fs::read_dir(fixture.store.directory())? {
+        fs::remove_file(entry?.path())?;
+    }
+    fixture.engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(notes.0.load(Ordering::SeqCst), 2);
+    command::run(
+        root,
+        "git",
+        &[
+            "tag",
+            "--force",
+            "--annotate",
+            "--message",
+            "Other.",
+            "v0.1.0",
+            "HEAD",
+        ],
+    )?;
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("annotated release tag v0.1.0 keeps no generated release notes"),
+        "{error}"
+    );
+    assert_eq!(notes.0.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[test]
 fn automatic_default_releases_existing_changelog_and_reconciles_development() -> Result {
     let fixture = Fixture::new()?;
     let engine = ReleaseWorkflow::new(

@@ -10,6 +10,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#50](https://github.com/dblock/rust-crate-release/pull/50): Check release prerequisites in every Actions run, including dry runs, before any edit: exchange and revoke a crates.io trusted publishing token, `git push --dry-run` to the release branch, and read the rulesets that would reject the release branch or tag - [@dblock](https://github.com/dblock).
 - [#51](https://github.com/dblock/rust-crate-release/pull/51): Check that every file in the crate archive matches Git at the release commit before publication, and allow files that a build generates or downloads with `generated-files` in `rcr.toml` - [@dblock](https://github.com/dblock).
 - [#52](https://github.com/dblock/rust-crate-release/pull/52): Check that the checkout is clean after `setup-command` and in the release prerequisites, and name the `.gitignore` lines to add for untracked setup output - [@dblock](https://github.com/dblock).
+- [#53](https://github.com/dblock/rust-crate-release/pull/53): Keep generated release notes in the annotated release tag, so a run on an existing tag reuses them instead of calling GitHub again - [@dblock](https://github.com/dblock).
 
 ## [0.3.0] - 2026-12-18
 

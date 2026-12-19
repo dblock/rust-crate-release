@@ -1384,6 +1384,15 @@ fn check_pull_request_notes(binary: &Path) -> Result {
     let hosted: Value = serde_json::from_slice(&fs::read(host.join("v0.1.0/release.json"))?)?;
     let notes = hosted["notes"].as_str().unwrap();
     assert_eq!(notes, expected_notes);
+    let tag = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "tag", "refs/tags/v0.1.0"])
+        .output()?;
+    assert!(tag.status.success());
+    assert!(
+        String::from_utf8(tag.stdout)?
+            .ends_with(&format!("\n\nRelease 0.1.0.\n\n{expected_notes}\n"))
+    );
     assert!(!root.join("CHANGELOG.md").exists());
     assert_eq!(
         completed["captured"]["release_notes"],
