@@ -849,6 +849,32 @@ impl Step<ReleaseRequest> for CaptureStep {
     }
 }
 
+/// The annotated tag message that keeps generated notes: a `Release X.Y.Z.` subject, an empty line, and the notes.
+fn tag_message(release: &Release, notes: &str) -> String {
+    format!("Release {}.\n\n{notes}\n", release.version())
+}
+
+/// Generated notes kept in an existing release tag by `tag_message`.
+///
+/// A lightweight tag, such as one from an earlier version or a repository provider without messages,
+/// keeps nothing, so its notes are generated again; an annotated tag without notes is a conflict.
+fn retained_notes(repository: &dyn ReleaseRepository, release: &Release) -> Result<Option<String>> {
+    let Some(message) = repository.tag_message(release.tag())? else {
+        return Ok(None);
+    };
+    let notes = message
+        .strip_prefix(&format!("Release {}.\n\n", release.version()))
+        .map(|notes| notes.strip_suffix('\n').unwrap_or(notes))
+        .unwrap_or_default();
+    if notes.trim().is_empty() {
+        return Err(Error::invalid(format!(
+            "annotated release tag {} keeps no generated release notes; pass the run's source inputs with --inputs, or release it with the changelog-format it was prepared with",
+            release.tag()
+        )));
+    }
+    Ok(Some(notes.into()))
+}
+
 #[derive(Clone)]
 pub struct AnalyzeStep(pub Arc<ReleaseComponents>);
 
@@ -934,11 +960,26 @@ impl Step<Captured> for AnalyzeStep {
                 "remote changed concurrently before preparation",
             ));
         }
-        if let Some(provider) = &components.release_notes
-            && capture.inputs.release_notes.is_none()
-        {
-            capture.inputs.release_notes =
-                Some(provider.generate(&capture.inputs.source_commit, release.version())?);
+        if let Some(provider) = &components.release_notes {
+            // A run on an existing annotated tag reuses the notes it keeps, which generation could no longer reproduce.
+            let retained = match &existing {
+                Some(_) => retained_notes(components.repository.as_ref(), &release)?,
+                None => None,
+            };
+            match (&capture.inputs.release_notes, retained) {
+                (Some(captured), Some(retained)) if *captured != retained => {
+                    return Err(Error::invalid(format!(
+                        "captured release notes differ from the notes kept in release tag {}",
+                        release.tag()
+                    )));
+                }
+                (Some(_), _) => {}
+                (None, Some(retained)) => capture.inputs.release_notes = Some(retained),
+                (None, None) => {
+                    capture.inputs.release_notes =
+                        Some(provider.generate(&capture.inputs.source_commit, release.version())?);
+                }
+            }
         }
         let data = RunData {
             capture,
@@ -1244,9 +1285,16 @@ impl Step<Committed> for BuildStep {
         self.tag_hooks.before(&state, execution, "tag")?;
         components.repository.assert_clean()?;
         let data = &state.0;
-        components
-            .repository
-            .ensure_tag(data.release.tag(), data.release_commit()?)?;
+        match &data.capture.inputs.release_notes {
+            Some(notes) => components.repository.ensure_tag_with_message(
+                data.release.tag(),
+                data.release_commit()?,
+                &tag_message(&data.release, notes),
+            )?,
+            None => components
+                .repository
+                .ensure_tag(data.release.tag(), data.release_commit()?)?,
+        }
         self.tag_hooks.after(&state, execution, "tag")?;
         components.repository.assert_clean()?;
         if components.repository.inspect()?.head != head {

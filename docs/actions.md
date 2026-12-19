@@ -231,7 +231,7 @@ Names are immutable within a run/attempt; conflicts fail rather than overwrite r
 
 ## Customize Release Phases
 
-The reusable workflow accepts `toolchain` (default `1.99.1`, which is the minimum), `git-user-name`, and `git-user-email`. These select the project/tool runtime and release commit identity without editing the shared workflow. It also accepts `runs-on`, `container`, and `system-setup-command`, described below. A composite-action caller configures its own Git identity.
+The reusable workflow accepts `toolchain` (default `1.99.1`, which is the minimum), `git-user-name`, and `git-user-email`. These select the project/tool runtime and the identity of release commits and tags without editing the shared workflow. It also accepts `runs-on`, `container`, and `system-setup-command`, described below. A composite-action caller configures its own Git identity.
 
 Both entry points accept an optional `setup-command` as JSON argv. For a project-owned Rust setup task, add this beside `tool-ref` in the reusable-workflow caller:
 
