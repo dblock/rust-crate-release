@@ -1,6 +1,7 @@
 #![doc = include_str!("../docs/releases.md")]
 
 use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog, NoChangelog};
+use crate::channel::PrereleaseChannel;
 use crate::command;
 use crate::execution::{ExecutionContext, ExecutionProvider, LocalExecutionProvider, StepOutcome};
 use crate::git::{ReleaseRepository, RepositoryState};
@@ -365,6 +366,9 @@ pub struct CapturedInputs {
     pub semantic: Option<SemanticDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<String>,
+    /// The prerelease channel build version, such as `0.2.0-next.14`, selected once before edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_version: Option<Version>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -455,6 +459,8 @@ pub struct ReleaseComponents {
     pub semantic: Option<Arc<SemanticRelease>>,
     pub history: Option<Arc<dyn SemanticHistory>>,
     pub release_notes: Option<Arc<dyn ReleaseNotes>>,
+    /// Releases an automatic channel build that pushes only its tag; see `ReleaseWorkflow::prerelease_channel`.
+    pub channel: Option<PrereleaseChannel>,
 }
 
 #[derive(Clone, Default)]
@@ -526,6 +532,7 @@ impl ReleaseWorkflow {
                 semantic: None,
                 history: None,
                 release_notes: None,
+                channel: None,
             },
             hooks: ReleaseHooks::default(),
             observers: Vec::new(),
@@ -545,6 +552,17 @@ impl ReleaseWorkflow {
     pub fn release_notes(mut self, provider: Arc<dyn ReleaseNotes>) -> Self {
         self.components.release_notes = Some(provider);
         self.components.changelog = Arc::new(NoChangelog);
+        self
+    }
+
+    /// Releases a build of the manifest version on `channel`, such as `0.2.0-next.14`, instead of the manifest version.
+    ///
+    /// The build commit holds only the version change on top of the source commit and is never pushed to a branch:
+    /// only its tag is. The changelog is untouched and no next development version is prepared.
+    pub fn prerelease_channel(mut self, channel: PrereleaseChannel) -> Self {
+        self.components.channel = Some(channel);
+        self.components.changelog = Arc::new(NoChangelog);
+        self.components.next_version = Arc::new(NextVersion::Disabled);
         self
     }
 
@@ -889,7 +907,17 @@ impl Step<ReleaseRequest> for CaptureStep {
             }
             inputs
         } else {
-            if repository.head != repository.remote_head {
+            // A channel build may release a tested commit that the branch has since moved past.
+            if components.channel.is_some() {
+                if !components
+                    .repository
+                    .contains(&repository.head, &repository.remote_head)?
+                {
+                    return Err(Error::invalid(
+                        "a channel build's source commit must be on the remote release branch",
+                    ));
+                }
+            } else if repository.head != repository.remote_head {
                 return Err(Error::invalid(
                     "release checkout must match its remote before preparation",
                 ));
@@ -898,12 +926,18 @@ impl Step<ReleaseRequest> for CaptureStep {
                 name: package.name,
                 manifest_version: package.version.clone(),
                 source_commit: repository.head.clone(),
-                remote_source: repository.remote_head.clone(),
+                // A channel build pushes no branch, so its source is the remote state it depends on.
+                remote_source: if components.channel.is_some() {
+                    repository.head.clone()
+                } else {
+                    repository.remote_head.clone()
+                },
                 source_date_epoch: repository.timestamp,
                 date: components.clock.date()?,
                 version_override: request.version,
                 semantic: None,
                 release_notes: None,
+                channel_version: None,
             }
         };
         let archive = request.archive.filter(|path| !path.as_os_str().is_empty());
@@ -914,6 +948,43 @@ impl Step<ReleaseRequest> for CaptureStep {
             archive,
         })
     }
+}
+
+/// Selects the channel build version once, before edits, and keeps it in the source inputs.
+fn channel_version(
+    components: &ReleaseComponents,
+    channel: &PrereleaseChannel,
+    inputs: &mut CapturedInputs,
+) -> Result<Version> {
+    let base = &inputs.manifest_version;
+    let version = if let Some(version) = &inputs.channel_version {
+        channel.check(base, version)?;
+        version.clone()
+    } else {
+        let stable = format!("v{base}");
+        if components.repository.remote_tag(&stable)?.is_some() {
+            return Err(Error::invalid(format!(
+                "{stable} is already released; set the manifest version to the next release before building on the {} channel",
+                channel.name()
+            )));
+        }
+        let builds = components
+            .repository
+            .channel_builds(&channel.tag_prefix(base))?;
+        channel
+            .select(base, &builds, &inputs.source_commit)?
+            .version
+    };
+    if let Some(explicit) = &inputs.version_override
+        && *explicit != version
+    {
+        return Err(Error::invalid(format!(
+            "the explicit version {explicit} is not the next build on the {} channel, {version}; leave the version empty or pass {version}",
+            channel.name()
+        )));
+    }
+    inputs.channel_version = Some(version.clone());
+    Ok(version)
 }
 
 /// The annotated tag message that keeps generated notes: a `Release X.Y.Z.` subject, an empty line, and the notes.
@@ -962,6 +1033,19 @@ impl Step<Captured> for AnalyzeStep {
                 "captured release notes require a release notes provider",
             ));
         }
+        if components.channel.is_some() && components.semantic.is_some() {
+            return Err(Error::invalid(
+                "prerelease channels need the numeric workflow",
+            ));
+        }
+        if components.channel.is_some() && components.changelog.enabled() {
+            return Err(Error::invalid("a channel build never edits the changelog"));
+        }
+        if components.channel.is_none() && capture.inputs.channel_version.is_some() {
+            return Err(Error::invalid(
+                "captured source inputs of a channel build need its prerelease channel",
+            ));
+        }
         let version = if let Some(semantic) = &components.semantic {
             let decision = if let Some(decision) = &capture.inputs.semantic {
                 decision.clone()
@@ -993,11 +1077,14 @@ impl Step<Captured> for AnalyzeStep {
                     "semantic inputs cannot be used with a numeric workflow",
                 ));
             }
-            capture
-                .inputs
-                .version_override
-                .clone()
-                .unwrap_or_else(|| capture.inputs.manifest_version.clone())
+            match &components.channel {
+                Some(channel) => channel_version(components, channel, &mut capture.inputs)?,
+                None => capture
+                    .inputs
+                    .version_override
+                    .clone()
+                    .unwrap_or_else(|| capture.inputs.manifest_version.clone()),
+            }
         };
         let release = Release::new(
             &capture.inputs.name,
@@ -1007,21 +1094,34 @@ impl Step<Captured> for AnalyzeStep {
             &capture.inputs.date,
         )?;
         let next = components.next_version.next(&release)?;
+        if components.channel.is_some() && next.is_some() {
+            return Err(Error::invalid(
+                "a channel build prepares no next development version",
+            ));
+        }
         let existing = components.repository.local_tag(release.tag())?;
         if components
             .repository
             .remote_tag(release.tag())?
             .is_some_and(|remote| Some(remote) != existing)
         {
+            if components.channel.is_some() {
+                return Err(crate::git::taken_channel_tag(release.tag()));
+            }
             return Err(Error::invalid(
                 "remote release tag conflicts with local release identity",
             ));
         }
+        // A channel build commit is never on the branch, so only its source must stay there.
+        let contained = if components.channel.is_some() {
+            &capture.inputs.source_commit
+        } else {
+            existing.as_deref().unwrap_or(&capture.repository.head)
+        };
         if capture.repository.remote_head != capture.inputs.remote_source
-            && !components.repository.contains(
-                existing.as_deref().unwrap_or(&capture.repository.head),
-                &capture.repository.remote_head,
-            )?
+            && !components
+                .repository
+                .contains(contained, &capture.repository.remote_head)?
         {
             return Err(Error::invalid(
                 "remote changed concurrently before preparation",
@@ -1087,7 +1187,9 @@ impl Step<Analyzed> for EditStep {
                     "working manifest conflicts with release inputs",
                 ));
             }
+            // A channel build of 0.2.0, such as 0.2.0-next.1, precedes 0.2.0 by design.
             if components.semantic.is_none()
+                && components.channel.is_none()
                 && data.release.version() < &data.capture.inputs.manifest_version
             {
                 return Err(Error::invalid(
@@ -1186,13 +1288,25 @@ impl Step<Analyzed> for PrepareStep {
         }
         data.tree = Some(components.repository.stage_changes()?);
         let existing = components.repository.local_tag(data.release.tag())?;
-        if let Some(commit) = existing
-            && (data.tree.as_deref() != Some(&data.capture.repository.tree)
-                || (!data.development && commit != data.capture.repository.head)
-                || !components
-                    .repository
-                    .contains(&commit, &data.capture.repository.head)?)
-        {
+        let head = &data.capture.repository.head;
+        let conflict = match &existing {
+            None => false,
+            // An existing channel build is either checked out already, or a child of this source that
+            // the commit step adopts after checking its tree.
+            Some(commit) if components.channel.is_some() => {
+                if commit == head {
+                    data.tree.as_deref() != Some(&data.capture.repository.tree)
+                } else {
+                    !components.repository.contains(head, commit)?
+                }
+            }
+            Some(commit) => {
+                data.tree.as_deref() != Some(&data.capture.repository.tree)
+                    || (!data.development && commit != head)
+                    || !components.repository.contains(commit, head)?
+            }
+        };
+        if conflict {
             return Err(Error::invalid(
                 "prepared source conflicts with immutable release tag",
             ));
@@ -1250,6 +1364,13 @@ impl Step<Validated> for CommitStep {
             .assert_prepared(data.tree.as_deref().unwrap())?;
         data.commit = Some(
             if let Some(existing) = components.repository.local_tag(data.release.tag())? {
+                // A rerun on a fresh checkout reconciles the channel build commit that the tag keeps.
+                if components.channel.is_some() && components.repository.inspect()?.head != existing
+                {
+                    components
+                        .repository
+                        .adopt(&existing, data.tree.as_deref().unwrap())?;
+                }
                 existing
             } else {
                 components.repository.commit(
@@ -1485,10 +1606,13 @@ impl Step<Preserved> for PublishStep {
             return Err(Error::invalid("release tag changed before publication"));
         }
         let remote = components.repository.inspect()?.remote_head;
+        let contained = if components.channel.is_some() {
+            &data.capture.inputs.source_commit
+        } else {
+            data.release_commit()?
+        };
         if remote != data.capture.inputs.remote_source
-            && !components
-                .repository
-                .contains(data.release_commit()?, &remote)?
+            && !components.repository.contains(contained, &remote)?
         {
             return Err(Error::invalid(
                 "remote changed concurrently before publication",
@@ -1580,11 +1704,25 @@ operation!(
     Push,
     [],
     |components, data, _execution| {
-        components.repository.push_release(
-            data.release_commit()?,
-            data.release.tag(),
-            &data.capture.inputs.remote_source,
-        )?;
+        if let Some(channel) = &components.channel {
+            // A release of the base may have been pushed since analysis, by a run in another group.
+            let stable = format!("v{}", data.capture.inputs.manifest_version);
+            if components.repository.remote_tag(&stable)?.is_some() {
+                return Err(Error::invalid(format!(
+                    "{stable} was released while this {} build ran; nothing was pushed",
+                    channel.name()
+                )));
+            }
+            components
+                .repository
+                .push_tag(data.release_commit()?, data.release.tag())?;
+        } else {
+            components.repository.push_release(
+                data.release_commit()?,
+                data.release.tag(),
+                &data.capture.inputs.remote_source,
+            )?;
+        }
     }
 );
 

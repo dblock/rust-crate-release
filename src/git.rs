@@ -46,6 +46,35 @@ pub trait ReleaseRepository: Send + Sync {
     fn push_release(&self, commit: &str, tag: &str, expected_remote: &str) -> Result;
     fn push_development(&self, commit: &str, expected_remote: &str) -> Result;
     fn artifact_directory(&self) -> Result<PathBuf>;
+    /// Every remote tag starting with `prefix`, such as `v0.2.0-next.`, with its commit and that commit's parent.
+    ///
+    /// The default supports no prerelease channels.
+    fn channel_builds(&self, prefix: &str) -> Result<Vec<crate::channel::ChannelBuild>> {
+        let _ = prefix;
+        Err(unsupported_channels())
+    }
+    /// Moves the checked-out branch to an existing channel build `commit` of HEAD whose tree is `tree`,
+    /// so a rerun reconciles the build commit instead of creating another.
+    fn adopt(&self, commit: &str, tree: &str) -> Result {
+        let _ = (commit, tree);
+        Err(unsupported_channels())
+    }
+    /// Pushes only the release tag at `commit`, never a branch; an existing remote tag at another commit fails.
+    fn push_tag(&self, commit: &str, tag: &str) -> Result {
+        let _ = (commit, tag);
+        Err(unsupported_channels())
+    }
+}
+
+fn unsupported_channels() -> Error {
+    Error::invalid("this repository provider does not support prerelease channels")
+}
+
+/// The error for a channel build tag that another run created first.
+pub(crate) fn taken_channel_tag(tag: &str) -> Error {
+    Error::invalid(format!(
+        "prerelease tag {tag} already exists for another build; another run created it meanwhile, so run channel builds one at a time with a concurrency group and try again"
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +291,28 @@ impl Git {
         Err(Error::invalid(format!(
             "the release cannot push to {}; grant contents: write:\n{}",
             self.branch,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )))
+    }
+
+    /// Asks the remote to accept a new channel build `tag` at HEAD without sending objects or changing refs.
+    pub fn check_tag_push(&self, tag: &str) -> Result<String> {
+        self.check_tag(tag)?;
+        let output = std::process::Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["push", "--dry-run", "--porcelain", &self.remote])
+            .arg(format!("HEAD:refs/tags/{tag}"))
+            .output()?;
+        if output.status.success() {
+            return Ok(format!("Verified push access to tag {tag}"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.lines().any(|line| line.starts_with('!')) {
+            return Err(taken_channel_tag(tag));
+        }
+        Err(Error::invalid(format!(
+            "the release cannot push tag {tag}; grant contents: write:\n{}",
             String::from_utf8_lossy(&output.stderr).trim_end()
         )))
     }
@@ -699,6 +750,106 @@ impl ReleaseRepository for Git {
         }
         if !self.remote_contains(commit, &self.remote_head()?)? {
             return Err(Error::invalid("next development ref could not be verified"));
+        }
+        Ok(())
+    }
+
+    fn channel_builds(&self, prefix: &str) -> Result<Vec<crate::channel::ChannelBuild>> {
+        let pattern = format!("refs/tags/{prefix}*");
+        let output = self.git(&["ls-remote", "--tags", &self.remote, &pattern])?;
+        let mut builds =
+            std::collections::BTreeMap::<String, (Option<String>, Option<String>)>::new();
+        for line in output.lines() {
+            let (sha, reference) = line
+                .split_once('\t')
+                .ok_or_else(|| Error::invalid("malformed remote tag"))?;
+            Self::object_id(sha)?;
+            let (name, peeled) = match reference.strip_suffix("^{}") {
+                Some(name) => (name, true),
+                None => (reference, false),
+            };
+            // ls-remote patterns match the end of a ref, so skip tags such as `x/refs/tags/v1.0.0-next.1`.
+            let Some(tag) = name
+                .strip_prefix("refs/tags/")
+                .filter(|tag| tag.starts_with(prefix))
+            else {
+                continue;
+            };
+            let entry = builds.entry(tag.into()).or_default();
+            let slot = if peeled { &mut entry.1 } else { &mut entry.0 };
+            if slot.replace(sha.into()).is_some() {
+                return Err(Error::invalid("duplicate remote tag"));
+            }
+        }
+        let tags: Vec<(String, String)> = builds
+            .into_iter()
+            .map(|(tag, (direct, peeled))| (tag, peeled.or(direct).unwrap_or_default()))
+            .collect();
+        // Fetch the tags this checkout lacks, so each build commit and its parent are local.
+        let missing: Vec<String> = tags
+            .iter()
+            .filter(|(tag, commit)| self.local_tag(tag).ok().flatten().as_ref() != Some(commit))
+            .map(|(tag, _)| format!("refs/tags/{tag}:refs/tags/{tag}"))
+            .collect();
+        if !missing.is_empty() {
+            let mut args = vec!["fetch", "--no-tags", "--quiet", self.remote.as_str()];
+            args.extend(missing.iter().map(String::as_str));
+            self.git(&args)?;
+        }
+        tags.into_iter()
+            .map(|(tag, commit)| {
+                let parents = self.git(&["rev-list", "--no-walk", "--parents", &commit])?;
+                let parents: Vec<_> = parents.split_whitespace().skip(1).collect();
+                Ok(crate::channel::ChannelBuild {
+                    parent: match parents.as_slice() {
+                        [parent] => Some((*parent).into()),
+                        _ => None,
+                    },
+                    tag,
+                    commit,
+                })
+            })
+            .collect()
+    }
+
+    fn adopt(&self, commit: &str, tree: &str) -> Result {
+        Self::object_id(commit)?;
+        self.assert_prepared(tree)?;
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        let parents = self.git(&["rev-list", "--no-walk", "--parents", commit])?;
+        if parents.split_whitespace().skip(1).collect::<Vec<_>>() != [head.as_str()]
+            || self.git(&["rev-parse", &format!("{commit}^{{tree}}")])? != tree
+        {
+            return Err(Error::invalid(
+                "the existing channel build commit is not this source with the prepared changes",
+            ));
+        }
+        self.git(&["update-ref", "HEAD", commit, &head])?;
+        self.assert_clean()
+    }
+
+    fn push_tag(&self, commit: &str, tag: &str) -> Result {
+        Self::object_id(commit)?;
+        if self.local_tag(tag)?.as_deref() != Some(commit) {
+            return Err(Error::invalid(
+                "release push requires the matching local tag",
+            ));
+        }
+        match self.remote_tag(tag)? {
+            Some(remote) if remote == commit => return Ok(()),
+            Some(_) => return Err(taken_channel_tag(tag)),
+            None => {}
+        }
+        let spec = format!("refs/tags/{tag}:refs/tags/{tag}");
+        if let Err(error) = self.git(&["push", &self.remote, &spec]) {
+            // A tag that another run pushed after the check above rejects this push.
+            return Err(match self.remote_tag(tag)? {
+                Some(remote) if remote != commit => taken_channel_tag(tag),
+                _ => error,
+            });
+        }
+        if self.remote_tag(tag)?.as_deref() != Some(commit) {
+            return Err(Error::invalid("remote release tag could not be verified"));
         }
         Ok(())
     }

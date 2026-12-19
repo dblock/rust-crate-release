@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod changelog;
+pub mod channel;
 pub mod cli;
 pub mod command;
 pub mod download;

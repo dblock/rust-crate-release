@@ -78,7 +78,7 @@ on:
         required: true
         type: string
       version:
-        description: Optional explicit crate version, such as 1.2.0 or the prerelease 1.2.0-rc.1
+        description: Optional explicit crate version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next
         required: false
         default: ''
         type: string
@@ -113,14 +113,22 @@ on:
 # No permissions block: the job uses exactly what the caller grants, so `attestations` can add
 # `attestations: write` without breaking callers that leave it off.
 
+# Channel builds from workflow_run queue separately, so a pending one never replaces a pending release.
 concurrency:
-  group: rcr-${{ github.repository }}-${{ github.ref }}
+  group: rcr-${{ github.repository }}-${{ github.ref }}${{ github.event_name == 'workflow_run' && '-workflow-run' || '' }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Release Crate
-    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')
+    # A channel build checks out the tested commit, so only a successful push run of this repository qualifies,
+    # before any step reads that checkout. rcr checks the event again, with the release branches.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/'))
+      || (github.event_name == 'workflow_run' && inputs.version != ''
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ inputs.runs-on }}
     container: ${{ inputs.container }}
     environment: release
@@ -159,6 +167,8 @@ jobs:
       - name: Check Out Consumer
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A channel build from workflow_run releases the commit that the triggering run tested.
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
           fetch-depth: 0
           path: consumer
       - name: Check Out Release Tool

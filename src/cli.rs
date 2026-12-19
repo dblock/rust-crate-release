@@ -4,6 +4,7 @@ use crate::changelog::{
     AutomaticChangelog, ChangelogTemplate, GeneratedChangelog, IntrideaChangelog, KeepAChangelog,
     NoChangelog,
 };
+use crate::channel::{CommitNotes, PrereleaseChannel};
 use crate::download::{Download, DownloadEntry, Fetch, GitHubFetch, Source, Web};
 use crate::engine::{
     Analyzed, Captured, CapturedInputs, CommandValidator, Edited, Hosted, NextEdited, NextVersion,
@@ -83,12 +84,69 @@ pub enum Command {
         #[arg(long, value_delimiter = ',')]
         attestations: Vec<crate::actions::Attestation>,
     },
+    /// Print the version of the next build on a channel declared in rcr.toml, such as 0.2.0-next.14.
+    ///
+    /// Pass the channel name, or a build version to check that it is still the next build.
+    Channel { version: VersionRequest },
+    /// Write the next channel build version into the manifest, Cargo.lock, and version references,
+    /// so a job can build release files for it.
+    SetVersion { version: VersionRequest },
 }
 
-#[derive(Clone, Debug, Args)]
+/// What `--release-version` and the Actions `version` input select: an exact version, or a declared channel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VersionRequest {
+    /// An exact version, such as `1.2.0`, the prerelease `1.2.0-rc.1`, or the channel build `1.2.0-next.4`.
+    Version(Version),
+    /// The next build on a channel declared in rcr.toml, such as `next`.
+    Channel(String),
+}
+
+impl std::str::FromStr for VersionRequest {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        if let Ok(version) = Version::parse(value) {
+            return Ok(Self::Version(version));
+        }
+        if PrereleaseChannel::new(value).is_ok() {
+            return Ok(Self::Channel(value.into()));
+        }
+        Err(Error::invalid(format!(
+            "the version input must be a SemVer version such as 1.2.3, or the name of a channel declared in rcr.toml, such as next, not {value:?}"
+        )))
+    }
+}
+
+impl std::fmt::Display for VersionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(version) => version.fmt(formatter),
+            Self::Channel(name) => formatter.write_str(name),
+        }
+    }
+}
+
+/// One `[channels.<name>]` table of rcr.toml.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ChannelConfig {
+    /// Where builds go; GitHub prereleases by default.
+    pub publication: Vec<Publication>,
+}
+
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self {
+            publication: vec![Publication::Github],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Args)]
 pub struct ReleaseArgs {
+    /// An exact version, or the name of a channel declared in rcr.toml.
     #[arg(long)]
-    pub release_version: Option<Version>,
+    pub release_version: Option<VersionRequest>,
     #[arg(long, value_parser = parse_archive)]
     pub archive: Option<PathBuf>,
     /// Explicit immutable source inputs, not a workflow checkpoint.
@@ -222,6 +280,8 @@ pub struct Configuration {
     pub artifact_directory: Option<PathBuf>,
     pub verification_attempts: usize,
     pub verification_delay_seconds: u64,
+    /// Prerelease channels that `version = "<name>"` builds on, such as `[channels.next]`.
+    pub channels: std::collections::BTreeMap<String, ChannelConfig>,
 }
 
 impl Default for Configuration {
@@ -258,6 +318,7 @@ impl Default for Configuration {
             artifact_directory: None,
             verification_attempts: 6,
             verification_delay_seconds: 5,
+            channels: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -484,6 +545,20 @@ impl Configuration {
             return Err(Error::invalid(
                 "disabled changelogs and GitHub release notes do not accept handwritten templates",
             ));
+        }
+        for (name, channel) in &config.channels {
+            let channel_name = PrereleaseChannel::new(name)?;
+            if crate::channel::RESERVED.contains(&name.as_str()) {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} is a reserved version word; choose another name"
+                )));
+            }
+            config.check_channel(&channel_name)?;
+            if channel.publication != [Publication::Github] {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} supports only publication = [\"github\"]"
+                )));
+            }
         }
         config.verifier()?;
         SystemClock::new(&config.timezone)?;
@@ -796,6 +871,78 @@ impl PackagePublisher for CommandPublisher {
 }
 
 impl Configuration {
+    /// A declared channel by name; an undeclared name lists the declared ones.
+    pub(crate) fn declared_channel(&self, name: &str) -> Result<PrereleaseChannel> {
+        if self.channels.contains_key(name) {
+            return PrereleaseChannel::new(name);
+        }
+        let declared: Vec<_> = self.channels.keys().map(String::as_str).collect();
+        Err(Error::invalid(if declared.is_empty() {
+            format!(
+                "version {name:?} is not a SemVer version, and rcr.toml declares no channels; declare it with [channels.{name}]"
+            )
+        } else {
+            format!(
+                "version {name:?} is not a SemVer version or a declared channel; declared channels: {}",
+                declared.join(", ")
+            )
+        }))
+    }
+
+    /// The explicit version and channel that a version request selects.
+    ///
+    /// A channel name builds its next version; an exact version that is a build of a declared channel,
+    /// such as `0.2.0-next.14` with `[channels.next]`, is that channel's build; any other version is a release.
+    pub(crate) fn resolve(
+        &self,
+        request: Option<&VersionRequest>,
+    ) -> Result<(Option<Version>, Option<PrereleaseChannel>)> {
+        match request {
+            None => Ok((None, None)),
+            Some(VersionRequest::Channel(name)) => Ok((None, Some(self.declared_channel(name)?))),
+            Some(VersionRequest::Version(version)) => {
+                Ok((Some(version.clone()), self.channel_of(version).transpose()?))
+            }
+        }
+    }
+
+    /// The declared channel whose builds include `version`, such as `next` for `0.2.0-next.14`.
+    pub(crate) fn channel_of(&self, version: &Version) -> Option<Result<PrereleaseChannel>> {
+        self.channels.keys().find_map(|name| {
+            let channel = PrereleaseChannel::new(name).ok()?;
+            channel
+                .parse_tag(&format!("v{version}"))
+                .map(|_| Ok(channel))
+        })
+    }
+
+    fn check_channel(&self, channel: &PrereleaseChannel) -> Result {
+        if matches!(self.workflow, Mode::Semantic) {
+            return Err(Error::invalid(format!(
+                "the {} prerelease channel needs the numeric workflow",
+                channel.name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The package whose version a release sets, without the builds of a binary release.
+    fn version_package(&self, root: &Path) -> Result<Arc<dyn PackageProject>> {
+        let manifest = root.join(&self.manifest);
+        if self.github_only() {
+            return Ok(Arc::new(CargoPackage::for_github_release(root, manifest)?));
+        }
+        let package = CargoPackage::from_manifest(manifest)?;
+        if self.crates.is_empty() {
+            Ok(Arc::new(package))
+        } else {
+            Ok(Arc::new(crate::package::CrateSet::new(
+                package,
+                &self.crates,
+            )?))
+        }
+    }
+
     fn changelog_format(&self) -> ChangelogFormat {
         match self.changelog_format.unwrap_or(ChangelogFormat::Automatic) {
             ChangelogFormat::Automatic if matches!(self.workflow, Mode::Semantic) => {
@@ -949,6 +1096,9 @@ pub fn run(cli: Cli) -> Result<Value> {
                 | crate::actions::ActionCommand::Setup
                 | crate::actions::ActionCommand::Preflight
         }
+    ) || matches!(
+        cli.command,
+        Command::Channel { .. } | Command::SetVersion { .. }
     ) {
         return run_with(cli, &|_| Ok(()));
     }
@@ -1069,6 +1219,12 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
                 args.extend(["--attestations".into(), attestation.as_str().into()]);
             }
         }
+        Command::Channel { version } => {
+            args.extend(["channel".into(), version.to_string().into()]);
+        }
+        Command::SetVersion { version } => {
+            args.extend(["set-version".into(), version.to_string().into()]);
+        }
     }
     args
 }
@@ -1120,6 +1276,67 @@ fn downloader(
         releases,
         web: Web::new()?,
     })))
+}
+
+/// Selects the next channel build without releasing it, and optionally applies its version to the checkout.
+pub(crate) fn channel_command(
+    root: &Path,
+    config: &Configuration,
+    request: &VersionRequest,
+    apply: bool,
+) -> Result<Value> {
+    let (expected, channel) = config.resolve(Some(request))?;
+    let channel = channel.ok_or_else(|| {
+        Error::invalid(format!(
+            "{request} is not a build of a channel declared in rcr.toml, such as 0.2.0-next.1"
+        ))
+    })?;
+    let package = config.version_package(root)?;
+    let base = package.metadata()?.version;
+    let branch = config.branch(root, &|key| std::env::var(key).ok())?;
+    let git = Git::new(root, branch, &config.remote)?;
+    let stable = format!("v{base}");
+    if git.remote_tag(&stable)?.is_some() {
+        return Err(Error::invalid(format!(
+            "{stable} is already released; set the manifest version to the next release before building on the {} channel",
+            channel.name()
+        )));
+    }
+    let source = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
+    let selected = channel.select(
+        &base,
+        &git.channel_builds(&channel.tag_prefix(&base))?,
+        &source,
+    )?;
+    if let Some(expected) = expected
+        && expected != selected.version
+    {
+        return Err(Error::invalid(format!(
+            "the next build on the {} channel is {}, not {expected}; another build was published meanwhile, or the manifest version changed",
+            channel.name(),
+            selected.version
+        )));
+    }
+    if apply {
+        package.set_version(&selected.version)?;
+        for reference in config
+            .version_references
+            .iter()
+            .chain(&config.release_references)
+        {
+            reference.update(root, &selected.version)?;
+        }
+    }
+    Ok(json!({
+        "operation": "channel",
+        "channel": channel.name(),
+        "version": selected.version,
+        "tag": format!("v{}", selected.version),
+        "number": selected.number,
+        "existing": selected.existing,
+        "source": source,
+        "applied": apply,
+    }))
 }
 
 /// Read-only verification of an explicit released identity and archive.
@@ -1201,7 +1418,40 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     }
     let root = dunce::canonicalize(&cli.root)?;
     let config = Configuration::load(&root, cli.config.as_deref())?;
-    let github_only = config.github_only();
+    match &cli.command {
+        Command::Channel { version } => return channel_command(&root, &config, version, false),
+        Command::SetVersion { version } => return channel_command(&root, &config, version, true),
+        _ => {}
+    }
+    let (operation, args) = match cli.command.clone() {
+        Command::Prepare(args) => ("prepare", args),
+        Command::Release(args) => ("release", args),
+        Command::Verify { .. } => ("verify", ReleaseArgs::default()),
+        Command::Actions { .. } | Command::Channel { .. } | Command::SetVersion { .. } => {
+            unreachable!()
+        }
+    };
+    let captured = args
+        .inputs
+        .as_ref()
+        .map(|path| load_inputs(&root.join(path)))
+        .transpose()?;
+    let (explicit, mut channel) = config.resolve(args.release_version.as_ref())?;
+    // The publishing run of a channel build finds its channel in the source inputs of its preparation.
+    if channel.is_none()
+        && let Some(version) = captured
+            .as_ref()
+            .and_then(|inputs| inputs.channel_version.as_ref())
+    {
+        channel = Some(config.channel_of(version).ok_or_else(|| {
+            Error::invalid(format!(
+                "source inputs of the channel build {version} need its channel declared in rcr.toml"
+            ))
+        })??);
+    }
+    let binary = config.github_only() && !config.assets.is_empty();
+    // A channel build publishes a GitHub prerelease and no registry version.
+    let github_only = config.github_only() || channel.is_some();
     if cli.test_registry.is_none()
         && (cli.test_host.is_some() && !github_only
             || cli.test_artifact_api.is_some() && (!github_only || cli.test_host.is_none()))
@@ -1246,11 +1496,6 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         }
         return Ok(verified);
     }
-    let (operation, args) = match cli.command {
-        Command::Prepare(args) => ("prepare", args),
-        Command::Release(args) => ("release", args),
-        Command::Verify { .. } | Command::Actions { .. } => unreachable!(),
-    };
     if config.github_only() && archive_option(&root, args.archive.clone()).is_some() {
         return Err(Error::invalid(
             "binary asset overrides are unsupported; use retained source-bound assets",
@@ -1261,7 +1506,12 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     let branch = config.release_branch(&root, &default_branch)?;
     let repository = Arc::new(Git::new(&root, &branch, &config.remote)?);
     let hosting_repository = if cli.test_registry.is_none() && cli.test_host.is_none() {
-        config.hosting_repository(&root, &values)?
+        // A channel's own publication decides its GitHub prereleases, whatever the release publication.
+        if channel.is_some() {
+            config.github_repository_of(&root, &values)?
+        } else {
+            config.hosting_repository(&root, &values)?
+        }
     } else {
         None
     };
@@ -1270,7 +1520,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             "GitHub-only publication requires github-repository or a GitHub remote",
         ));
     }
-    let package: Arc<dyn PackageProject> = if github_only && !config.assets.is_empty() {
+    let package: Arc<dyn PackageProject> = if binary {
         let downloads = config
             .download
             .iter()
@@ -1311,7 +1561,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 "download requires publication = [\"github\"] and nonempty assets",
             ));
         }
-        if github_only {
+        if config.github_only() {
             Arc::new(CargoPackage::for_github_release(
                 &root,
                 root.join(&config.manifest),
@@ -1380,6 +1630,10 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             Arc::new(GitHistory::new((*repository).clone())),
             github,
         )));
+    } else if channel.is_some() {
+        workflow = workflow.release_notes(Arc::new(CommitNotes::new(Arc::new(GitHistory::new(
+            (*repository).clone(),
+        )))));
     }
     workflow.components.changelog = match config.changelog_format() {
         ChangelogFormat::Automatic => Arc::new(AutomaticChangelog::new(ChangelogTemplate::new(
@@ -1421,17 +1675,32 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     });
     workflow.components.next_version = Arc::new(next);
     workflow.components.verifier = Arc::new(verifier);
-    workflow.components.execution = Arc::from(execution_provider(&branch));
+    if let Some(channel) = channel.clone() {
+        workflow = workflow.prerelease_channel(channel);
+    }
+    let values = |key: &str| std::env::var(key).ok();
+    workflow.components.execution = if channel.is_some()
+        && values("GITHUB_ACTIONS").as_deref() == Some("true")
+        && values("GITHUB_EVENT_NAME").as_deref() == Some("workflow_run")
+    {
+        // Accept the workflow_run event only for a successful push run of a release branch here.
+        crate::actions::guard(&values, &config.branches, true)?;
+        Arc::new(
+            crate::execution::GitHubExecutionProvider::from_environment(&branch).channel_build(),
+        )
+    } else {
+        Arc::from(execution_provider(&branch))
+    };
     if let Some(id) = cli.github_artifact_id {
         let preserver = match cli.test_artifact_api {
             Some(endpoint) => crate::actions::GitHubArtifacts::for_test_server(id, &endpoint)?,
             None => crate::actions::GitHubArtifacts::new(id)?,
         };
         workflow.components.preserver = Arc::new(if github_only {
-            if config.assets.is_empty() {
-                preserver.source_only()
-            } else {
+            if binary {
                 preserver.binary_assets()
+            } else {
+                preserver.source_only()
             }
         } else {
             preserver.crates(config.crates.clone())
@@ -1502,11 +1771,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     if let Some(path) = args.save_inputs {
         workflow.hooks.analyze = workflow.hooks.analyze.with(SaveInputs(root.join(path)));
     }
-    let captured = args
-        .inputs
-        .map(|path| load_inputs(&root.join(path)))
-        .transpose()?;
-    let version = args.release_version.or_else(|| {
+    let version = explicit.or_else(|| {
         captured
             .as_ref()
             .and_then(|inputs| inputs.version_override.clone())
@@ -1876,6 +2141,86 @@ mod tests {
         }
         fs::write(root.join("rcr.toml"), "branches = [\"1-2-stable\"]\n")?;
         assert_eq!(Configuration::load(root, None)?.branches, ["1-2-stable"]);
+        Ok(())
+    }
+
+    #[test]
+    fn channels_are_declared_and_selected_by_the_version() -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        for (source, message) in [
+            (
+                "[channels.Next]\n",
+                "lowercase letters, digits, and hyphens",
+            ),
+            ("[channels.patch]\n", "reserved version word"),
+            ("[channels.next]\nkeep = \"all\"\n", "unknown field"),
+            (
+                "[channels.next]\npublication = [\"crates-io\"]\n",
+                "only publication = [\"github\"]",
+            ),
+            (
+                "[channels.next]\npublication = [\"registry\"]\n",
+                "unknown variant",
+            ),
+            (
+                "workflow = \"semantic\"\n[channels.next]\n",
+                "needs the numeric workflow",
+            ),
+        ] {
+            fs::write(root.join("rcr.toml"), source)?;
+            let error = Configuration::load(root, None).unwrap_err();
+            assert!(error.to_string().contains(message), "{source}: {error}");
+        }
+        let request = |value: &str| value.parse::<VersionRequest>();
+        assert_eq!(request("next")?, VersionRequest::Channel("next".into()));
+        assert_eq!(request("1.2.0-rc.1")?.to_string(), "1.2.0-rc.1");
+        assert!(
+            request("Next")
+                .unwrap_err()
+                .to_string()
+                .contains("SemVer version such as 1.2.3")
+        );
+        // Without declarations, a channel name fails and says how to declare it.
+        fs::write(root.join("rcr.toml"), "")?;
+        let config = Configuration::load(root, None)?;
+        let error = config
+            .resolve(Some(&request("next")?))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declare it with [channels.next]"), "{error}");
+        // An empty declaration is a GitHub-only channel.
+        fs::write(
+            root.join("rcr.toml"),
+            "[channels.next]\n[channels.nightly]\npublication = [\"github\"]\n",
+        )?;
+        let config = Configuration::load(root, None)?;
+        assert_eq!(config.channels["next"], ChannelConfig::default());
+        let next = PrereleaseChannel::new("next")?;
+        assert_eq!(config.resolve(None)?, (None, None));
+        assert_eq!(
+            config.resolve(Some(&request("next")?))?,
+            (None, Some(next.clone()))
+        );
+        let error = config
+            .resolve(Some(&request("beta")?))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("declared channels: next, nightly"),
+            "{error}"
+        );
+        // An exact build version of a declared channel is that channel's build; other versions are releases.
+        let build = Version::parse("0.2.0-next.4")?;
+        assert_eq!(
+            config.resolve(Some(&VersionRequest::Version(build.clone())))?,
+            (Some(build), Some(next))
+        );
+        let candidate = Version::parse("0.2.0-rc.1")?;
+        assert_eq!(
+            config.resolve(Some(&VersionRequest::Version(candidate.clone())))?,
+            (Some(candidate), None)
+        );
         Ok(())
     }
 
