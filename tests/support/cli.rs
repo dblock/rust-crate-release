@@ -1122,6 +1122,16 @@ fn check_configuration(binary: &Path) -> Result {
             true,
             "simulated publication requires a loopback GitHub notes API",
         ),
+        (
+            "generated-files = [\"/src/lib.rs\"]\n",
+            true,
+            "generated-files entries must be relative glob patterns",
+        ),
+        (
+            "publication = \"github\"\ngenerated-files = [\"src/lib.rs\"]\n",
+            true,
+            "generated-files applies to crate archives",
+        ),
     ] {
         let path = fixture.temporary_directory().join("github-notes.toml");
         fs::write(&path, config)?;

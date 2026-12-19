@@ -48,7 +48,7 @@ GitHub hosting and local publication adapters use the same single-read archive v
 
 ## Release Sequence and Recovery
 
-Capture source identity/date once; reject dirty/shallow or conflicting state and branches other than the default or a listed one before edits. Stage only trusted preparation changes and retain the intended tree. Validate, commit, package reproducibly, inspect the normalized manifest, exercise the actual archive, and create the local tag/bundle. Preserve artifacts durably before any publication; Actions upload failure must prevent upload to the registry.
+Capture source identity/date once; reject dirty/shallow or conflicting state and branches other than the default or a listed one before edits. Stage only trusted preparation changes and retain the intended tree. Validate, commit, package reproducibly, inspect the normalized manifest, audit every archive file against Git at the release commit, exercise the actual archive, and create the local tag/bundle. The audit allows only Cargo-written files and explicitly listed `generated-files`; with allowances it replaces Cargo's dirty flag as the source proof. Preserve artifacts durably before any publication; Actions upload failure must prevent upload to the registry.
 
 `prepare` stops before publication and whole-release success. `release` repeats preparation and reconciles each actual output; no downloaded checkpoint, phase flag, or diagnostic journal may authorize skipping work. Reuse matching immutable artifacts, registry checksums, tags, commits, and hosted assets; fail on conflicts without moving published tags, discarding changes, or automatically republishing ambiguous uploads.
 
