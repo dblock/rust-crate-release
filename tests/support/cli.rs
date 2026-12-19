@@ -993,6 +993,37 @@ fn check_github_actions(binary: &Path) -> Result {
             .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
         command
     };
+    let api = artifacts::Server::new(Vec::new())?;
+    api.metadata.lock().unwrap()["reads"] = serde_json::json!({
+        "/repos/fixture/project/branches/master": {"protected": true},
+    });
+    let checked = success(
+        invoke()
+            .arg("--test-github-api")
+            .arg(&api.endpoint)
+            .args(["actions", "preflight"])
+            .output()?,
+    )?;
+    assert_eq!(
+        checked["checks"],
+        serde_json::json!([
+            "Skipped crates.io trusted publishing: GitHub-only publication",
+            "Verified push access to master",
+            "Verified no GitHub rule blocks pushing master and tag v0.1.0",
+            "Warning: master has branch protection, which needs admin access to read; confirm the release token may push to it",
+        ])
+    );
+    let invalid = invoke()
+        .arg("--test-github-api")
+        .arg(&api.endpoint)
+        .env("RCR_VERSION", "v0.1.0")
+        .args(["actions", "preflight"])
+        .output()?;
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("the version input must be a SemVer version")
+    );
     let prepared = success(invoke().args(["actions", "prepare"]).output()?)?;
     let directory = Path::new(prepared["bundle"].as_str().unwrap())
         .parent()
@@ -1456,6 +1487,66 @@ fn check_action(binary: &Path) -> Result {
     assert!(failed_setup.stdout.is_empty());
     assert!(!fixture.root().join(".git/rcr/source-inputs.json").exists());
     git.assert_clean()?;
+    let api = artifacts::Server::new(Vec::new())?;
+    api.metadata.lock().unwrap()["reads"] = serde_json::json!({
+        "/repos/fixture/project/branches/main": {"protected": false},
+    });
+    let preflight = || {
+        let mut command = action_process();
+        command
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("--test-github-api")
+            .arg(&api.endpoint)
+            .args(["actions", "preflight"]);
+        command
+    };
+    let checked = success(preflight().output()?)?;
+    assert_eq!(
+        checked["checks"],
+        serde_json::json!([
+            "Skipped crates.io trusted publishing: isolated test publication",
+            "Verified push access to main",
+            "Verified no GitHub rule blocks pushing main and tag v0.1.0",
+        ])
+    );
+    let checked = success(
+        preflight()
+            .env("RCR_PUBLISH_COMMAND", r#"["publish"]"#)
+            .env("RCR_VERSION", "0.2.0")
+            .output()?,
+    )?;
+    assert_eq!(
+        checked["checks"][0],
+        "Skipped crates.io trusted publishing: publish-command owns authentication"
+    );
+    assert_eq!(
+        checked["checks"][2],
+        "Verified no GitHub rule blocks pushing main and tag v0.2.0"
+    );
+    {
+        let mut metadata = api.metadata.lock().unwrap();
+        metadata["reads"]["/repos/fixture/project/rules/branches/main"] =
+            serde_json::json!([{"type": "pull_request", "ruleset_id": 7}]);
+        metadata["reads"]["/repos/fixture/project/rulesets/7"] =
+            serde_json::json!({"name": "Main", "current_user_can_bypass": "never"});
+    }
+    let blocked = preflight().output()?;
+    assert!(!blocked.status.success());
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("branch main: ruleset \"Main\" requires pull_request"),
+        "{stderr}"
+    );
+    assert!(
+        api.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.starts_with("GET "))
+    );
+    git.assert_clean()?;
+    assert!(!fixture.root().join(".git/rcr/source-inputs.json").exists());
     let unsafe_caller = action_process()
         .env("GITHUB_EVENT_NAME", "push")
         .args(["actions", "prepare"])

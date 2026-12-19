@@ -106,6 +106,14 @@ impl Server {
                         "Content-Type: application/json\r\n".into(),
                         serde_json::to_vec(&metadata.lock().unwrap()["run_artifacts"]).unwrap(),
                     )
+                } else if let Some(read) = metadata.lock().unwrap()["reads"]
+                    .get(target.split('?').next().unwrap_or_default())
+                {
+                    (
+                        "200 OK",
+                        "Content-Type: application/json\r\n".into(),
+                        serde_json::to_vec(read).unwrap(),
+                    )
                 } else if target.ends_with("/artifacts/123") {
                     (
                         "200 OK",

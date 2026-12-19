@@ -239,7 +239,7 @@ Pass the same file with `--inputs` for publication. rcr rechecks source ancestry
 
 In Actions, inputs are bound to repository/workflow/run/attempt. A new run or attempt cannot automatically resume an old file. The hidden `--github-artifact-id` selects a stored upload whose metadata and bytes must match before publication; an ID or successful upload step alone is not proof.
 
-The composite action calls `rcr actions guard`, `prepare`, and `release` internally. They require manual hosted execution on the default branch or a branch listed in `branches`, use Git's rcr directory, and write outputs to `GITHUB_OUTPUT`. They honor `RCR_CONFIG`; preparation also reads `RCR_VERSION`, and release reads `RCR_ARTIFACT_ID` and the saved inputs. Use the supplied Actions integration rather than assembling these internal commands yourself.
+The composite action calls `rcr actions guard`, `setup`, `preflight`, `prepare`, and `release` internally. They require manual hosted execution on the default branch or a branch listed in `branches`, use Git's rcr directory, and write outputs to `GITHUB_OUTPUT`. They honor `RCR_CONFIG`; preflight and preparation also read `RCR_VERSION`, preflight reads `RCR_PUBLISH_COMMAND`, and release reads `RCR_ARTIFACT_ID` and the saved inputs. Use the supplied Actions integration rather than assembling these internal commands yourself.
 
 ## Isolated Tests
 
