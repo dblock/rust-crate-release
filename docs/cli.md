@@ -27,7 +27,7 @@ For scripts, successful commands print one JSON object to stdout; progress and e
 
 This is an advanced alternative to Actions. Start with a clean, up-to-date default-branch checkout and full Git history. Commit the intended version and `Cargo.lock`, and add meaningful notes if you keep a supported handwritten changelog. Configure Git identity and push authentication, and check that branch/tag rules permit release pushes.
 
-Supply a crates.io token privately as `CARGO_REGISTRY_TOKEN`. Unlike Cargo, rcr does not read credentials saved by `cargo login`: it uploads the archive it checked rather than calling `cargo publish`. For a GitHub remote, also authenticate with `gh auth login` or set `github-release = false` to skip GitHub Releases.
+Supply a crates.io token privately as `CARGO_REGISTRY_TOKEN`. Unlike Cargo, rcr does not read credentials saved by `cargo login`: it uploads the archive it checked rather than calling `cargo publish`. For a GitHub remote, also authenticate with `gh auth login` or set `publication = ["crates-io"]` to skip GitHub Releases.
 
 ```sh
 rcr release
@@ -56,8 +56,9 @@ No changelog is required. Numeric releases automatically detect a supported hand
 
 | Setting | Use It To |
 | --- | --- |
-| `publication = "github"` | Create a GitHub-only source release without building or publishing a Cargo archive. |
-| `github-release = false` | Skip GitHub Release creation; still publish to crates.io and push the Git tag. |
+| `publication = ["crates-io", "github"]` | The default: publish the crate to crates.io and create a GitHub Release. |
+| `publication = ["github"]` | Create a GitHub-only source release without building or publishing a Cargo archive. |
+| `publication = ["crates-io"]` | Skip GitHub Release creation; still publish to crates.io and push the Git tag. |
 | `next-version = "disabled"` | Leave the manifest at the released version. Select the next version yourself before releasing again. |
 | `changelog-format = "automatic"` | Detect Keep a Changelog or Intridea, or skip a missing file; this is the numeric default. |
 | `changelog-format = "keep-a-changelog"` | Require a specific handwritten format; `"intridea"` is also supported. |
@@ -74,7 +75,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `generated-files = ["src/bindings.rs"]` | Allow crate archive files that a build generates or downloads instead of committing them. See [Archive Contents](#archive-contents). |
 | `[[download]]` | Download files that other jobs, releases, or pinned URLs provide into a binary release. See [Download Files Built Elsewhere](#download-files-built-elsewhere). |
 
-Unknown settings, invalid values, and incompatible changelog/workflow choices are rejected. Validation commands are argument arrays, not shell scripts; use an explicit shell command if you need shell syntax.
+The order of `publication` doesn't matter; an empty list or a repeated destination fails. Unknown settings, invalid values, and incompatible changelog/workflow choices are rejected. Validation commands are argument arrays, not shell scripts; use an explicit shell command if you need shell syntax.
 
 ### Default Settings
 
@@ -82,7 +83,7 @@ You do not need to copy these into a file. Set only the values you want to chang
 
 ```toml
 workflow = "numeric"
-publication = "registry"
+publication = ["crates-io", "github"]
 manifest = "Cargo.toml"
 remote = "origin"
 timezone = "UTC"
@@ -135,7 +136,7 @@ The `manifest` package names the release, its `vX.Y.Z` tag, and its GitHub Relea
 - In GitHub Actions, the upload preserves every archive and rcr verifies them all before publication. With [`attestations: build-provenance`](actions.md#attest-build-provenance), every archive is attested.
 - The final verification checks every crate.
 
-`crates` needs the numeric workflow and crates.io publication. It doesn't work with `publication = "github"`, `publish-command`, or an archive override. A crate that depends on another crate of the release skips the isolated consumer check, because that dependency is not in any registry yet; Cargo's packaging has already compiled it against the others. The GitHub Release attaches only the `manifest` package's archive. To verify a crate later, run `rcr verify` with its name and archive.
+`crates` needs the numeric workflow and crates.io publication. It doesn't work with `publication = ["github"]`, `publish-command`, or an archive override. A crate that depends on another crate of the release skips the isolated consumer check, because that dependency is not in any registry yet; Cargo's packaging has already compiled it against the others. The GitHub Release attaches only the `manifest` package's archive. To verify a crate later, run `rcr verify` with its name and archive.
 
 ### Repository Discovery
 
@@ -159,7 +160,7 @@ A GitHub Release created from a listed branch other than the default is not mark
 
 In GitHub Actions, dispatch the release workflow from the maintenance branch, for example `gh workflow run release.yml --ref 1-2-stable`. See [Release a Patch From a Maintenance Branch](actions.md#release-a-patch-from-a-maintenance-branch).
 
-GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `github-release = false` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
+GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `publication = ["crates-io"]` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
 
 ### Version and Release References
 
@@ -197,7 +198,7 @@ Cargo marks an archive with such files as dirty. rcr accepts it only when `gener
 Select this mode to release source/version metadata without crates.io:
 
 ```toml
-publication = "github"
+publication = ["github"]
 manifest = "crates/widget/Cargo.toml"
 ```
 
@@ -209,14 +210,14 @@ The engine retains a real Git recovery bundle and explicit source inputs. Action
 
 Authenticate GitHub and Git push access only. No Cargo token or OIDC exchange is used. Callers of the reusable workflow and custom composite-action jobs can omit `id-token: write` for GitHub-only releases, unless they set `attestations`. Manual/default-branch, hosted-runner, release-environment, and serialized-execution requirements are unchanged.
 
-`github-release = false`, publish commands, and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Without asset configuration, standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
+Publish commands and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Without asset configuration, standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
 
 ### GitHub-Only Binary Releases
 
 Optionally add project-owned packaging, checking, and asset selection to a GitHub-only release:
 
 ```toml
-publication = "github"
+publication = ["github"]
 manifest = "crates/widget/Cargo.toml"
 package-command = ["cargo", "xtask", "package"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
@@ -232,14 +233,14 @@ Use the existing `prepare`, `release`, and Actions entry points. GitHub publicat
 
 One product is versioned, not the whole workspace. Its explicit manifest version and local Cargo.lock identity/dependency references are updated together with version-qualified path references to that product in workspace member manifests, target-specific dependency tables, and `[workspace.dependencies]`. Simple full-version requirements with optional `=`, `^`, or `~` are supported; complex requirements and inherited package versions fail closed.
 
-For read-only historical checks, use `rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json` with `publication = "github"` and `github-repository` configured. Keep the inventory beside its assets. This checks released GitHub bytes and source identity without discovering the current manifest or advancing HEAD.
+For read-only historical checks, use `rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json` with `publication = ["github"]` and `github-repository` configured. Keep the inventory beside its assets. This checks released GitHub bytes and source identity without discovering the current manifest or advancing HEAD.
 
 ### Download Files Built Elsewhere
 
 A binary release can include files that rcr doesn't build: binaries that other jobs built on Windows or macOS runners, assets of an earlier release, or a pinned file from the web. List them in `download`, and rcr downloads them right before `package-command`, after the release commit. Each entry names one source and an `into` directory:
 
 ```toml
-publication = "github"
+publication = ["github"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
 assets = ["target/release-assets/*"]
 

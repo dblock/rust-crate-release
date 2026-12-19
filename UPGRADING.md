@@ -2,6 +2,16 @@
 
 ## 0.3.0 to 0.4.0
 
+[#59](https://github.com/dblock/rust-crate-release/pull/59) makes `publication` in `rcr.toml` a list of destinations and removes `github-release`. rcr stops with the replacement when it reads an old setting:
+
+| 0.3.0 | 0.4.0 |
+| --- | --- |
+| `publication = "registry"`, or no setting | `publication = ["crates-io", "github"]`, or no setting |
+| `publication = "github"` | `publication = ["github"]` |
+| `github-release = false` | `publication = ["crates-io"]` |
+
+SDK callers read `Configuration::publication` as a `Vec<Publication>`. `Publication::Registry` is now `Publication::CratesIo`, and `Publication` no longer implements `Default`. Callers use `github_only()` and `github_release()` instead of comparing it or reading the removed `github_release` field.
+
 [#56](https://github.com/dblock/rust-crate-release/pull/56) removes the permissions block from the reusable workflow, so that its new `attestations` input can use `attestations: write` without breaking callers that leave it off. Its job now gets exactly the permissions your caller grants, instead of only `actions: read`, `contents: write`, and `id-token: write`. A caller that grants exactly those, as the README shows, needs no change. A caller that grants more, such as `write-all` or `packages: write`, now passes it all to the release job; grant only the documented permissions:
 
 ```yaml
