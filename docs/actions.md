@@ -201,7 +201,7 @@ The workflow checks out the commit that CI tested, `github.event.workflow_run.he
 
 The concurrency group runs one build at a time, and `cancel-in-progress: false` lets each finish. Two builds at once would compete for the same number; the second fails without publishing and asks for a concurrency group. A newer build replaces a build that is still waiting, so a busy branch may skip commits. Builds run in the `release` environment like releases do. If it requires reviewers, every build waits for one.
 
-A channel build pushes only a tag, so it needs `contents: write` but no branch push access. A GitHub-only channel needs no `id-token: write` unless `attestations` is set. A channel that also publishes to crates.io needs `id-token: write` and the [crates.io trusted publisher](#configure-the-cratesio-publisher), like a release, and preflight checks it. Attestations name the workflow's commit, `GITHUB_SHA`, which for `workflow_run` is the default branch head rather than the tested commit.
+A channel build pushes only a tag, so it needs `contents: write` but no branch push access. The same permission lets [`keep`](cli.md#pre-release-channels) delete older builds' prereleases and tags. A GitHub-only channel needs no `id-token: write` unless `attestations` is set. A channel that also publishes to crates.io needs `id-token: write` and the [crates.io trusted publisher](#configure-the-cratesio-publisher), like a release, and preflight checks it. Attestations name the workflow's commit, `GITHUB_SHA`, which for `workflow_run` is the default branch head rather than the tested commit.
 
 ### Build Files with the Build's Version
 

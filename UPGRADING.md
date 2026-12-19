@@ -2,6 +2,8 @@
 
 ## 0.3.0 to 0.4.0
 
+[#62](https://github.com/dblock/rust-crate-release/pull/62) adds `keep` to channels. `ReleaseHost` has the new `prerelease_tags` and `remove_prerelease` methods. Their defaults fail, so custom hosts work as before and only need them for `keep`. `ChannelConfig` has a `keep` field; struct literals add `keep: None`.
+
 [#60](https://github.com/dblock/rust-crate-release/pull/60) adds pre-release channels. Existing configurations and workflows keep their behavior. SDK callers see these changes:
 
 - `ReleaseArgs::release_version` is an `Option<VersionRequest>`, an exact `Version` or a channel name. Wrap a version in `VersionRequest::Version`. `ReleaseArgs` also implements `Default`.

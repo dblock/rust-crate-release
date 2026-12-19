@@ -68,7 +68,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `changelog-format = "github-release-notes"` | Capture GitHub's PR-based generated notes during preparation instead of using a changelog file; requires GitHub authentication. See [GitHub Release Notes](changelogs.md#github-release-notes). |
 | `workflow = "semantic"` | Choose versions and notes from [commit messages](semantic.md). |
 | `manifest = "crates/widget/Cargo.toml"` | Select a workspace member with an explicit version. |
-| `[channels.next]` | Declare the `next` [pre-release channel](#pre-release-channels), which publishes a GitHub prerelease of every tested commit. Add `publication = ["crates-io", "github"]` to also publish each build to crates.io. |
+| `[channels.next]` | Declare the `next` [pre-release channel](#pre-release-channels), which publishes a GitHub prerelease of every tested commit. Add `publication = ["crates-io", "github"]` to also publish each build to crates.io, and `keep = 10` to keep only the newest builds on GitHub. |
 | `crates = ["widget-core"]` | Release other workspace members with the `manifest` package, under one version and tag. See [Several Crates per Release](#several-crates-per-release). |
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
@@ -136,6 +136,15 @@ publication = ["crates-io", "github"]
 ```
 
 A channel always publishes GitHub prereleases, so `publication = ["crates-io"]` alone fails, and crates.io needs `crates-io` in the release `publication` too. crates.io versions are permanent: publishing every commit adds a version per commit, and nothing removes them. Prefer GitHub-only channels unless consumers need the crate from crates.io.
+
+To keep only the newest builds on GitHub, set `keep`:
+
+```toml
+[channels.next]
+keep = 10
+```
+
+After each build, rcr deletes the GitHub prereleases and tags of the channel's older builds beyond the newest 10 by version. The newest build of each base version always stays, so a build from a patch branch survives builds of a higher version, and a base never reuses a number. rcr deletes only prereleases whose tag is exactly a build of this channel, such as `v0.2.0-next.3`; releases, drafts, other channels, and other tags stay. Without `keep`, every build stays. A channel that publishes to crates.io can't set `keep`, because its permanent versions point at their build tags. If a release deletion fails after the build is published, the run fails and says so, and running it again retries. If only the tag deletion fails, the error names the tag to delete by hand, since the release is gone and a rerun no longer finds it.
 
 A channel build differs from a release:
 

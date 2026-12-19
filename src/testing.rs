@@ -48,6 +48,49 @@ fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result {
 }
 
 impl ReleaseHost for DirectoryReleaseHost {
+    fn prerelease_tags(&self) -> Result<Vec<String>> {
+        let mut tags = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path().join("release.json");
+            if !entry.file_type()?.is_dir() || !path.is_file() {
+                continue;
+            }
+            let metadata: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            if metadata["prerelease"] == true
+                && let Some(tag) = entry.file_name().to_str()
+            {
+                tags.push(tag.to_owned());
+            }
+        }
+        Ok(tags)
+    }
+
+    fn remove_prerelease(&self, tag: &str) -> Result {
+        let mut components = Path::new(tag).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(Error::invalid(format!(
+                "local release tag {tag:?} must be a single name"
+            )));
+        }
+        let directory = self.root.join(tag);
+        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+            return Ok(());
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("release.json"))?)?;
+        if metadata["prerelease"] != true {
+            return Err(Error::invalid(format!(
+                "local release {tag} is not a prerelease, so it is not deleted"
+            )));
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
     fn publish_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
         let directory = self.root.join(release.tag());
         if fs::symlink_metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
