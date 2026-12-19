@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use semver::Version;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -26,6 +27,19 @@ pub trait ReleaseRepository: Send + Sync {
     fn assert_prepared(&self, tree: &str) -> Result;
     fn commit(&self, tree: &str, message: &str) -> Result<String>;
     fn ensure_tag(&self, tag: &str, commit: &str) -> Result;
+    /// Creates an annotated tag whose message is exactly `message`, or reuses any tag already at `commit`,
+    /// lightweight or annotated, without changing its message.
+    ///
+    /// The default creates the same tag as `ensure_tag` and drops the message.
+    fn ensure_tag_with_message(&self, tag: &str, commit: &str, message: &str) -> Result {
+        let _ = message;
+        self.ensure_tag(tag, commit)
+    }
+    /// The message of an annotated tag without its signature; `None` for a lightweight or missing tag.
+    fn tag_message(&self, tag: &str) -> Result<Option<String>> {
+        let _ = tag;
+        Ok(None)
+    }
     fn local_tag(&self, tag: &str) -> Result<Option<String>>;
     fn remote_tag(&self, tag: &str) -> Result<Option<String>>;
     fn preserve_bundle(&self, path: &Path, tag: &str, commit: &str) -> Result;
@@ -100,6 +114,41 @@ impl Git {
             branch,
             remote,
         })
+    }
+
+    /// Creates a lightweight tag, or an annotated one with an exact message; any tag already at `commit` is reused.
+    fn create_tag(&self, tag: &str, commit: &str, message: Option<&str>) -> Result {
+        Self::object_id(commit)?;
+        self.check_tag(tag)?;
+        match self.local_tag(tag)? {
+            Some(existing) if existing != commit => Err(Error::invalid(
+                "release tag already points to a different commit",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                let Some(message) = message else {
+                    self.git(&["tag", "--", tag, commit])?;
+                    return Ok(());
+                };
+                // A file keeps long messages off the command line, and verbatim cleanup keeps every byte.
+                let mut file = tempfile::NamedTempFile::new()?;
+                file.write_all(message.as_bytes())?;
+                file.flush()?;
+                self.git(&[
+                    "tag",
+                    "--annotate",
+                    "--cleanup=verbatim",
+                    "--file",
+                    file.path()
+                        .to_str()
+                        .ok_or_else(|| Error::invalid("temporary path must be UTF-8"))?,
+                    "--",
+                    tag,
+                    commit,
+                ])?;
+                Ok(())
+            }
+        }
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
@@ -457,18 +506,47 @@ impl ReleaseRepository for Git {
     }
 
     fn ensure_tag(&self, tag: &str, commit: &str) -> Result {
-        Self::object_id(commit)?;
+        self.create_tag(tag, commit, None)
+    }
+
+    fn ensure_tag_with_message(&self, tag: &str, commit: &str, message: &str) -> Result {
+        self.create_tag(tag, commit, Some(message))
+    }
+
+    fn tag_message(&self, tag: &str) -> Result<Option<String>> {
         self.check_tag(tag)?;
-        match self.local_tag(tag)? {
-            Some(existing) if existing != commit => Err(Error::invalid(
-                "release tag already points to a different commit",
-            )),
-            Some(_) => Ok(()),
-            None => {
-                self.git(&["tag", "--", tag, commit])?;
-                Ok(())
-            }
+        if self.local_tag(tag)?.is_none() {
+            return Ok(None);
         }
+        let reference = format!("refs/tags/{tag}");
+        if self.git(&["cat-file", "-t", &reference])? != "tag" {
+            return Ok(None);
+        }
+        let object = command::run(&self.root, "git", &["cat-file", "tag", &reference])?.stdout;
+        let object = String::from_utf8(object)
+            .map_err(|_| Error::invalid("release tag message must be UTF-8"))?;
+        // Headers end at the first empty line; like Git, the last signature block starts the signature.
+        let message = object.split_once("\n\n").map_or("", |(_, message)| message);
+        let signature = [
+            "-----BEGIN PGP SIGNATURE-----",
+            "-----BEGIN PGP MESSAGE-----",
+            "-----BEGIN SSH SIGNATURE-----",
+            "-----BEGIN SIGNED MESSAGE-----",
+        ]
+        .iter()
+        .filter_map(|marker| {
+            message
+                .match_indices(marker)
+                .map(|(index, _)| index)
+                .filter(|index| *index == 0 || message.as_bytes()[index - 1] == b'\n')
+                .last()
+        })
+        .max();
+        Ok(Some(
+            signature
+                .map_or(message, |index| &message[..index])
+                .to_owned(),
+        ))
     }
 
     fn local_tag(&self, tag: &str) -> Result<Option<String>> {
@@ -541,9 +619,11 @@ impl ReleaseRepository for Git {
                     .ok_or_else(|| Error::invalid("bundle path must be UTF-8"))?,
                 &reference,
             ])?;
+            // An annotated tag lists its tag object, which peels to the checked commit.
+            let object = self.git(&["rev-parse", "--verify", &reference])?;
             if output
                 .lines()
-                .any(|line| line == format!("{commit} {reference}"))
+                .any(|line| line == format!("{object} {reference}"))
             {
                 return Ok(());
             }
@@ -646,6 +726,50 @@ mod tests {
         fs::write(git.root().join(name), body)?;
         let tree = git.stage_changes()?;
         git.commit(&tree, message)
+    }
+
+    #[test]
+    fn annotated_tags_keep_messages_exactly_without_signatures() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let git = repository(&project)?;
+        let head = git.remote_head()?;
+        let message = "Release 1.2.3.\n\n# Heading\r\n\n- Unicode \u{2713}\n\n";
+        git.ensure_tag_with_message("v1.2.3", &head, message)?;
+        assert_eq!(git.tag_message("v1.2.3")?.as_deref(), Some(message));
+        assert_eq!(git.local_tag("v1.2.3")?.as_deref(), Some(head.as_str()));
+        git.ensure_tag_with_message("v1.2.3", &head, "A different message.")?;
+        assert_eq!(git.tag_message("v1.2.3")?.as_deref(), Some(message));
+        let other = edit_commit(&git, "README.md", "Changed\n", "Change")?;
+        assert!(
+            git.ensure_tag_with_message("v1.2.3", &other, message)
+                .is_err()
+        );
+        git.ensure_tag("v1.2.4", &head)?;
+        assert_eq!(git.tag_message("v1.2.4")?, None);
+        assert_eq!(git.tag_message("v9.9.9")?, None);
+        let signed = format!(
+            "object {head}\ntype commit\ntag v1.2.5\ntagger Release Fixture <fixture@example.invalid> 0 +0000\n\nRelease 1.2.5.\n\n-----BEGIN PGP SIGNATURE-----\n\nnot verified\n-----END PGP SIGNATURE-----\n"
+        );
+        let mut mktag = std::process::Command::new("git")
+            .current_dir(project.root())
+            .arg("mktag")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        mktag.stdin.take().unwrap().write_all(signed.as_bytes())?;
+        let output = mktag.wait_with_output()?;
+        assert!(output.status.success());
+        let object = String::from_utf8(output.stdout).unwrap();
+        command::run(
+            project.root(),
+            "git",
+            &["update-ref", "refs/tags/v1.2.5", object.trim()],
+        )?;
+        assert_eq!(
+            git.tag_message("v1.2.5")?.as_deref(),
+            Some("Release 1.2.5.\n\n")
+        );
+        Ok(())
     }
 
     #[test]
