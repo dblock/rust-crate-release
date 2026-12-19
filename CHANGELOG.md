@@ -11,6 +11,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#51](https://github.com/dblock/rust-crate-release/pull/51): Check that every file in the crate archive matches Git at the release commit before publication, and allow files that a build generates or downloads with `generated-files` in `rcr.toml` - [@dblock](https://github.com/dblock).
 - [#52](https://github.com/dblock/rust-crate-release/pull/52): Check that the checkout is clean after `setup-command` and in the release prerequisites, and name the `.gitignore` lines to add for untracked setup output - [@dblock](https://github.com/dblock).
 - [#53](https://github.com/dblock/rust-crate-release/pull/53): Keep generated release notes in the annotated release tag, so a run on an existing tag reuses them instead of calling GitHub again - [@dblock](https://github.com/dblock).
+- [#54](https://github.com/dblock/rust-crate-release/pull/54): Keep versions in other files in step with `version-references` and `release-references` in `rcr.toml`: regular expressions with one capture group, updated on release and failing when nothing matches - [@dblock](https://github.com/dblock).
 
 ## [0.3.0] - 2026-12-18
 
