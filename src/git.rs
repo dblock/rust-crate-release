@@ -142,6 +142,53 @@ impl Git {
         Ok(Some(sha.into()))
     }
 
+    /// Fails when the checkout at `root` has changes after setup, naming the `.gitignore` lines for untracked output.
+    ///
+    /// Git folds an untracked directory into one entry, so each one becomes a single anchored ignore line.
+    pub fn check_clean_checkout(root: &Path) -> Result<String> {
+        let output = command::run(
+            root,
+            "git",
+            &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        )?;
+        let status = String::from_utf8_lossy(&output.stdout);
+        let mut fields = status.split('\0').filter(|field| !field.is_empty());
+        let mut ignores = Vec::new();
+        let mut tracked = Vec::new();
+        while let Some(field) = fields.next() {
+            let (Some(code), Some(path)) = (field.get(..2), field.get(3..)) else {
+                return Err(Error::invalid("unexpected Git status entry"));
+            };
+            if code == "??" {
+                ignores.push(ignore_line(path));
+            } else if code.contains(['R', 'C']) {
+                let source = fields.next().unwrap_or_default();
+                tracked.push(format!("{code} {source} -> {path}"));
+            } else {
+                tracked.push(format!("{code} {path}"));
+            }
+        }
+        if ignores.is_empty() && tracked.is_empty() {
+            return Ok("Verified the checkout is clean after setup".into());
+        }
+        let mut message = String::from(
+            "the checkout has changes after setup, and a release requires a clean checkout",
+        );
+        if !ignores.is_empty() {
+            message.push_str(".\nAdd these lines to .gitignore, or remove the files in setup:");
+            for line in &ignores {
+                message.push_str(&format!("\n  {line}"));
+            }
+        }
+        if !tracked.is_empty() {
+            message.push_str(".\nThese tracked files changed; .gitignore cannot hide them, so restore them in setup or commit the change:");
+            for line in &tracked {
+                message.push_str(&format!("\n  {line}"));
+            }
+        }
+        Err(Error::invalid(message))
+    }
+
     /// Asks the remote to accept the current commit on the release branch without sending objects or changing refs.
     ///
     /// GitHub authorizes the push connection itself, so a read-only token fails here.
@@ -223,6 +270,21 @@ impl Git {
         }
         Ok(paths.into_iter().collect())
     }
+}
+
+/// An anchored `.gitignore` line that matches exactly one untracked path, escaping pattern characters.
+fn ignore_line(path: &str) -> String {
+    let mut line = String::from("/");
+    for character in path.chars() {
+        if matches!(character, '*' | '?' | '[' | '\\') {
+            line.push('\\');
+        }
+        line.push(character);
+    }
+    if line.ends_with(' ') {
+        line.insert(line.len() - 1, '\\');
+    }
+    line
 }
 
 #[derive(Clone, Debug)]
@@ -584,6 +646,44 @@ mod tests {
         fs::write(git.root().join(name), body)?;
         let tree = git.stage_changes()?;
         git.commit(&tree, message)
+    }
+
+    #[test]
+    fn clean_checkout_check_names_ignore_lines_and_tracked_changes() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n"), ("Cargo.lock", "lock\n")])?;
+        let root = project.root();
+        assert_eq!(
+            Git::check_clean_checkout(root)?,
+            "Verified the checkout is clean after setup"
+        );
+        fs::create_dir_all(root.join("vendor/tools/bin"))?;
+        fs::write(root.join("vendor/tools/bin/tool"), "binary")?;
+        fs::write(root.join("vendor/tools/README"), "readme")?;
+        fs::write(root.join("setup log.txt"), "log")?;
+        fs::create_dir_all(root.join("target/debug"))?;
+        fs::write(root.join("target/debug/ignored"), "ignored")?;
+        let error = Git::check_clean_checkout(root).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "the checkout has changes after setup, and a release requires a clean checkout.\nAdd these lines to .gitignore, or remove the files in setup:\n  /setup log.txt\n  /vendor/"
+        );
+        fs::remove_dir_all(root.join("vendor"))?;
+        fs::remove_file(root.join("setup log.txt"))?;
+        fs::write(root.join("Cargo.lock"), "changed\n")?;
+        command::run(root, "git", &["mv", "README.md", "README.txt"])?;
+        let error = Git::check_clean_checkout(root).unwrap_err().to_string();
+        assert!(
+            error.ends_with(".\nThese tracked files changed; .gitignore cannot hide them, so restore them in setup or commit the change:\n   M Cargo.lock\n  R  README.md -> README.txt"),
+            "{error}"
+        );
+        command::run(root, "git", &["reset", "--quiet", "--hard"])?;
+        fs::rename(root.join("README.md"), root.join("NOTES.md"))?;
+        command::run(root, "git", &["add", "--intent-to-add", "NOTES.md"])?;
+        let error = Git::check_clean_checkout(root).unwrap_err().to_string();
+        assert!(error.ends_with("\n   R README.md -> NOTES.md"), "{error}");
+        assert_eq!(ignore_line("z*[x]?\\y "), "/z\\*\\[x]\\?\\\\y\\ ");
+        assert_eq!(ignore_line("#x"), "/#x");
+        Ok(())
     }
 
     #[test]
