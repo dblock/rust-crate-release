@@ -518,6 +518,37 @@ fn check_crate_channel(binary: &Path) -> Result {
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<_>>()?;
     assert_eq!(attached, ["release.json"]);
+
+    // A channel that also publishes to crates.io uploads the build's crate and still pushes only its tag.
+    git_text(root, &["reset", "--hard", &source])?;
+    fs::write(
+        root.join("rcr.toml"),
+        "validation = [[\"cargo\", \"check\", \"--locked\", \"--offline\"]]\n[channels.next]\npublication = [\"crates-io\", \"github\"]\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let registry = fixture.temporary_directory().join("registry");
+    let published = success(
+        process(binary, root)
+            .arg("--test-registry")
+            .arg(&registry)
+            .args(["release", "--release-version", "next"])
+            .output()?,
+    )?;
+    let version = published["version"].as_str().unwrap();
+    // The GitHub-only build above took next.1 of the same base.
+    assert!(version.ends_with("-next.2"), "{published}");
+    let crates: Vec<_> = fs::read_dir(&registry)?
+        .map(|entry| entry.map(|entry| entry.file_name().into_string().unwrap()))
+        .collect::<std::io::Result<_>>()?;
+    assert!(
+        crates
+            .iter()
+            .any(|name| name.ends_with(&format!("-{version}.crate"))),
+        "{crates:?}"
+    );
+    assert_eq!(remote.remote_head()?, source);
+    assert!(remote.remote_tag(&format!("v{version}"))?.is_some());
     Ok(())
 }
 

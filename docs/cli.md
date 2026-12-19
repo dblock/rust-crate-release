@@ -68,7 +68,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `changelog-format = "github-release-notes"` | Capture GitHub's PR-based generated notes during preparation instead of using a changelog file; requires GitHub authentication. See [GitHub Release Notes](changelogs.md#github-release-notes). |
 | `workflow = "semantic"` | Choose versions and notes from [commit messages](semantic.md). |
 | `manifest = "crates/widget/Cargo.toml"` | Select a workspace member with an explicit version. |
-| `[channels.next]` | Declare the `next` [pre-release channel](#pre-release-channels), which publishes a GitHub prerelease of every tested commit. |
+| `[channels.next]` | Declare the `next` [pre-release channel](#pre-release-channels), which publishes a GitHub prerelease of every tested commit. Add `publication = ["crates-io", "github"]` to also publish each build to crates.io. |
 | `crates = ["widget-core"]` | Release other workspace members with the `manifest` package, under one version and tag. See [Several Crates per Release](#several-crates-per-release). |
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
@@ -128,16 +128,23 @@ A channel publishes a build of every tested commit, such as `0.2.0-next.14`, wit
 [channels.next]
 ```
 
-Then pass the channel name as the version: `rcr release --release-version next`, or `version: next` in Actions. An empty declaration publishes GitHub prereleases only. The name has lowercase letters, digits, and hyphens, starts with a letter, and can't be a version word such as `patch`.
+Then pass the channel name as the version: `rcr release --release-version next`, or `version: next` in Actions. An empty declaration publishes GitHub prereleases only. The name has lowercase letters, digits, and hyphens, starts with a letter, and can't be a version word such as `patch`. To also publish each build to crates.io, list both destinations:
+
+```toml
+[channels.next]
+publication = ["crates-io", "github"]
+```
+
+A channel always publishes GitHub prereleases, so `publication = ["crates-io"]` alone fails, and crates.io needs `crates-io` in the release `publication` too. crates.io versions are permanent: publishing every commit adds a version per commit, and nothing removes them. Prefer GitHub-only channels unless consumers need the crate from crates.io.
 
 A channel build differs from a release:
 
 - Its version is the manifest version, the next release, with `-<channel>.<n>`: `0.2.0-next.14` for manifest version `0.2.0`. `<n>` is one more than the highest `v0.2.0-next.N` tag on the remote, starting at 1. Gaps don't matter. Stable tags, other channels, and prereleases such as `v0.2.0-rc.1` don't count. The manifest version must be stable and not released yet.
 - rcr commits the version change on top of the tested commit and pushes only its tag, `v0.2.0-next.14`. No branch gets the commit, the changelog is untouched, and there is no next development version.
-- The GitHub Release is a prerelease and never the latest release. A [binary release](#github-only-binary-releases) attaches its assets as usual, with `download` and `artifact-check-command`. A crates.io project's build attaches no files: rcr builds and publishes no crate archive.
+- The GitHub Release is a prerelease and never the latest release. A [binary release](#github-only-binary-releases) attaches its assets as usual, with `download` and `artifact-check-command`. A crates.io project's build attaches no files and publishes no crate, unless its channel lists `crates-io`; then rcr publishes the build's crate to crates.io and attaches it to the GitHub Release, like a release. Such a build pushes its tag before it publishes the crate, so a crates.io version always has its tag, and a rerun after a failed upload publishes the same version.
 - Notes list the commits since the highest stable tag, or with `changelog-format = "github-release-notes"`, GitHub's notes since that tag. The tag keeps them.
 - The tested commit may be behind the branch. A run on a non-default branch needs it in [`branches`](#patch-branches).
-- A run on a commit that already has a build reconciles that build instead of numbering another, so a rerun after a failure finishes the same build. If another run pushes the same tag first, the run fails and asks for a concurrency group. If the base version is released while a build runs, the build stops before it pushes.
+- A run on a commit that already has a build reconciles that build instead of numbering another, so a rerun after a failure finishes the same build. If another run pushes the same tag first, the run fails and asks for a concurrency group. If the base version is released while a build runs, the build stops before it pushes or publishes anything.
 
 An exact version that names a build of a declared channel, such as `0.2.0-next.14`, is that channel's build and must be its next build. Any other prerelease, such as `0.2.0-rc.1`, is a [prerelease release](#prerelease-versions).
 
@@ -158,6 +165,13 @@ gh release download v0.2.0-next.14 --repo OWNER/REPO --dir downloads
 ```
 
 Each build is a tag of a commit that only changes versions on top of the tested commit, so `git checkout v0.2.0-next.14` gets its exact source.
+
+When the channel publishes to crates.io, depend on an exact build. Cargo never selects a prerelease for a requirement such as `0.2`, so name it:
+
+```toml
+[dependencies]
+widget = "=0.2.0-next.14"
+```
 
 ### Several Crates per Release
 

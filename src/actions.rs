@@ -252,9 +252,13 @@ pub(crate) fn run(
     let inputs = directory.join("source-inputs.json");
     let attestation = if matches!(mode, ActionCommand::Release) {
         // A source-only GitHub release publishes no files to attest, and neither does a channel
-        // build of a crate, which publishes only a GitHub prerelease of its source.
+        // build of a crate whose channel publishes only GitHub prereleases of its source.
         let binary = config.github_only() && !config.assets.is_empty();
-        let source_only = (config.github_only() || channel.is_some()) && !binary;
+        let source_only = (config.github_only()
+            || channel
+                .as_ref()
+                .is_some_and(|channel| !config.channel_publishes_crates(channel)))
+            && !binary;
         attestation_input(&|key| std::env::var(key).ok(), source_only)?
     } else {
         None
@@ -468,23 +472,20 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     if let Some(request) = version_request()?
         && let (_, Some(channel)) = config.resolve(Some(&request))?
     {
+        checks.push(if config.channel_publishes_crates(&channel) {
+            trusted_publishing(cli, publish_command)?
+        } else {
+            format!(
+                "Skipped crates.io trusted publishing: the {} channel publishes only GitHub prereleases",
+                channel.name()
+            )
+        });
         return channel_preflight(cli, root, config, &git, &channel, &request, checks);
     }
     checks.push(if config.github_only() {
         "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
-    } else if publish_command {
-        "Skipped crates.io trusted publishing: publish-command owns authentication".to_owned()
-    } else if cli.test_registry.is_some() {
-        "Skipped crates.io trusted publishing: isolated test publication".to_owned()
     } else {
-        match crate::registry::CratesIoPublisher::new()?.check_trusted_publishing() {
-            Ok(check) => check,
-            // A dry run in a fork or on a scratch branch may have no matching publisher yet.
-            Err(error) if std::env::var("RCR_DRY_RUN").as_deref() == Ok("true") => {
-                format!("Warning: {error}")
-            }
-            Err(error) => return Err(error),
-        }
+        trusted_publishing(cli, publish_command)?
     });
     checks.push(git.check_push()?);
     let version = match std::env::var("RCR_VERSION")
@@ -521,7 +522,25 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     Ok(json!({"operation":"actions-preflight","checks":checks}))
 }
 
-/// A channel build pushes only a new tag and publishes no registry version, so only the tag matters.
+/// Checks that the job may publish to crates.io with trusted publishing, unless something else uploads.
+fn trusted_publishing(cli: &Cli, publish_command: bool) -> Result<String> {
+    Ok(if publish_command {
+        "Skipped crates.io trusted publishing: publish-command owns authentication".to_owned()
+    } else if cli.test_registry.is_some() {
+        "Skipped crates.io trusted publishing: isolated test publication".to_owned()
+    } else {
+        match crate::registry::CratesIoPublisher::new()?.check_trusted_publishing() {
+            Ok(check) => check,
+            // A dry run in a fork or on a scratch branch may have no matching publisher yet.
+            Err(error) if std::env::var("RCR_DRY_RUN").as_deref() == Ok("true") => {
+                format!("Warning: {error}")
+            }
+            Err(error) => return Err(error),
+        }
+    })
+}
+
+/// A channel build pushes only a new tag, so after the crates.io check only the tag matters.
 fn channel_preflight(
     cli: &Cli,
     root: &Path,
@@ -537,7 +556,7 @@ fn channel_preflight(
         .ok_or_else(|| Error::invalid("missing channel build tag"))?
         .to_owned();
     checks.push(format!(
-        "Skipped crates.io trusted publishing and branch checks: the {} channel build pushes only tag {tag}",
+        "Skipped branch checks: the {} channel build pushes only tag {tag}",
         channel.name()
     ));
     if selected["existing"].as_bool() == Some(true) {

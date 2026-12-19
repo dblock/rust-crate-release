@@ -1446,7 +1446,9 @@ fn channel_builds_fail_clearly_on_taken_tags_wrong_versions_and_released_bases()
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("v0.1.0 was released while this next build ran; nothing was pushed"),
+        error.contains(
+            "v0.1.0 was released while this next build ran; nothing was pushed or published"
+        ),
         "{error}"
     );
     assert_eq!(fixture.git.remote_tag("v0.1.0-next.3")?, None);
@@ -1459,5 +1461,70 @@ fn channel_builds_fail_clearly_on_taken_tags_wrong_versions_and_released_bases()
         .to_string();
     assert!(error.contains("v0.1.0 is already released"), "{error}");
     assert_eq!(fixture.git.remote_head()?, third);
+    Ok(())
+}
+
+#[test]
+fn channel_builds_can_also_publish_to_the_registry_after_claiming_their_tag() -> Result {
+    let fixture = Fixture::new()?;
+    let root = fixture.project.root();
+    let mut engine = ReleaseWorkflow::new(
+        fixture.git.clone(),
+        fixture.package.clone(),
+        fixture.publisher.clone(),
+        fixture.store.clone(),
+    )
+    .prerelease_channel(crate::channel::PrereleaseChannel::new("next")?);
+    engine.components.host = Some(fixture.host.clone());
+    engine.components.clock = Arc::new(FixedClock);
+    engine.components.verifier = Arc::new(RegistryVerifier::new(3, Duration::ZERO)?);
+    engine.components.validator = Arc::new(CommandValidator {
+        commands: vec![vec!["git".into(), "--version".into()]],
+    });
+    let source = fixture.git.inspect()?.head;
+    let first = engine.release(ReleaseRequest::default())?;
+    assert_eq!(first.release().version(), &Version::parse("0.1.0-next.1")?);
+    assert_eq!(fixture.publisher.publication_count(), 1);
+    assert_eq!(fixture.host.publication_count(), 1);
+    assert_eq!(fixture.git.remote_head()?, source);
+    assert_eq!(hosted(&fixture, "v0.1.0-next.1")?["prerelease"], true);
+
+    // The next commit gets the next number, with its tag pushed before its crate is published.
+    command::run(root, "git", &["reset", "--hard", &source])?;
+    let second_source = push_change(root, "second.txt")?;
+    let second = engine.release(ReleaseRequest::default())?;
+    assert_eq!(second.release().version(), &Version::parse("0.1.0-next.2")?);
+    assert_eq!(fixture.publisher.publication_count(), 2);
+    assert_eq!(
+        fixture.git.remote_tag("v0.1.0-next.2")?.as_deref(),
+        second.commit()
+    );
+
+    // A release of the base pushed while a build runs stops it before its tag and its crate.
+    command::run(root, "git", &["reset", "--hard", &second_source])?;
+    let third_source = push_change(root, "third.txt")?;
+    let racing = engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(racing.release().version(), &Version::parse("0.1.0-next.3")?);
+    command::run(
+        root,
+        "git",
+        &[
+            "push",
+            "origin",
+            &format!("{third_source}:refs/tags/v0.1.0"),
+        ],
+    )?;
+    let error = engine
+        .release(Fixture::request(&racing))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "v0.1.0 was released while this next build ran; nothing was pushed or published"
+        ),
+        "{error}"
+    );
+    assert_eq!(fixture.publisher.publication_count(), 2);
+    assert_eq!(fixture.git.remote_tag("v0.1.0-next.3")?, None);
     Ok(())
 }
