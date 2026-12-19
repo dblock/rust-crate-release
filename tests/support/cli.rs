@@ -549,6 +549,46 @@ fn check_crate_channel(binary: &Path) -> Result {
     );
     assert_eq!(remote.remote_head()?, source);
     assert!(remote.remote_tag(&format!("v{version}"))?.is_some());
+    check_channel_retention(binary)
+}
+
+/// With keep, a new build deletes the older builds' GitHub prereleases and tags, and nothing else.
+fn check_channel_retention(binary: &Path) -> Result {
+    let fixture = GitProject::cargo_library()?;
+    let root = fixture.root();
+    fs::write(
+        root.join("rcr.toml"),
+        "validation = [[\"cargo\", \"check\", \"--locked\", \"--offline\"]]\n[channels.next]\nkeep = 1\n",
+    )?;
+    commit(root)?;
+    let host = fixture.temporary_directory().join("host");
+    let remote = Git::new(root, "master", "origin")?;
+    // Another channel's build and a stable-looking tag must survive.
+    git_text(root, &["push", "origin", "HEAD:refs/tags/v0.0.9"])?;
+    let build = || -> Result<Value> {
+        success(
+            process(binary, root)
+                .arg("--test-host")
+                .arg(&host)
+                .args(["release", "--release-version", "next"])
+                .output()?,
+        )
+    };
+    let first = build()?;
+    let first_tag = format!("v{}", first["version"].as_str().unwrap());
+    assert_eq!(first["removed"], serde_json::json!([]));
+    let head = remote.remote_head()?;
+    git_text(root, &["reset", "--hard", &head])?;
+    fs::write(root.join("CHANGES.txt"), "second\n")?;
+    commit(root)?;
+    let second = build()?;
+    let second_tag = format!("v{}", second["version"].as_str().unwrap());
+    assert_eq!(second["removed"], serde_json::json!([first_tag]));
+    assert!(!host.join(&first_tag).exists());
+    assert!(host.join(&second_tag).join("release.json").is_file());
+    assert_eq!(remote.remote_tag(&first_tag)?, None);
+    assert!(remote.remote_tag(&second_tag)?.is_some());
+    assert!(remote.remote_tag("v0.0.9")?.is_some());
     Ok(())
 }
 

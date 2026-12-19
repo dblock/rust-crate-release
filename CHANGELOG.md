@@ -17,6 +17,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#58](https://github.com/dblock/rust-crate-release/pull/58): Release other workspace members listed in `crates` together with the `manifest` package: one shared version, one tag and GitHub Release, packaging in one Cargo invocation, publication in dependency order with each crate visible before its dependents, and per-crate reconciliation on retry - [@dblock](https://github.com/dblock).
 - [#60](https://github.com/dblock/rust-crate-release/pull/60): Publish a GitHub prerelease of every tested commit on a pre-release channel declared with `[channels.next]` and selected with `version: next`, such as `0.2.0-next.14`, from a `workflow_run` trigger. Only the build's tag is pushed. `rcr channel` and `rcr set-version` give other jobs the build's version - [@dblock](https://github.com/dblock).
 - [#61](https://github.com/dblock/rust-crate-release/pull/61): Publish pre-release channel builds to crates.io as well with `publication = ["crates-io", "github"]` in `[channels.<name>]`. The build pushes its tag before it publishes the crate - [@dblock](https://github.com/dblock).
+- [#62](https://github.com/dblock/rust-crate-release/pull/62): Keep only the newest builds of a pre-release channel with `keep` in `[channels.<name>]`, deleting the older builds' GitHub prereleases and tags after each build - [@dblock](https://github.com/dblock).
 
 ### Changed
 

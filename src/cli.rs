@@ -132,12 +132,15 @@ impl std::fmt::Display for VersionRequest {
 pub struct ChannelConfig {
     /// Where builds go; GitHub prereleases by default.
     pub publication: Vec<Publication>,
+    /// How many of the newest builds keep their GitHub prerelease and tag; all of them when absent.
+    pub keep: Option<u64>,
 }
 
 impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
             publication: vec![Publication::Github],
+            keep: None,
         }
     }
 }
@@ -563,6 +566,16 @@ impl Configuration {
                 return Err(Error::invalid(format!(
                     "channel {name:?} publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not {}",
                     publication_list(&channel.publication)
+                )));
+            }
+            if channel.keep == Some(0) {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} needs keep = 1 or more, the number of newest builds to keep; leave keep out to keep every build"
+                )));
+            }
+            if channel.keep.is_some() && channel.publication.contains(&Publication::CratesIo) {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} publishes to crates.io, whose versions point at their build tags, so it keeps every build; remove keep"
                 )));
             }
             if channel.publication.contains(&Publication::CratesIo) && config.github_only() {
@@ -1816,7 +1829,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     .collect(),
                 None => Vec::new(),
             };
-            Ok(json!({
+            Ok::<Value, Error>(json!({
                 "crates":crates,
                 "operation":operation,"name":output.release().name(),"version":output.release().version(),
                 "commit":output.commit(),"archive":archive.map(Artifact::path),"checksum":archive.map(Artifact::checksum),
@@ -1827,10 +1840,61 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         }}
     }
     if operation == "prepare" {
-        result!(workflow.prepare(request))
-    } else {
-        result!(workflow.release(request))
+        return result!(workflow.prepare(request));
     }
+    let keep = channel
+        .as_ref()
+        .and_then(|channel| config.channels.get(channel.name()))
+        .and_then(|declared| declared.keep);
+    let retention = match keep {
+        Some(keep) => Some((
+            workflow.components.host.clone().ok_or_else(|| {
+                Error::invalid(
+                    "keep deletes older GitHub prereleases, which needs a GitHub repository",
+                )
+            })?,
+            keep,
+        )),
+        None => None,
+    };
+    let mut output: Value = result!(workflow.release(request))?;
+    if let (Some(channel), Some((host, keep))) = (&channel, retention) {
+        output["removed"] = json!(remove_expired_builds(
+            host.as_ref(),
+            &repository,
+            channel,
+            keep
+        )?);
+    }
+    Ok(output)
+}
+
+/// Deletes the GitHub prereleases and tags of `channel` beyond its newest `keep` builds.
+///
+/// Only a prerelease whose tag is exactly a build of the channel is deleted; crates.io versions stay.
+fn remove_expired_builds(
+    host: &dyn crate::hosting::ReleaseHost,
+    repository: &Git,
+    channel: &PrereleaseChannel,
+    keep: u64,
+) -> Result<Vec<String>> {
+    let expired = channel.expired(&host.prerelease_tags()?, keep);
+    for tag in &expired {
+        // The release goes first, so a failure never leaves a release without its tag.
+        host.remove_prerelease(tag).map_err(|error| {
+            error.context(format!(
+                "the build was published, but removing the older build {tag} failed; run again to retry"
+            ))
+        })?;
+        // Without its release, a rerun no longer lists the tag, so say how to delete it.
+        repository.delete_tag(tag).map_err(|error| {
+            error.context(format!(
+                "the build was published and the older prerelease {tag} deleted, but its tag was not; delete it with git push origin :refs/tags/{tag}"
+            ))
+        })?;
+        eprintln!("Removed the older {} build {tag}", channel.name());
+    }
+    Ok(expired)
 }
 
 #[cfg(test)]
@@ -2166,6 +2230,80 @@ mod tests {
     }
 
     #[test]
+    fn retention_deletes_older_builds_release_first_and_says_what_failed() -> Result {
+        use crate::hosting::ReleaseHost;
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let git = Git::new(root, "master", "origin")?;
+        let host =
+            crate::testing::DirectoryReleaseHost::new(project.temporary_directory().join("host"))?;
+        let tags = ["v0.1.0-next.1", "v0.1.0-next.2", "v0.1.0-next.3", "v0.1.0"];
+        for tag in tags {
+            crate::command::run(root, "git", &["tag", tag])?;
+            crate::command::run(root, "git", &["push", "origin", tag])?;
+            let directory = project.temporary_directory().join("host").join(tag);
+            fs::create_dir_all(&directory)?;
+            fs::write(
+                directory.join("release.json"),
+                json!({"prerelease": tag.contains("-next.")}).to_string(),
+            )?;
+        }
+        let next = PrereleaseChannel::new("next")?;
+        let removed = remove_expired_builds(&host, &git, &next, 1)?;
+        assert_eq!(removed, ["v0.1.0-next.2", "v0.1.0-next.1"]);
+        for tag in removed {
+            assert_eq!(git.remote_tag(&tag)?, None);
+            assert_eq!(git.local_tag(&tag)?, None);
+            assert!(
+                !project
+                    .temporary_directory()
+                    .join("host")
+                    .join(&tag)
+                    .exists()
+            );
+        }
+        for tag in ["v0.1.0-next.3", "v0.1.0"] {
+            assert!(git.remote_tag(tag)?.is_some());
+        }
+        assert!(host.remove_prerelease("../host").is_err());
+        assert!(
+            host.remove_prerelease("v0.1.0")
+                .unwrap_err()
+                .to_string()
+                .contains("not a prerelease")
+        );
+
+        // A release that can't be deleted keeps its tag, and the error says the build was published.
+        struct Refusing;
+        impl ReleaseHost for Refusing {
+            fn publish(
+                &self,
+                _: &crate::release::Release,
+                _: &str,
+                _: &str,
+                _: &Artifact,
+            ) -> Result {
+                Err(Error::invalid("unused"))
+            }
+            fn prerelease_tags(&self) -> Result<Vec<String>> {
+                Ok(vec!["v0.1.0-next.3".into(), "v0.1.0-next.4".into()])
+            }
+            fn remove_prerelease(&self, _: &str) -> Result {
+                Err(Error::invalid("refused"))
+            }
+        }
+        let error = remove_expired_builds(&Refusing, &git, &next, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the build was published, but removing the older build v0.1.0-next.3 failed; run again to retry"),
+            "{error}"
+        );
+        assert!(git.remote_tag("v0.1.0-next.3")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn channels_are_declared_and_selected_by_the_version() -> Result {
         let project = GitProject::cargo_library()?;
         let root = project.root();
@@ -2175,7 +2313,16 @@ mod tests {
                 "lowercase letters, digits, and hyphens",
             ),
             ("[channels.patch]\n", "reserved version word"),
-            ("[channels.next]\nkeep = \"all\"\n", "unknown field"),
+            ("[channels.next]\nkeep = \"all\"\n", "invalid type"),
+            ("[channels.next]\nretain = 2\n", "unknown field"),
+            (
+                "[channels.next]\npublication = [\"crates-io\", \"github\"]\nkeep = 3\n",
+                "channel \"next\" publishes to crates.io, whose versions point at their build tags, so it keeps every build; remove keep",
+            ),
+            (
+                "[channels.next]\nkeep = 0\n",
+                "channel \"next\" needs keep = 1 or more, the number of newest builds to keep; leave keep out to keep every build",
+            ),
             (
                 "[channels.next]\npublication = [\"crates-io\"]\n",
                 "channel \"next\" publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not [\"crates-io\"]",
@@ -2226,6 +2373,7 @@ mod tests {
         )?;
         let config = Configuration::load(root, None)?;
         assert_eq!(config.channels["next"], ChannelConfig::default());
+        assert_eq!(config.channels["next"].keep, None);
         let next = PrereleaseChannel::new("next")?;
         assert!(!config.channel_publishes_crates(&next));
         // A channel may also publish its builds to crates.io, in either order.
@@ -2236,6 +2384,11 @@ mod tests {
             )?;
             assert!(Configuration::load(root, None)?.channel_publishes_crates(&next));
         }
+        fs::write(root.join("rcr.toml"), "[channels.next]\nkeep = 5\n")?;
+        assert_eq!(
+            Configuration::load(root, None)?.channels["next"].keep,
+            Some(5)
+        );
         fs::write(
             root.join("rcr.toml"),
             "[channels.next]\n[channels.nightly]\npublication = [\"github\"]\n",

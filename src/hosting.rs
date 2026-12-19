@@ -103,6 +103,20 @@ pub trait ReleaseHost: Send + Sync {
             "this release host does not support independent verification",
         ))
     }
+
+    /// The tags of every published prerelease, so a channel can keep only its newest builds.
+    fn prerelease_tags(&self) -> Result<Vec<String>> {
+        Err(Error::invalid(
+            "this release host does not list prereleases",
+        ))
+    }
+
+    /// Deletes the published prerelease of `tag`; the tag itself stays.
+    fn remove_prerelease(&self, _tag: &str) -> Result {
+        Err(Error::invalid(
+            "this release host does not delete prereleases",
+        ))
+    }
 }
 
 /// The public GitHub REST API, with credentials acquired only for API operations.
@@ -806,6 +820,71 @@ fn ruleset_matches(ruleset: &Value, reference: &str) -> Result<bool> {
 }
 
 impl ReleaseHost for GitHubReleaseHost {
+    fn prerelease_tags(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            tag_name: String,
+            draft: bool,
+            prerelease: bool,
+        }
+        let token = self.token()?;
+        let mut tags = Vec::new();
+        for page in 1..=100 {
+            let request = self.request(
+                self.client
+                    .get(self.url("")?)
+                    .query(&[("per_page", 100), ("page", page)]),
+                &token,
+            )?;
+            let response = send(request, "GitHub release listing")?;
+            expect_status(&response, StatusCode::OK, "GitHub release listing")?;
+            let listed: Vec<Listed> = decode(response, "GitHub release listing")?;
+            let complete = listed.len() < 100;
+            tags.extend(
+                listed
+                    .into_iter()
+                    .filter(|release| release.prerelease && !release.draft)
+                    .map(|release| release.tag_name),
+            );
+            if complete {
+                return Ok(tags);
+            }
+        }
+        Err(Error::invalid(
+            "GitHub release listing exceeded the bounded page limit",
+        ))
+    }
+
+    fn remove_prerelease(&self, tag: &str) -> Result {
+        let token = self.token()?;
+        let mut url = self.url("/tags")?;
+        url.path_segments_mut()
+            .map_err(|_| Error::invalid("invalid GitHub API path"))?
+            .push(tag);
+        let response = send(
+            self.request(self.client.get(url), &token)?,
+            "GitHub release lookup",
+        )?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        expect_status(&response, StatusCode::OK, "GitHub release lookup")?;
+        let hosted: HostedRelease = decode(response, "GitHub release lookup")?;
+        if hosted.id == 0 || hosted.tag_name != tag || !hosted.prerelease || hosted.draft {
+            return Err(Error::invalid(format!(
+                "GitHub release {tag} is not a prerelease, so it is not deleted"
+            )));
+        }
+        let response = send(
+            self.request(
+                self.client.delete(self.url(&format!("/{}", hosted.id))?),
+                &token,
+            )?,
+            "GitHub release deletion",
+        )?;
+        expect_status(&response, StatusCode::NO_CONTENT, "GitHub release deletion")
+    }
+
     fn publish_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -1633,6 +1712,16 @@ mod tests {
             }
             return reply(200, release.clone());
         }
+        if request.method == "DELETE"
+            && suffix.len() > 1
+            && suffix[1..].bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Reply {
+                status: 204,
+                body: Vec::new(),
+                location: None,
+            };
+        }
         if request.method == "DELETE" && suffix.starts_with("/assets/") {
             let id: u64 = suffix.trim_start_matches("/assets/").parse().unwrap();
             state
@@ -2237,5 +2326,66 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("fresh GitHub archive asset"));
         server.edit(|state| assert_eq!(state.mutations.len(), 2));
+    }
+
+    #[test]
+    fn prereleases_are_listed_and_only_prereleases_are_deleted() -> Result {
+        let server = Server::new();
+        let read = |path: &str, status: u16, body: Value| {
+            server.edit(|state| state.reads.insert(path.into(), (status, body)));
+        };
+        read(
+            "/repos/owner/repository/releases",
+            200,
+            json!([
+                {"tag_name": "v0.2.0-next.2", "draft": false, "prerelease": true},
+                {"tag_name": "v0.1.0", "draft": false, "prerelease": false},
+                {"tag_name": "v0.2.0-next.3", "draft": true, "prerelease": true},
+                {"tag_name": "v0.2.0-next.1", "draft": false, "prerelease": true},
+            ]),
+        );
+        assert_eq!(
+            server.host().prerelease_tags()?,
+            ["v0.2.0-next.2", "v0.2.0-next.1"]
+        );
+        let hosted = |tag: &str, prerelease: bool| {
+            json!({
+                "id": 5, "tag_name": tag, "target_commitish": "c".repeat(40),
+                "name": tag, "body": "", "draft": false, "prerelease": prerelease,
+            })
+        };
+        read(
+            "/repos/owner/repository/releases/tags/v0.2.0-next.1",
+            200,
+            hosted("v0.2.0-next.1", true),
+        );
+        server.host().remove_prerelease("v0.2.0-next.1")?;
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            assert_eq!(state.mutations[0].method, "DELETE");
+            assert_eq!(
+                state.mutations[0].path,
+                "/repos/owner/repository/releases/5"
+            );
+        });
+        read(
+            "/repos/owner/repository/releases/tags/v0.2.0",
+            200,
+            hosted("v0.2.0", false),
+        );
+        let error = server.host().remove_prerelease("v0.2.0").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "GitHub release v0.2.0 is not a prerelease, so it is not deleted"
+        );
+        // A release that is already gone needs no deletion.
+        read(
+            "/repos/owner/repository/releases/tags/v0.2.0-next.9",
+            404,
+            json!({"message": "Not Found"}),
+        );
+        server.host().remove_prerelease("v0.2.0-next.9")?;
+        server.edit(|state| assert_eq!(state.mutations.len(), 1));
+        Ok(())
     }
 }

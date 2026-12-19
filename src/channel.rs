@@ -85,6 +85,30 @@ impl PrereleaseChannel {
         Some((base, number))
     }
 
+    /// The builds among `tags` beyond the newest `keep` by version, newest first; other tags never count.
+    ///
+    /// The newest build of every base version always stays, so its tag keeps claiming the base's
+    /// highest number and a build from another branch, such as a patch branch, survives.
+    pub fn expired(&self, tags: &[String], keep: u64) -> Vec<String> {
+        let mut builds: Vec<_> = tags
+            .iter()
+            .filter_map(|tag| self.parse_tag(tag).map(|build| (build, tag.clone())))
+            .collect();
+        builds.sort_by(|left, right| right.0.cmp(&left.0));
+        builds.dedup_by(|left, right| left.1 == right.1);
+        let mut bases = std::collections::BTreeSet::new();
+        builds
+            .into_iter()
+            .enumerate()
+            .filter(|(index, ((base, _), _))| {
+                // Sorted newest first, so the first build of each base is its newest.
+                let newest_of_base = bases.insert(base.clone());
+                !newest_of_base && u64::try_from(*index).unwrap_or(u64::MAX) >= keep
+            })
+            .map(|(_, (_, tag))| tag)
+            .collect()
+    }
+
     pub fn version(&self, base: &Version, number: u64) -> Result<Version> {
         let mut version = base.clone();
         version.pre = Prerelease::new(&format!("{}.{number}", self.name))?;
@@ -209,6 +233,36 @@ mod tests {
             commit: "c".repeat(40),
             parent: Some(parent.into()),
         }
+    }
+
+    #[test]
+    fn expired_builds_are_the_channel_builds_beyond_the_newest_kept() {
+        let next = PrereleaseChannel::new("next").unwrap();
+        let tags: Vec<String> = [
+            "v0.2.0-next.10",
+            "v0.1.0-next.7",
+            "v0.2.0-next.2",
+            "v0.2.0-next.9",
+            "v0.2.0-nightly.1",
+            "v0.2.0-rc.1",
+            "v0.1.0",
+            "v0.2.0-next.01",
+            "x-v0.2.0-next.3",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        // v0.1.0-next.7 is the newest build of its base, so it stays whatever keep says.
+        assert_eq!(next.expired(&tags, 2), ["v0.2.0-next.2"]);
+        assert_eq!(next.expired(&tags, 1), ["v0.2.0-next.9", "v0.2.0-next.2"]);
+        assert!(next.expired(&tags, 3).is_empty());
+        // A patch-branch build of a lower base survives the builds of a higher one.
+        let patch: Vec<String> = ["v2.0.0-next.3", "v2.0.0-next.2", "v1.2.1-next.1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(next.expired(&patch, 1), ["v2.0.0-next.2"]);
+        assert!(next.expired(&tags, u64::MAX).is_empty());
     }
 
     #[test]

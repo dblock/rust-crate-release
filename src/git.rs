@@ -317,6 +317,21 @@ impl Git {
         )))
     }
 
+    /// Deletes a channel build's tag from the remote and from this checkout.
+    pub fn delete_tag(&self, tag: &str) -> Result {
+        self.check_tag(tag)?;
+        if self.remote_tag(tag)?.is_some() {
+            self.git(&["push", &self.remote, &format!(":refs/tags/{tag}")])?;
+        }
+        if self.local_tag(tag)?.is_some() {
+            self.git(&["tag", "--delete", tag])?;
+        }
+        if self.remote_tag(tag)?.is_some() {
+            return Err(Error::invalid(format!("tag {tag} could not be deleted")));
+        }
+        Ok(())
+    }
+
     pub fn remote_head(&self) -> Result<String> {
         self.remote_ref(&format!("refs/heads/{}", self.branch))?
             .ok_or_else(|| Error::invalid("configured remote branch does not exist"))
