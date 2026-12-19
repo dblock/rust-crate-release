@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      attestations:
+        description: Attestations of every published file before publication, separated by spaces or commas; build-provenance needs the caller to grant attestations and id-token write
+        required: false
+        default: ''
+        type: string
       toolchain:
         description: Rust toolchain for tool and project, at least 1.99.1
         required: false
@@ -105,10 +110,8 @@ on:
         description: JSON verification result
         value: ${{ jobs.release.outputs.verification }}
 
-permissions:
-  actions: read
-  contents: write
-  id-token: write
+# No permissions block: the job uses exactly what the caller grants, so `attestations` can add
+# `attestations: write` without breaking callers that leave it off.
 
 concurrency:
   group: rcr-${{ github.repository }}-${{ github.ref }}
@@ -191,3 +194,4 @@ jobs:
           success-command: ${{ inputs.success-command }}
           failure-command: ${{ inputs.failure-command }}
           dry-run: ${{ inputs.dry-run }}
+          attestations: ${{ inputs.attestations }}

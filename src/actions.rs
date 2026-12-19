@@ -37,6 +37,43 @@ pub enum ActionCommand {
     Release,
 }
 
+/// A kind of attestation that a release can produce for every file it publishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, clap::ValueEnum)]
+pub enum Attestation {
+    /// GitHub build provenance from `actions/attest-build-provenance`.
+    BuildProvenance,
+}
+
+impl Attestation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BuildProvenance => "build-provenance",
+        }
+    }
+
+    /// Parses the `attestations` input: kinds separated by spaces or commas; empty means none.
+    pub fn parse_list(value: &str) -> Result<Vec<Self>> {
+        let mut kinds = Vec::new();
+        for kind in value
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|kind| !kind.is_empty())
+        {
+            let kind = match kind {
+                "build-provenance" => Self::BuildProvenance,
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "attestations accepts build-provenance, not {kind:?}"
+                    )));
+                }
+            };
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        Ok(kinds)
+    }
+}
+
 fn environment(key: &str) -> Result<String> {
     std::env::var(key)
         .ok()
@@ -131,8 +168,16 @@ pub(crate) fn run(
         return Ok(json!({"operation":"actions-guard","directory":directory}));
     }
     let inputs = directory.join("source-inputs.json");
+    let attestation = if matches!(mode, ActionCommand::Release) {
+        // A source-only GitHub release publishes no files to attest.
+        let source_only =
+            config.publication == crate::cli::Publication::Github && config.assets.is_empty();
+        attestation_input(&|key| std::env::var(key).ok(), source_only)?
+    } else {
+        None
+    };
     let mut command = cli.clone();
-    command.artifact_directory = Some(directory);
+    command.artifact_directory = Some(directory.clone());
     if command.config.is_none() {
         command.config = std::env::var_os("RCR_CONFIG")
             .filter(|value| !value.is_empty())
@@ -162,7 +207,24 @@ pub(crate) fn run(
             save_inputs: None,
         })
     };
-    let completed = crate::cli::run_with(command, configure)?;
+    // Diagnostics keep the attestation even when a later release step fails.
+    let record = |attestation: &Value| -> Result {
+        Ok(fs::write(
+            directory.join("attestation.json"),
+            serde_json::to_vec_pretty(attestation)?,
+        )?)
+    };
+    if let Some(attestation) = &attestation {
+        record(attestation)?;
+    }
+    let mut completed = crate::cli::run_with(command, configure)?;
+    if let Some(mut attestation) = attestation {
+        if let Some(archive) = completed["archive"].as_str() {
+            attestation["subjects"] = attestation_subjects(&open_artifact(Path::new(archive))?)?;
+        }
+        record(&attestation)?;
+        completed["attestation"] = attestation;
+    }
     for name in ["name", "version"] {
         output(
             name,
@@ -179,13 +241,9 @@ pub(crate) fn run(
         .ok_or_else(|| Error::invalid("missing recovery bundle"))?;
     output("bundle", bundle)?;
     let directory = Path::new(bundle).parent().unwrap();
-    let mut paths: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
-        let artifact = if archive.ends_with(".assets.json") {
-            Artifact::open_assets(Path::new(archive))?
-        } else {
-            Artifact::open(Path::new(archive))?
-        };
-        artifact
+    // The files the release publishes: the crate archive, or the binary assets and their inventory.
+    let published: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
+        open_artifact(Path::new(archive))?
             .asset_bytes()?
             .into_iter()
             .map(|(name, _)| directory.join(name).to_string_lossy().into_owned())
@@ -193,6 +251,7 @@ pub(crate) fn run(
     } else {
         Vec::new()
     };
+    let mut paths = published.clone();
     paths.extend([
         bundle.to_owned(),
         directory
@@ -210,11 +269,91 @@ pub(crate) fn run(
         "preservation-paths<<RCR_PRESERVED_PATHS\n{}\nRCR_PRESERVED_PATHS",
         paths.join("\n")
     )?;
+    if matches!(mode, ActionCommand::Prepare) {
+        if published.is_empty() {
+            output("attestation-paths", "")?;
+        } else {
+            writeln!(
+                OpenOptions::new()
+                    .append(true)
+                    .open(environment("GITHUB_OUTPUT")?)?,
+                "attestation-paths<<RCR_ATTESTATION_PATHS\n{}\nRCR_ATTESTATION_PATHS",
+                published.join("\n")
+            )?;
+        }
+    }
     output(
         "verification",
         &serde_json::to_string(&completed["verification"])?,
     )?;
     Ok(completed)
+}
+
+fn open_artifact(archive: &Path) -> Result<Artifact> {
+    if archive.to_string_lossy().ends_with(".assets.json") {
+        Artifact::open_assets(archive)
+    } else {
+        Artifact::open(archive)
+    }
+}
+
+/// Reads the composite action's attestation step result before anything is published.
+///
+/// Returns `None` when `attestations` is empty. With `build-provenance`, a release that publishes files
+/// must have an attestation, so a skipped or failed attestation step publishes nothing.
+fn attestation_input(
+    values: &impl Fn(&str) -> Option<String>,
+    source_only: bool,
+) -> Result<Option<Value>> {
+    let value = |key| values(key).filter(|value| !value.is_empty());
+    let kinds = Attestation::parse_list(&value("RCR_ATTESTATIONS").unwrap_or_default())?;
+    if !kinds.contains(&Attestation::BuildProvenance) {
+        return Ok(None);
+    }
+    if source_only {
+        return Ok(Some(
+            json!({"status":"skipped","kinds":["build-provenance"],"reason":"a source-only GitHub release publishes no files to attest"}),
+        ));
+    }
+    let id = value("RCR_ATTESTATION_ID").ok_or_else(|| {
+        Error::invalid(
+            "attestations asks for build-provenance but the attestation step produced no attestation; nothing was published",
+        )
+    })?;
+    Ok(Some(
+        json!({"status":"attested","kinds":["build-provenance"],"id":id,"url":value("RCR_ATTESTATION_URL")}),
+    ))
+}
+
+/// Names and SHA-256 digests of the files the release publishes, the subjects of its attestation.
+fn attestation_subjects(artifact: &Artifact) -> Result<Value> {
+    Ok(artifact
+        .asset_bytes()?
+        .into_iter()
+        .map(|(name, bytes)| json!({"name":name,"sha256":checksum(&bytes)}))
+        .collect())
+}
+
+/// Checks the build provenance attestation of every file the release published.
+///
+/// `check` runs `gh attestation verify <file> --repo <repository>` in production.
+pub(crate) fn verify_attestations(
+    artifact: &Artifact,
+    repository: &str,
+    check: &dyn Fn(&Path) -> Result,
+) -> Result<Value> {
+    let directory = artifact
+        .path()
+        .parent()
+        .ok_or_else(|| Error::invalid("invalid artifact path"))?;
+    for (name, _) in artifact.asset_bytes()? {
+        check(&directory.join(&name)).map_err(|error| {
+            error.context(format!(
+                "{name} has no valid build provenance attestation from {repository}"
+            ))
+        })?;
+    }
+    Ok(json!({"repository":repository,"subjects":attestation_subjects(artifact)?}))
 }
 
 /// Checks what the release needs from GitHub and the registry before any edit, push, or publication.

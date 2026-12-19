@@ -12,6 +12,11 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#52](https://github.com/dblock/rust-crate-release/pull/52): Check that the checkout is clean after `setup-command` and in the release prerequisites, and name the `.gitignore` lines to add for untracked setup output - [@dblock](https://github.com/dblock).
 - [#53](https://github.com/dblock/rust-crate-release/pull/53): Keep generated release notes in the annotated release tag, so a run on an existing tag reuses them instead of calling GitHub again - [@dblock](https://github.com/dblock).
 - [#54](https://github.com/dblock/rust-crate-release/pull/54): Keep versions in other files in step with `version-references` and `release-references` in `rcr.toml`: regular expressions with one capture group, updated on release and failing when nothing matches - [@dblock](https://github.com/dblock).
+- [#56](https://github.com/dblock/rust-crate-release/pull/56): Attest the build provenance of every published file before publication with `attestations: build-provenance` in the reusable workflow and the composite action, record the attestation in diagnostics, and check attestations with `rcr verify --attestations build-provenance` - [@dblock](https://github.com/dblock).
+
+### Changed
+
+- [#56](https://github.com/dblock/rust-crate-release/pull/56): The reusable workflow no longer declares a permissions block, so its job uses exactly the permissions the caller grants. Callers must declare `actions: read`, `contents: write`, and `id-token: write`, plus `attestations: write` with `attestations: build-provenance`. SDK callers add `attestations` to `Command::Verify`; see [UPGRADING](UPGRADING.md) - [@dblock](https://github.com/dblock).
 
 ## [0.3.0] - 2026-12-18
 

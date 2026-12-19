@@ -34,6 +34,9 @@ fn process(binary: &Path, root: &Path) -> Command {
         "RCR_SETUP_COMMAND",
         "RCR_SUCCESS_COMMAND",
         "RCR_FAILURE_COMMAND",
+        "RCR_ATTESTATIONS",
+        "RCR_ATTESTATION_ID",
+        "RCR_ATTESTATION_URL",
     ] {
         command.env_remove(key);
     }
@@ -258,21 +261,161 @@ fn check_binary_actions(binary: &Path) -> Result {
             "{text}"
         );
     }
+    // Exactly the published files are attestation subjects: the assets and their inventory.
+    let attested = attestation_paths(&text);
+    let published: Vec<_> = artifact
+        .asset_bytes()?
+        .into_iter()
+        .map(|(name, _)| directory.join(name).to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(attested, published);
     let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
-    let completed = success(
-        action()
+    let release = || {
+        let mut command = action();
+        command
             .arg("--test-artifact-api")
             .arg(&server.endpoint)
             .env("RCR_ARTIFACT_ID", "123")
-            .args(["actions", "release"])
+            .args(["actions", "release"]);
+        command
+    };
+    let hosted = fixture.temporary_directory().join("hosting/v0.1.0");
+    // With build-provenance, a missing attestation stops the release before anything is published.
+    let unattested = release()
+        .env("RCR_ATTESTATIONS", "build-provenance")
+        .output()?;
+    assert!(!unattested.status.success());
+    assert!(String::from_utf8_lossy(&unattested.stderr).contains("nothing was published"));
+    assert!(!hosted.exists());
+    let completed = success(
+        release()
+            .env("RCR_ATTESTATIONS", "build-provenance")
+            .env("RCR_ATTESTATION_ID", "1234")
+            .env(
+                "RCR_ATTESTATION_URL",
+                "https://github.com/fixture/project/attestations/1234",
+            )
             .output()?,
     )?;
     assert_eq!(completed["verification"]["status"], "verified");
-    let hosted = fixture.temporary_directory().join("hosting/v0.1.0");
     for (name, bytes) in artifact.asset_bytes()? {
         assert_eq!(fs::read(hosted.join(name))?, bytes);
     }
+    let attestation = &completed["attestation"];
+    assert_eq!(attestation["status"], "attested");
+    assert_eq!(
+        attestation["kinds"],
+        serde_json::json!(["build-provenance"])
+    );
+    assert_eq!(attestation["id"], "1234");
+    let subjects: Vec<_> = attestation["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|subject| subject["name"].as_str().unwrap().to_owned())
+        .collect();
+    let names: Vec<_> = artifact
+        .asset_bytes()?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(subjects, names);
+    let diagnostics = text
+        .lines()
+        .find_map(|line| line.strip_prefix("directory="))
+        .unwrap();
+    let recorded: Value =
+        serde_json::from_slice(&fs::read(Path::new(diagnostics).join("attestation.json"))?)?;
+    assert_eq!(&recorded, attestation);
     Git::new(fixture.root(), "master", "origin")?.assert_clean()?;
+    #[cfg(unix)]
+    check_attestation_verification(
+        &|| {
+            let mut command = binary_command(binary, &fixture);
+            command.args(["verify", "--name", "product", "--release-version", "0.1.0"]);
+            command
+        },
+        &fixture,
+        artifact.path(),
+        &names,
+        "fixture/project",
+    )?;
+    Ok(())
+}
+
+/// The lines of the `attestation-paths` output that `actions prepare` writes.
+fn attestation_paths(outputs: &str) -> Vec<String> {
+    outputs
+        .split("attestation-paths<<RCR_ATTESTATION_PATHS\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nRCR_ATTESTATION_PATHS").next())
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// `verify --attestations` checks each of `files` beside `archive` with `gh attestation verify`.
+#[cfg(unix)]
+fn check_attestation_verification(
+    verify: &dyn Fn() -> Command,
+    fixture: &GitProject,
+    archive: &Path,
+    files: &[String],
+    repository: &str,
+) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = fixture.temporary_directory().join("fake-gh");
+    fs::create_dir_all(&bin)?;
+    let log = bin.join("calls");
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$3\" in *\"$RCR_FIXTURE_UNATTESTED\") [ -n \"$RCR_FIXTURE_UNATTESTED\" ] && exit 1;; esac\nexit 0\n",
+            log.display()
+        ),
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    let run = || {
+        let mut command = verify();
+        command
+            .env("PATH", &path)
+            .env_remove("RCR_FIXTURE_UNATTESTED")
+            .arg("--archive")
+            .arg(archive)
+            .args(["--attestations", "build-provenance"]);
+        command
+    };
+    // Without a kind, verify checks no attestations.
+    let mut plain = verify();
+    plain.env("PATH", &path).arg("--archive").arg(archive);
+    assert!(success(plain.output()?)?.get("attestations").is_none());
+    assert!(!log.exists());
+    let unknown = run().args(["--attestations", "slsa"]).output()?;
+    assert!(!unknown.status.success());
+    let verified = success(run().output()?)?;
+    assert_eq!(verified["verification"]["status"], "verified");
+    assert_eq!(verified["attestations"]["repository"], repository);
+    let directory = fs::canonicalize(archive.parent().unwrap())?;
+    let expected: String = files
+        .iter()
+        .map(|name| {
+            format!(
+                "attestation verify {} --repo {repository}\n",
+                directory.join(name).display()
+            )
+        })
+        .collect();
+    assert_eq!(fs::read_to_string(&log)?, expected);
+    let failed = run().env("RCR_FIXTURE_UNATTESTED", &files[0]).output()?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(&format!(
+        "{} has no valid build provenance attestation from {repository}",
+        files[0]
+    )));
     Ok(())
 }
 
@@ -1599,6 +1742,11 @@ fn check_action(binary: &Path) -> Result {
     let prepared = success(action_process().args(["actions", "prepare"]).output()?)?;
     let directory = fixture.root().join(".git/rcr");
     let paths = fs::read_to_string(&output_path)?;
+    // A crates.io release attests only the crate archive it publishes.
+    assert_eq!(
+        attestation_paths(&paths),
+        [prepared["archive"].as_str().unwrap()]
+    );
     let source_inputs = Path::new(prepared["archive"].as_str().unwrap())
         .parent()
         .unwrap()
@@ -1653,7 +1801,7 @@ fn check_action(binary: &Path) -> Result {
     let completed = success(release().output()?)?;
     assert_eq!(prepared["checksum"], completed["checksum"]);
     assert_eq!(completed["verification"]["status"], "verified");
-    let outputs = fs::read_to_string(output_path)?;
+    let outputs = fs::read_to_string(&output_path)?;
     assert!(outputs.contains("version=0.1.0\n"));
     assert!(outputs.contains("\"status\":\"verified\""));
     assert_eq!(server.requests.lock().unwrap().len(), 6);
@@ -1663,6 +1811,31 @@ fn check_action(binary: &Path) -> Result {
     );
     git.assert_clean()?;
     assert!(!fixture.root().join("CHANGELOG.md").exists());
+    // The attestation repository doesn't depend on GitHub Releases.
+    #[cfg(unix)]
+    {
+        fs::write(
+            fixture.root().join("rcr.toml"),
+            "github-release = false\ngithub-repository = \"fixture/attested\"\n",
+        )?;
+        check_attestation_verification(
+            &|| {
+                let mut command = action_process();
+                command.arg("--test-registry").arg(&registry).args([
+                    "verify",
+                    "--name",
+                    "release-fixture",
+                    "--release-version",
+                    "0.1.0",
+                ]);
+                command
+            },
+            &fixture,
+            &directory.join("release-fixture-0.1.0.crate"),
+            &["release-fixture-0.1.0.crate".to_owned()],
+            "fixture/attested",
+        )?;
+    }
     Ok(())
 }
 

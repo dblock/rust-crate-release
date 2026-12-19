@@ -47,6 +47,9 @@ inputs:
   dry-run:
     description: Stop after preparation and preservation, without pushing or publishing
     default: 'false'
+  attestations:
+    description: Attestations of every published file before publication, separated by spaces or commas; build-provenance needs attestations and id-token write
+    default: ''
 outputs:
   name:
     description: Released product name
@@ -75,6 +78,22 @@ runs:
           echo "dry-run must be true or false." >&2
           exit 1
         fi
+    - name: Check Attestations Input
+      id: attestations
+      shell: bash
+      env:
+        RCR_ATTESTATIONS: ${{ inputs.attestations }}
+      run: |
+        read -ra kinds <<< "$(tr ',\n' '  ' <<< "$RCR_ATTESTATIONS")"
+        build_provenance=false
+        for kind in "${kinds[@]}"; do
+          if [[ "$kind" != build-provenance ]]; then
+            echo "attestations accepts build-provenance, not $kind." >&2
+            exit 1
+          fi
+          build_provenance=true
+        done
+        echo "build-provenance=$build_provenance" >> "$GITHUB_OUTPUT"
     - name: Set Up Rust
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
@@ -148,6 +167,12 @@ runs:
         if-no-files-found: error
         compression-level: 0
         path: ${{ steps.prepare.outputs.preservation-paths }}
+    - name: Attest Build Provenance
+      id: attest
+      if: steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-paths != ''
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: ${{ steps.prepare.outputs.attestation-paths }}
     - name: Verify Preservation and Run Release
       id: release
       if: inputs.dry-run != 'true'
@@ -162,6 +187,9 @@ runs:
         RCR_PUBLISH_COMMAND: ${{ inputs.publish-command }}
         RCR_BUMP_COMMAND: ${{ inputs.bump-command }}
         RCR_ARTIFACT_ID: ${{ steps.preserve.outputs.artifact-id }}
+        RCR_ATTESTATIONS: ${{ inputs.attestations }}
+        RCR_ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+        RCR_ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GITHUB_TOKEN: ${{ github.token }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}

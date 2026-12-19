@@ -2,7 +2,7 @@
 
 The composite action supplies its GitHub token during preparation as well as publication, in every configuration, so preparation commands and hooks can also read it. [GitHub release notes](changelogs.md#github-release-notes) use it to call the generate-notes API. No additional repository permission is required.
 
-For installers or archives distributed only through GitHub Releases, configure [GitHub-Only Binary Releases](cli.md#github-only-binary-releases). The same Actions entry points preserve and independently verify every retained file before pushing release refs or publishing assets. No crates.io setup, stored token, or OIDC exchange is used. The composite action can run with only `actions: read` and `contents: write`; the shared reusable workflow still declares `id-token: write` for compatibility with its default registry mode, but binary releases never request an identity token. Manual default-branch dispatch, the `release` environment, and non-canceling serialization still apply.
+For installers or archives distributed only through GitHub Releases, configure [GitHub-Only Binary Releases](cli.md#github-only-binary-releases). The same Actions entry points preserve and independently verify every retained file before pushing release refs or publishing assets. No crates.io setup, stored token, or OIDC exchange is used. Both entry points can run with only `actions: read` and `contents: write`, since binary releases never request an identity token, unless you set [`attestations`](#attest-build-provenance). Manual default-branch dispatch, the `release` environment, and non-canceling serialization still apply.
 
 Follow [README Usage](../README.md#usage) for setup. This guide adds permissions, troubleshooting, and customization details. Examples use crate `widget`, repository `acme/widget`, and branch `main`; replace these with yours.
 
@@ -20,7 +20,7 @@ The workflow runs formatting checks, tests, and Clippy before publishing. Use [`
 
 Set `publication = "github"` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; without asset configuration, no product packaging or uploads occur. See the [complete configuration and recovery contract](cli.md#github-only-releases).
 
-Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissions, release environment, manual default-branch dispatch, full-history checkout, and serialized execution remain required. Durable upload contains the recovery bundle and run-bound source inputs instead of a `.crate`; the engine downloads and verifies those bytes before pushing. The reusable workflow retains `id-token: write` for registry compatibility, but GitHub-only mode never performs an OIDC exchange. Custom composite-action jobs can omit that permission.
+Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissions, release environment, manual default-branch dispatch, full-history checkout, and serialized execution remain required. Durable upload contains the recovery bundle and run-bound source inputs instead of a `.crate`; the engine downloads and verifies those bytes before pushing. GitHub-only mode never performs an OIDC exchange, so callers can omit `id-token: write` unless they set `attestations`.
 
 ## Publish a New Crate Once
 
@@ -116,6 +116,8 @@ The reusable workflow supplies a GitHub-hosted runner, `ubuntu-latest` unless yo
 | `contents: write` | Push release/development commits and tags, and create GitHub Releases when enabled. |
 | `id-token: write` | Request the OIDC identity accepted by the crates.io publisher. |
 
+The reusable workflow declares no permissions of its own: its job gets exactly the permissions your caller grants, so declare them in your caller as above, and grant no more. Add `attestations: write` when you set [`attestations`](#attest-build-provenance).
+
 Merge the caller workflow and any optional configuration onto the default branch. Do not use a tag-push trigger: rcr creates the release tag after crate publication.
 
 ## Run and Verify a Release
@@ -146,6 +148,8 @@ gh run download RUN_ID --repo acme/widget \
 rcr verify --name widget --release-version 0.1.1 \
   --archive ../widget-release-artifacts/widget-0.1.1.crate
 ```
+
+Add `--attestations build-provenance` to also check each released file's [build provenance attestation](#attest-build-provenance) with the GitHub CLI.
 
 Registry visibility can lag upload acceptance. A `not_visible` verification result is a successful but unverified release outcome; it does not prevent hosting/development or authorize republishing. Run the read-only verification command later. Authentication, transport, metadata, or checksum errors remain failures. See [Diagnostics and Recovery](recovery.md) before retrying partial success; do not blindly dispatch again after a failed push or hosting step.
 
@@ -217,7 +221,7 @@ jobs:
         uses: dblock/rust-crate-release@v0.3.0
 ```
 
-Insert your additional setup before the final step. The action accepts `root` (default `.`), `config`, and `version`; outputs are `name`, `version`, `archive`, `checksum`, and JSON `verification`. Keep the selected Cargo package inside its Git root and do not leave untracked tooling inside the checkout.
+Insert your additional setup before the final step. The action accepts `root` (default `.`), `config`, `version`, and [`attestations`](#attest-build-provenance); outputs are `name`, `version`, `archive`, `checksum`, and JSON `verification`. Keep the selected Cargo package inside its Git root and do not leave untracked tooling inside the checkout.
 
 The action installs the selected Rust toolchain with rustfmt and Clippy, restores Cargo dependency caches for the tool and project, and builds rcr from the reviewed source. Cached builds never replace release artifacts or publication verification. Your project must support the selected toolchain. Packaging checks run offline, so custom validators must first fetch dependencies and install required tools; normal Cargo test/Clippy runs populate the dependency cache.
 
@@ -347,6 +351,36 @@ Both entry points accept direct JSON argv inputs: `validate-command` replaces th
 
 These commands cannot replace the mandatory archive consumer check, source/commit identity checks, independent remote artifact verification, or final verification. Use a typed project runner for more elaborate provider composition.
 
+### Attest Build Provenance
+
+Both entry points accept `attestations`, a list of attestation kinds separated by spaces or commas. It is empty by default, which creates no attestations, and the only kind is `build-provenance`; any other value fails before the release starts. Set it to `build-provenance` to create a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every file the release publishes: the `.crate` archive, or the binary assets and their `.assets.json` inventory. The pinned `actions/attest-build-provenance` step runs after preparation and the artifact upload, and before the step that verifies the upload and publishes. A failed attestation therefore publishes nothing. The release step also stops before publication when `attestations` asks for `build-provenance` and the attestation step produced no attestation. A source-only GitHub release publishes no files, so it attests nothing. A dry run skips attestation, because an attestation is a lasting record of files that a dry run never publishes. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
+
+The job needs two more permissions:
+
+| Permission | Purpose |
+| --- | --- |
+| `attestations: write` | Store the attestation in the repository. |
+| `id-token: write` | Sign the attestation with the job's OIDC identity. A crates.io release already needs it. |
+
+The release step records the attestation kinds, ID, and URL in `attestation.json` in the `rcr-diagnostics-<run-id>-<attempt>` artifact before it publishes. After a successful release it adds each published file's name and SHA-256, and returns the same record under `attestation` in its JSON result. rcr does not read the attestation back to compare its subjects. To check the attestations later, add `--attestations build-provenance` to [`rcr verify`](#download-and-verify-release-files). It runs `gh attestation verify FILE --repo OWNER/REPO` for every released file beside the archive, so the GitHub CLI must be installed and signed in. The repository is `github-repository`, the Actions repository, or the GitHub remote.
+
+GitHub checks a reusable workflow's permissions against its caller before any job starts, even for a job that an input skips. A reusable workflow that asked for `attestations: write` would therefore fail for every caller that doesn't grant it. So the reusable workflow declares no permissions, and its job uses what the caller grants. For example:
+
+```yaml
+permissions:
+  actions: read
+  attestations: write
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.3.0
+    with:
+      tool-ref: v0.3.0
+      attestations: build-provenance
+```
+
 ## Terminal Callbacks
 
 The composite and reusable workflows accept `success-command` and `failure-command` as JSON argv, for example `["cargo","run","--locked","--example","notify","--"]`. Alternatively configure `success = ["program", "argument"]` and `failure = ["program", "argument"]` in `rcr.toml`. Commands execute directly in the project root without implicit shell evaluation. The terminal `always()` step covers preparation, external preservation, publication, and diagnostic-upload failures without reporting success twice. Ordinary local `rcr release` uses the same configured callbacks; preparation alone does not run them.
@@ -359,4 +393,4 @@ Library `WorkflowObserver::success` runs once after a whole composed workflow su
 
 ## Validation Limits
 
-Rust tests cover real source/installed commands, isolated Git remotes, simulated publication, and a loopback artifact service. They do not establish live OIDC, GitHub storage behavior, or your repository's permission/protection configuration. A successful real release is the end-to-end confirmation of that setup.
+Rust tests cover real source/installed commands, isolated Git remotes, simulated publication, and a loopback artifact service. They do not establish live OIDC, GitHub storage behavior, live build provenance attestations, or your repository's permission/protection configuration. A successful real release is the end-to-end confirmation of that setup.

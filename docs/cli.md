@@ -173,7 +173,7 @@ Use the existing `rcr prepare` and `rcr release` commands, or the supplied reusa
 
 The engine retains a real Git recovery bundle and explicit source inputs. Actions independently verifies the uploaded bundle/input bytes and run/attempt before pushing. The JSON result has null `archive`/`checksum` and an explicit `bundle` path. Final verification reads GitHub metadata and the remote tag against the captured release commit, not the advanced manifest or HEAD, and reports `{"status":"hosted","commit":"..."}`.
 
-Authenticate GitHub and Git push access only. No Cargo token or OIDC exchange is used. The existing reusable workflow still declares `id-token: write` for its registry mode; callers must retain that declaration when using it. A custom job using the composite action can omit that permission for GitHub-only releases. Manual/default-branch, hosted-runner, release-environment, and serialized-execution requirements are unchanged.
+Authenticate GitHub and Git push access only. No Cargo token or OIDC exchange is used. Callers of the reusable workflow and custom composite-action jobs can omit `id-token: write` for GitHub-only releases, unless they set `attestations`. Manual/default-branch, hosted-runner, release-environment, and serialized-execution requirements are unchanged.
 
 `github-release = false`, publish commands, and nonempty archive overrides (including inherited `CRATE_ARCHIVE`) are rejected. Without asset configuration, standalone `verify --archive` remains registry-only. On partial failure, inspect remote commits/tags and GitHub Releases before retrying with the original `--inputs`. Matching metadata is reusable; conflicting release metadata is never patched or overwritten. A Git push or hosted release may succeed before later failure.
 
@@ -259,7 +259,7 @@ To install a reviewed checkout instead of a published crate, use `cargo install 
 
 `prepare` and `release` accept `--release-version`, optional `--archive`, `--inputs`, and `--save-inputs`. An explicit nonempty archive wins over nonempty `CRATE_ARCHIVE`; empty values behave as unset. An invalid archive fails instead of silently rebuilding. Otherwise a matching retained archive is reused before building. Next-development validation removes inherited `CRATE_ARCHIVE`.
 
-`verify` requires `--name`, `--release-version`, and `--archive`. It compares that explicit identity and archive with registry metadata and downloaded bytes. It needs no Git repository or current manifest, writes no receipts, and does not authenticate for publication. Release-only flags are rejected.
+`verify` requires `--name`, `--release-version`, and `--archive`. It compares that explicit identity and archive with registry metadata and downloaded bytes. It needs no Git repository or current manifest, writes no receipts, and does not authenticate for publication. Release-only flags are rejected. With `--attestations build-provenance`, it also runs `gh attestation verify FILE --repo OWNER/REPO` for the archive or for every binary asset and inventory beside it, and fails on the first file without a valid [build provenance attestation](actions.md#attest-build-provenance).
 
 JSON key order is not guaranteed. Workflow phases and validation commands run in their configured order; repeated commands are not deduplicated.
 
