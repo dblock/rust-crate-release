@@ -219,3 +219,114 @@ fn rest_download_uses_real_remote_bytes_without_forwarding_authentication() -> T
     assert!(GitHubArtifacts::new(0).is_err());
     Ok(())
 }
+
+#[test]
+fn attestation_input_requires_an_attestation_only_with_build_provenance() -> Result {
+    let values = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
+    };
+    let read = |values: &BTreeMap<String, String>, source_only| {
+        attestation_input(&|key| values.get(key).cloned(), source_only)
+    };
+    for off in [values(&[]), values(&[("RCR_ATTESTATIONS", " , ")])] {
+        assert_eq!(read(&off, false)?, None);
+    }
+    let attested = values(&[
+        ("RCR_ATTESTATIONS", "build-provenance, build-provenance"),
+        ("RCR_ATTESTATION_ID", "1234"),
+        (
+            "RCR_ATTESTATION_URL",
+            "https://github.com/acme/widget/attestations/1234",
+        ),
+    ]);
+    assert_eq!(
+        read(&attested, false)?,
+        Some(json!({
+            "status":"attested","kinds":["build-provenance"],"id":"1234",
+            "url":"https://github.com/acme/widget/attestations/1234",
+        }))
+    );
+    for missing in [
+        values(&[("RCR_ATTESTATIONS", "build-provenance")]),
+        values(&[
+            ("RCR_ATTESTATIONS", "build-provenance"),
+            ("RCR_ATTESTATION_ID", ""),
+        ]),
+    ] {
+        let error = read(&missing, false).unwrap_err().to_string();
+        assert!(error.contains("nothing was published"), "{error}");
+    }
+    assert_eq!(
+        read(&values(&[("RCR_ATTESTATIONS", "build-provenance")]), true)?,
+        Some(json!({
+            "status":"skipped","kinds":["build-provenance"],
+            "reason":"a source-only GitHub release publishes no files to attest",
+        }))
+    );
+    for invalid in ["true", "provenance", "build-provenance slsa"] {
+        let error = read(&values(&[("RCR_ATTESTATIONS", invalid)]), false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("attestations accepts build-provenance, not "),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        Attestation::parse_list("build-provenance\tbuild-provenance,")?,
+        [Attestation::BuildProvenance]
+    );
+    Ok(())
+}
+
+#[test]
+fn attestation_verification_checks_every_published_file() -> TestResult {
+    use crate::package::checksum;
+    use std::cell::RefCell;
+
+    let temporary = tempfile::tempdir()?;
+    let directory = &dunce::canonicalize(temporary.path())?;
+    let asset = b"installer bytes";
+    fs::write(directory.join("installer.tar.gz"), asset)?;
+    let inventory = directory.join("product-0.1.0.assets.json");
+    fs::write(
+        &inventory,
+        serde_json::to_vec(&json!({
+            "name": "product", "version": "0.1.0", "commit": "a".repeat(40),
+            "assets": [{"filename": "installer.tar.gz", "size": asset.len(), "checksum": checksum(asset)}],
+        }))?,
+    )?;
+    let artifact = Artifact::open_assets(&inventory)?;
+    let checked = RefCell::new(Vec::new());
+    let verified = verify_attestations(&artifact, "acme/widget", &|file| {
+        checked.borrow_mut().push(file.to_owned());
+        Ok(())
+    })?;
+    assert_eq!(
+        checked.into_inner(),
+        [directory.join("installer.tar.gz"), inventory.clone()]
+    );
+    assert_eq!(verified["repository"], "acme/widget");
+    assert_eq!(verified["subjects"][0]["name"], "installer.tar.gz");
+    assert_eq!(verified["subjects"][0]["sha256"], checksum(asset));
+    assert_eq!(verified["subjects"][1]["name"], "product-0.1.0.assets.json");
+    let error = verify_attestations(&artifact, "acme/widget", &|file| {
+        if file.ends_with("installer.tar.gz") {
+            Err(Error::invalid("gh failed"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(
+            "installer.tar.gz has no valid build provenance attestation from acme/widget"
+        ),
+        "{error}"
+    );
+    Ok(())
+}

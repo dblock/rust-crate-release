@@ -478,6 +478,134 @@ mod tests {
     }
 
     #[test]
+    fn composite_attests_published_files_before_publication_only_when_asked() {
+        let action = YamlLoader::load_from_str(include_str!("../../action.yml")).unwrap();
+        assert_eq!(
+            action[0]["inputs"]["attestations"]["default"].as_str(),
+            Some("")
+        );
+        let steps = action[0]["runs"]["steps"].as_vec().unwrap();
+        let index = |name| {
+            steps
+                .iter()
+                .position(|step| step["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(index("Check Attestations Input"), 1);
+        assert!(index("Preserve Exact Release") < index("Attest Build Provenance"));
+        assert!(index("Attest Build Provenance") < index("Verify Preservation and Run Release"));
+        let attest = composite_step("Attest Build Provenance");
+        assert_eq!(attest["id"].as_str(), Some("attest"));
+        assert_eq!(
+            attest["if"].as_str(),
+            Some(
+                "steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-paths != ''"
+            )
+        );
+        assert!(
+            attest["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/attest-build-provenance@")
+        );
+        assert_eq!(
+            attest["with"]["subject-path"].as_str(),
+            Some("${{ steps.prepare.outputs.attestation-paths }}")
+        );
+        let release = composite_step("Verify Preservation and Run Release");
+        for (name, value) in [
+            ("RCR_ATTESTATIONS", "${{ inputs.attestations }}"),
+            (
+                "RCR_ATTESTATION_ID",
+                "${{ steps.attest.outputs.attestation-id }}",
+            ),
+            (
+                "RCR_ATTESTATION_URL",
+                "${{ steps.attest.outputs.attestation-url }}",
+            ),
+        ] {
+            assert_eq!(release["env"][name].as_str(), Some(value));
+        }
+        // GitHub checks a reusable workflow's permissions against every caller before any job
+        // starts, so the workflow declares none and uses what the caller grants.
+        let workflow =
+            YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();
+        assert_eq!(
+            workflow[0]["on"]["workflow_call"]["inputs"]["attestations"]["default"].as_str(),
+            Some("")
+        );
+        assert!(workflow[0]["permissions"].is_badvalue());
+        assert!(workflow[0]["jobs"]["release"]["permissions"].is_badvalue());
+        let release = workflow[0]["jobs"]["release"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"].as_str() == Some("release"))
+            .unwrap();
+        assert_eq!(
+            release["with"]["attestations"].as_str(),
+            Some("${{ inputs.attestations }}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composite_attestations_accept_only_known_kinds() {
+        use std::process::Command;
+
+        let step = composite_step("Check Attestations Input");
+        assert_eq!(step["id"].as_str(), Some("attestations"));
+        assert_eq!(
+            step["env"]["RCR_ATTESTATIONS"].as_str(),
+            Some("${{ inputs.attestations }}")
+        );
+        let script = step["run"].as_str().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        for (value, expected) in [
+            ("", Some("false")),
+            (" , ", Some("false")),
+            ("build-provenance", Some("true")),
+            ("build-provenance, build-provenance", Some("true")),
+            ("true", None),
+            ("build-provenance *", None),
+            ("build-provenance\nslsa", None),
+        ] {
+            let outputs = temporary.path().join("outputs");
+            fs::write(&outputs, "").unwrap();
+            let output = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    script,
+                ])
+                .current_dir(temporary.path())
+                .env("RCR_ATTESTATIONS", value)
+                .env("GITHUB_OUTPUT", &outputs)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "attestations={value:?}"
+            );
+            match expected {
+                Some(flag) => assert_eq!(
+                    fs::read_to_string(&outputs).unwrap(),
+                    format!("build-provenance={flag}\n")
+                ),
+                None => assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .starts_with("attestations accepts build-provenance, not ")
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn self_release_and_lint_share_rust_setup() -> Result {
         let workflow =
             YamlLoader::load_from_str(include_str!("../../.github/workflows/publish.yml"))?;

@@ -2,6 +2,25 @@
 
 ## 0.3.0 to 0.4.0
 
+[#56](https://github.com/dblock/rust-crate-release/pull/56) removes the permissions block from the reusable workflow, so that its new `attestations` input can use `attestations: write` without breaking callers that leave it off. Its job now gets exactly the permissions your caller grants, instead of only `actions: read`, `contents: write`, and `id-token: write`. A caller that grants exactly those, as the README shows, needs no change. A caller that grants more, such as `write-all` or `packages: write`, now passes it all to the release job; grant only the documented permissions:
+
+```yaml
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.4.0
+    with:
+      tool-ref: v0.4.0
+```
+
+Add `attestations: write` only when you set `attestations: build-provenance`.
+
+SDK callers that build `cli::Command::Verify` add the new `attestations` field, a list of attestation kinds to check. Pass `Vec::new()` to check none, as before.
+
 [#49](https://github.com/dblock/rust-crate-release/pull/49) adds `download` to `rcr.toml` for binary releases. Existing configurations keep their behavior. SDK callers that construct `BinaryPackage` must wrap the package command in `Some` and pass no downloads, and struct literals of `Configuration` must add `download: Vec::new()`.
 
 Before:

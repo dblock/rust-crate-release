@@ -79,6 +79,9 @@ pub enum Command {
         release_version: Version,
         #[arg(long)]
         archive: PathBuf,
+        /// Also check these attestations of each released file with `gh`, such as `build-provenance`.
+        #[arg(long, value_delimiter = ',')]
+        attestations: Vec<crate::actions::Attestation>,
     },
 }
 
@@ -260,6 +263,15 @@ impl Configuration {
         if !self.github_release {
             return Ok(None);
         }
+        self.github_repository_of(root, values)
+    }
+
+    /// The GitHub repository from configuration, Actions, or the remote, even with `github-release = false`.
+    fn github_repository_of(
+        &self,
+        root: &Path,
+        values: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>> {
         if let Some(repository) = &self.github_repository {
             return Ok(Some(repository.clone()));
         }
@@ -948,15 +960,21 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
             name,
             release_version,
             archive,
-        } => args.extend([
-            "verify".into(),
-            "--name".into(),
-            name.into(),
-            "--release-version".into(),
-            release_version.to_string().into(),
-            "--archive".into(),
-            archive.as_os_str().to_owned(),
-        ]),
+            attestations,
+        } => {
+            args.extend([
+                "verify".into(),
+                "--name".into(),
+                name.into(),
+                "--release-version".into(),
+                release_version.to_string().into(),
+                "--archive".into(),
+                archive.as_os_str().to_owned(),
+            ]);
+            for attestation in attestations {
+                args.extend(["--attestations".into(), attestation.as_str().into()]);
+            }
+        }
     }
     args
 }
@@ -1010,6 +1028,78 @@ fn downloader(
     })))
 }
 
+/// Read-only verification of an explicit released identity and archive.
+fn verify(
+    cli: &Cli,
+    root: &Path,
+    config: &Configuration,
+    name: &str,
+    release_version: &Version,
+    archive: &Path,
+) -> Result<Value> {
+    let github_only = config.publication == Publication::Github;
+    if github_only && config.assets.is_empty() {
+        return Err(Error::invalid(
+            "verify --archive is registry-only; GitHub releases are verified during release",
+        ));
+    }
+    if config.publication == Publication::Github {
+        let artifact = Artifact::open_assets(&root.join(archive))?;
+        if artifact.name() != name || artifact.version() != release_version {
+            return Err(Error::invalid(
+                "binary asset identity differs from explicit release",
+            ));
+        }
+        if let Some(path) = &cli.test_host {
+            use crate::hosting::ReleaseHost;
+            let directory = root.join(path);
+            let metadata: Value = serde_json::from_slice(&fs::read(
+                directory
+                    .join(format!("v{release_version}"))
+                    .join("release.json"),
+            )?)?;
+            let commit = artifact
+                .vcs_commit()?
+                .ok_or_else(|| Error::invalid("missing binary source commit"))?;
+            let release = crate::Release::new(
+                name,
+                release_version.clone(),
+                release_version.clone(),
+                &commit,
+                "2000/01/01",
+            )?;
+            crate::testing::DirectoryReleaseHost::new(directory)?.verify(
+                &release,
+                &commit,
+                metadata["notes"]
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("missing hosted release notes"))?,
+                &artifact,
+            )?;
+        } else {
+            let repository = config
+                .hosting_repository(root, &|key| std::env::var(key).ok())?
+                .ok_or_else(|| {
+                    Error::invalid("binary verification requires a GitHub repository")
+                })?;
+            GitHubReleaseHost::new(repository)?.verify_archive(name, release_version, &artifact)?;
+        }
+        return Ok(
+            json!({"operation":"verify","name":name,"version":release_version,
+            "verification":crate::store::Verification::Verified { checksum: artifact.checksum().into() }}),
+        );
+    }
+    let artifact = Artifact::open(&root.join(archive))?;
+    let publisher = publisher(root, cli.test_registry.as_deref(), true)?;
+    let verification =
+        config
+            .verifier()?
+            .verify_archive(name, release_version, &artifact, publisher.as_ref())?;
+    Ok(
+        json!({"operation":"verify","name":name,"version":release_version,"verification":verification}),
+    )
+}
+
 /// Configures trusted project providers/hooks without replacing CLI orchestration.
 pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) -> Result<Value> {
     if let Command::Actions { command } = &cli.command {
@@ -1030,74 +1120,37 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         name,
         release_version,
         archive,
+        attestations,
     } = &cli.command
     {
-        if github_only && config.assets.is_empty() {
-            return Err(Error::invalid(
-                "verify --archive is registry-only; GitHub releases are verified during release",
-            ));
-        }
-        if config.publication == Publication::Github {
-            let artifact = Artifact::open_assets(&root.join(archive))?;
-            if artifact.name() != name || artifact.version() != release_version {
-                return Err(Error::invalid(
-                    "binary asset identity differs from explicit release",
-                ));
-            }
-            if let Some(path) = &cli.test_host {
-                use crate::hosting::ReleaseHost;
-                let directory = root.join(path);
-                let metadata: Value = serde_json::from_slice(&fs::read(
-                    directory
-                        .join(format!("v{release_version}"))
-                        .join("release.json"),
-                )?)?;
-                let commit = artifact
-                    .vcs_commit()?
-                    .ok_or_else(|| Error::invalid("missing binary source commit"))?;
-                let release = crate::Release::new(
-                    name,
-                    release_version.clone(),
-                    release_version.clone(),
-                    &commit,
-                    "2000/01/01",
-                )?;
-                crate::testing::DirectoryReleaseHost::new(directory)?.verify(
-                    &release,
-                    &commit,
-                    metadata["notes"]
-                        .as_str()
-                        .ok_or_else(|| Error::invalid("missing hosted release notes"))?,
-                    &artifact,
-                )?;
+        let mut verified = verify(&cli, &root, &config, name, release_version, archive)?;
+        if attestations.contains(&crate::actions::Attestation::BuildProvenance) {
+            let artifact = if config.publication == Publication::Github {
+                Artifact::open_assets(&root.join(archive))?
             } else {
-                let repository = config
-                    .hosting_repository(&root, &|key| std::env::var(key).ok())?
-                    .ok_or_else(|| {
-                        Error::invalid("binary verification requires a GitHub repository")
-                    })?;
-                GitHubReleaseHost::new(repository)?.verify_archive(
-                    name,
-                    release_version,
-                    &artifact,
-                )?;
-            }
-            return Ok(
-                json!({"operation":"verify","name":name,"version":release_version,
-                "verification":crate::store::Verification::Verified { checksum: artifact.checksum().into() }}),
-            );
+                Artifact::open(&root.join(archive))?
+            };
+            let repository = config
+                .github_repository_of(&root, &|key| std::env::var(key).ok())?
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "attestation verification requires github-repository or a GitHub remote",
+                    )
+                })?;
+            verified["attestations"] =
+                crate::actions::verify_attestations(&artifact, &repository, &|file| {
+                    let file = file
+                        .to_str()
+                        .ok_or_else(|| Error::invalid("non-UTF-8 release file path"))?;
+                    crate::command::run(
+                        &root,
+                        "gh",
+                        &["attestation", "verify", file, "--repo", &repository],
+                    )
+                    .map(drop)
+                })?;
         }
-        let artifact = Artifact::open(&root.join(archive))?;
-        let publisher = publisher(&root, cli.test_registry.as_deref(), true)?;
-        let verification = config.verifier()?.verify_archive(
-            name,
-            release_version,
-            &artifact,
-            publisher.as_ref(),
-        )?;
-        return Ok(
-            json!({"operation":"verify","name":name,"version":release_version,"verification":verification}),
-        );
+        return Ok(verified);
     }
     let (operation, args) = match cli.command {
         Command::Prepare(args) => ("prepare", args),
