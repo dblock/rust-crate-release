@@ -239,7 +239,7 @@ Both entry points accept an optional `setup-command` as JSON argv. For a project
 setup-command: '["cargo", "xtask", "setup"]'
 ```
 
-The command runs once in the project root after Rust/tool installation and the caller guard, before preparation or validation. Use it to install your dependencies and tools; other consumers do not inherit them. A failure blocks preparation and publication and selects the failure callback. Setup must leave the source tree clean. Empty input skips setup; shell syntax requires an explicit shell program in argv.
+The command runs once in the project root after Rust/tool installation and the caller guard, before preparation or validation. Use it to install your dependencies and tools; other consumers do not inherit them. A failure blocks preparation and publication and selects the failure callback. Setup must leave the source tree clean: rcr checks the checkout right after it runs. Untracked output fails with the `.gitignore` lines to add, such as `/vendor/`, one per untracked file or folder. Changed tracked files fail with their paths, since `.gitignore` cannot hide them. Empty input skips setup; shell syntax requires an explicit shell program in argv.
 
 ### Run on a Pinned Runner or Container
 
@@ -330,6 +330,7 @@ Give the files of different artifacts different names, since two files at the sa
 
 Every run, including a dry run, checks the release prerequisites after setup and before preparation. The check changes nothing, so missing permissions fail before any edit, push, or publication. It checks:
 
+- **Clean checkout:** the checkout must have no changes after setup and tool installation. Untracked files fail with the `.gitignore` lines to add, as after [`setup-command`](#customize-release-phases), so a dry run catches setup output that `.gitignore` is missing.
 - **Trusted publishing:** rcr exchanges the job's OIDC token at crates.io exactly as publication does, then revokes the short-lived token unused. Success means the job has `id-token: write` and a crates.io trusted publisher matches the repository, workflow, and environment. GitHub-only publication and a `publish-command` skip this check, since neither uses crates.io trusted publishing.
 - **Push access:** `git push --dry-run` of the checked-out commit to the release branch fails without `contents: write`, or when the branch moved since dispatch. It sends nothing.
 - **Repository rules:** rcr reads the [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) for the release branch and the `vX.Y.Z` tag. Branch rules that require pull requests, status checks, signed commits, deployments, or a merge queue, or that restrict updates, fail the check. So do tag rules that restrict creation or require signatures. Rules the token is exempt from or can always bypass are fine. Other rule types, such as commit message, author email, file path, or linear history rules, are not checked.

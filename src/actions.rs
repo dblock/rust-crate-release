@@ -116,6 +116,7 @@ pub(crate) fn run(
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+        Git::check_clean_checkout(&root)?;
         return Ok(json!({"operation":"actions-setup","skipped":command.is_none()}));
     }
     let git = Git::new(&root, environment("RCR_DEFAULT_BRANCH")?, "origin")?;
@@ -224,7 +225,9 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     let branch = config.release_branch(root, &default)?;
     let publish_command = std::env::var("RCR_PUBLISH_COMMAND").is_ok_and(|value| !value.is_empty())
         || config.publish_command.is_some();
-    let mut checks = vec![if config.publication == Publication::Github {
+    let git = Git::new(root, &branch, &config.remote)?;
+    let mut checks = vec![Git::check_clean_checkout(root)?];
+    checks.push(if config.publication == Publication::Github {
         "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
     } else if publish_command {
         "Skipped crates.io trusted publishing: publish-command owns authentication".to_owned()
@@ -239,8 +242,8 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
             }
             Err(error) => return Err(error),
         }
-    }];
-    checks.push(Git::new(root, &branch, &config.remote)?.check_push()?);
+    });
+    checks.push(git.check_push()?);
     let version = match std::env::var("RCR_VERSION")
         .ok()
         .filter(|value| !value.is_empty())
