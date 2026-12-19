@@ -139,6 +139,8 @@ pub struct Configuration {
     pub assets: Vec<String>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
     pub generated_files: Vec<String>,
+    /// Other workspace members released with the manifest package, under its version and tag.
+    pub crates: Vec<String>,
     /// Files whose captured version follows the package: the release version, then the next development version.
     pub version_references: Vec<Reference>,
     /// Files whose captured version points at the latest release, updated only to the release version.
@@ -181,6 +183,7 @@ impl Default for Configuration {
             artifact_check_command: None,
             assets: Vec::new(),
             generated_files: Vec::new(),
+            crates: Vec::new(),
             version_references: Vec::new(),
             release_references: Vec::new(),
             download: Vec::new(),
@@ -366,6 +369,20 @@ impl Configuration {
                 ));
             }
             _ => {}
+        }
+        for name in &config.crates {
+            crate::package::validate_name(name).map_err(|_| {
+                Error::invalid(format!("crates lists an invalid package name {name:?}"))
+            })?;
+        }
+        if !config.crates.is_empty()
+            && (matches!(config.workflow, Mode::Semantic)
+                || config.publication == Publication::Github
+                || config.publish_command.is_some())
+        {
+            return Err(Error::invalid(
+                "crates needs the numeric workflow and crates.io publication without publish-command",
+            ));
         }
         if config.branches.iter().any(String::is_empty) {
             return Err(Error::invalid("branches requires nonempty branch names"));
@@ -1238,10 +1255,18 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     "binary asset configuration requires publication = \"github\"",
                 ));
             }
-            Arc::new(
-                CargoPackage::from_manifest(root.join(&config.manifest))?
-                    .generated_files(config.generated_files.clone())?,
-            )
+            let package = CargoPackage::from_manifest(root.join(&config.manifest))?
+                .generated_files(config.generated_files.clone())?;
+            if config.crates.is_empty() {
+                Arc::new(package)
+            } else {
+                if archive_option(&root, args.archive.clone()).is_some() {
+                    return Err(Error::invalid(
+                        "a release of several crates does not accept an archive override",
+                    ));
+                }
+                Arc::new(crate::package::CrateSet::new(package, &config.crates)?)
+            }
         }
     };
     let directory = cli
@@ -1342,7 +1367,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 preserver.binary_assets()
             }
         } else {
-            preserver
+            preserver.crates(config.crates.clone())
         });
     }
     if let Some(repository) = hosting_repository {
@@ -1383,6 +1408,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         config.publish_command
     };
     if let Some(argv) = phase_command("RCR_PUBLISH_COMMAND", configured_publisher)? {
+        if !config.crates.is_empty() {
+            return Err(Error::invalid(
+                "a release of several crates does not accept publish-command",
+            ));
+        }
         workflow.components.publisher =
             Some(Arc::new(CommandPublisher {
                 root: root.clone(),
@@ -1423,7 +1453,18 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         ($output:expr) => {{
             let output = $output?;
             let archive = output.artifact();
+            let crates = match archive {
+                Some(_) => workflow
+                    .components
+                    .package
+                    .companions(workflow.components.store.directory(), output.release().version())?
+                    .iter()
+                    .map(|companion| companion.path().to_owned())
+                    .collect(),
+                None => Vec::new(),
+            };
             Ok(json!({
+                "crates":crates,
                 "operation":operation,"name":output.release().name(),"version":output.release().version(),
                 "commit":output.commit(),"archive":archive.map(Artifact::path),"checksum":archive.map(Artifact::checksum),
                 "bundle":workflow.components.store.directory().join(format!("{}-{}.bundle", output.release().name(), output.release().version())),
@@ -1689,6 +1730,19 @@ mod tests {
             (
                 "workflow = \"semantic\"\nnext-version = \"2.0.0-rc.1\"\n",
                 "semantic releases do not accept a prerelease next-version",
+            ),
+            ("crates = [\"\"]\n", "crates lists an invalid package name"),
+            (
+                "workflow = \"semantic\"\ncrates = [\"core\"]\n",
+                "crates needs the numeric workflow",
+            ),
+            (
+                "publication = \"github\"\ncrates = [\"core\"]\n",
+                "crates.io publication",
+            ),
+            (
+                "publish-command = [\"publish\"]\ncrates = [\"core\"]\n",
+                "without publish-command",
             ),
         ] {
             fs::write(root.join("rcr.toml"), source)?;

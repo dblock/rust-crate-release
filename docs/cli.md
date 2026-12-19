@@ -65,6 +65,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `changelog-format = "github-release-notes"` | Capture GitHub's PR-based generated notes during preparation instead of using a changelog file; requires GitHub authentication. See [GitHub Release Notes](changelogs.md#github-release-notes). |
 | `workflow = "semantic"` | Choose versions and notes from [commit messages](semantic.md). |
 | `manifest = "crates/widget/Cargo.toml"` | Select a workspace member with an explicit version. |
+| `crates = ["widget-core"]` | Release other workspace members with the `manifest` package, under one version and tag. See [Several Crates per Release](#several-crates-per-release). |
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
 | `github-repository = "acme/widget"` | Override automatic GitHub repository discovery. |
@@ -114,6 +115,27 @@ A numeric release can publish a SemVer prerelease, such as `1.2.0-rc.1`. Set it 
 - With `next-version = "patch"`, the next development version is the next prerelease: `1.2.0-rc.1` becomes `1.2.0-rc.2`, and a prerelease that doesn't end in a number gains one, so `1.2.0-beta` becomes `1.2.0-beta.1`.
 
 To release the final version, set the manifest version to `1.2.0`, refresh `Cargo.lock`, and release as usual; or pass `1.2.0` as the explicit version. Semantic workflows release only stable versions and reject a prerelease manifest version or override. Build metadata, such as `1.2.0+build.1`, is rejected in every workflow.
+
+### Several Crates per Release
+
+To release workspace members together with one shared version, list them by package name in `crates`, beside the `manifest` package:
+
+```toml
+manifest = "widget/Cargo.toml"
+crates = ["widget-core", "widget-macros"]
+```
+
+The `manifest` package names the release, its `vX.Y.Z` tag, and its GitHub Release; there is one of each for all the crates. Every listed crate must be a publishable workspace member with its own literal `version` equal to the `manifest` package's version. rcr then releases them together:
+
+- Version edits set the release version, and later the next development version, in every crate, in the path dependency requirements on them, and in `Cargo.lock`.
+- One `cargo package` invocation packages every crate, so Cargo compiles each one against the others before any of them is published. Each archive goes through the same identity, commit, and [content](#archive-contents) checks. `generated-files` applies to the `manifest` package only.
+- rcr publishes the crates in dependency order, dev-dependencies included, and waits until the registry lists each one before publishing the crates that depend on it, because crates.io rejects a crate whose dependency it doesn't know yet. A crate that doesn't appear in time stops the release; run it again to continue. Crates that depend on each other in a cycle can't be released together.
+- Each upload exchanges its own short-lived crates.io token and runs the authentication hooks, so every crate needs its own [trusted publisher](actions.md#configure-the-cratesio-publisher). A crate that the registry already has is reused without one.
+- A retry reuses every crate that the registry already has with the same bytes and publishes the rest. A crate whose published bytes differ stops the release. When a retry finds the `manifest` archive but not another crate's archive, it packages again and keeps the archives whose bytes match.
+- In GitHub Actions, the upload preserves every archive and rcr verifies them all before publication. With [`attestations: build-provenance`](actions.md#attest-build-provenance), every archive is attested.
+- The final verification checks every crate.
+
+`crates` needs the numeric workflow and crates.io publication. It doesn't work with `publication = "github"`, `publish-command`, or an archive override. A crate that depends on another crate of the release skips the isolated consumer check, because that dependency is not in any registry yet; Cargo's packaging has already compiled it against the others. The GitHub Release attaches only the `manifest` package's archive. To verify a crate later, run `rcr verify` with its name and archive.
 
 ### Repository Discovery
 

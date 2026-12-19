@@ -1206,3 +1206,44 @@ fn next_patch_version_after_a_prerelease_is_the_next_prerelease() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn indexed_waits_for_the_registry_listing_without_downloading() -> Result {
+    let project = GitProject::cargo_library()?;
+    let artifact = CargoPackage::new(project.root())?.build(
+        &project.temporary_directory().join("artifacts"),
+        1_762_000_000,
+    )?;
+    let release = Release::new(
+        artifact.name(),
+        artifact.version().clone(),
+        artifact.version().clone(),
+        "a".repeat(40),
+        "2026/11/11",
+    )?;
+    let registry = LocalRegistry::new(project.temporary_directory().join("registry"))?;
+    let verifier = RegistryVerifier::new(2, Duration::ZERO)?;
+    assert!(matches!(
+        verifier.indexed(&release, &artifact, &registry)?,
+        Verification::NotVisible { attempts: 2 }
+    ));
+    registry.publish(&artifact, &crate::execution::LocalExecutionProvider)?;
+    assert_eq!(
+        verifier.indexed(&release, &artifact, &registry)?,
+        Verification::Verified {
+            checksum: artifact.checksum().into()
+        }
+    );
+    // Another archive of the same version conflicts with the listed checksum.
+    let other = GitProject::cargo_library()?;
+    fs::write(
+        other.root().join("src/lib.rs"),
+        "pub fn answer() -> u8 {\n    43\n}\n",
+    )?;
+    let conflicting = CargoPackage::new(other.root())?.build(
+        &other.temporary_directory().join("artifacts"),
+        1_762_000_000,
+    )?;
+    assert!(verifier.indexed(&release, &conflicting, &registry).is_err());
+    Ok(())
+}
