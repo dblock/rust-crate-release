@@ -18,7 +18,7 @@ The workflow runs formatting checks, tests, and Clippy before publishing. Use [`
 
 ## GitHub-Only Releases
 
-Set `publication = "github"` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; without asset configuration, no product packaging or uploads occur. See the [complete configuration and recovery contract](cli.md#github-only-releases).
+Set `publication = ["github"]` in `rcr.toml` to skip Cargo packaging and all registry publication/authentication. The same reusable workflow and `config` input run validation, version/changelog updates, Git tag and GitHub Release creation, then optional next development. Private workspace members are supported with an explicit `manifest`; without asset configuration, no product packaging or uploads occur. See the [complete configuration and recovery contract](cli.md#github-only-releases).
 
 Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissions, release environment, manual default-branch dispatch, full-history checkout, and serialized execution remain required. Durable upload contains the recovery bundle and run-bound source inputs instead of a `.crate`; the engine downloads and verifies those bytes before pushing. GitHub-only mode never performs an OIDC exchange, so callers can omit `id-token: write` unless they set `attestations`.
 
@@ -318,7 +318,7 @@ jobs:
 The project's `rcr.toml` downloads both artifacts and builds the Linux binary in the release job:
 
 ```toml
-publication = "github"
+publication = ["github"]
 package-command = ["bash", "-c", "cargo build --locked --release && cp target/release/widget target/release-assets/widget-x86_64-unknown-linux-gnu"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
 assets = ["target/release-assets/*"]

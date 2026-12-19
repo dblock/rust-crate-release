@@ -170,8 +170,7 @@ pub(crate) fn run(
     let inputs = directory.join("source-inputs.json");
     let attestation = if matches!(mode, ActionCommand::Release) {
         // A source-only GitHub release publishes no files to attest.
-        let source_only =
-            config.publication == crate::cli::Publication::Github && config.assets.is_empty();
+        let source_only = config.github_only() && config.assets.is_empty();
         attestation_input(&|key| std::env::var(key).ok(), source_only)?
     } else {
         None
@@ -378,7 +377,7 @@ pub(crate) fn verify_attestations(
 
 /// Checks what the release needs from GitHub and the registry before any edit, push, or publication.
 fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Result<Value> {
-    use crate::cli::{Mode, Publication};
+    use crate::cli::Mode;
     use crate::package::{CargoPackage, PackageProject};
     let default = config.branch(root, &|key| std::env::var(key).ok())?;
     let branch = config.release_branch(root, &default)?;
@@ -386,7 +385,7 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         || config.publish_command.is_some();
     let git = Git::new(root, &branch, &config.remote)?;
     let mut checks = vec![Git::check_clean_checkout(root)?];
-    checks.push(if config.publication == Publication::Github {
+    checks.push(if config.github_only() {
         "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
     } else if publish_command {
         "Skipped crates.io trusted publishing: publish-command owns authentication".to_owned()
@@ -412,7 +411,7 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         })?),
         None if matches!(config.workflow, Mode::Numeric) => {
             let manifest = root.join(&config.manifest);
-            let package = if config.publication == Publication::Github {
+            let package = if config.github_only() {
                 CargoPackage::for_github_release(root, manifest)?
             } else {
                 CargoPackage::from_manifest(manifest)?

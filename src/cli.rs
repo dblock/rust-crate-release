@@ -111,12 +111,62 @@ pub enum Mode {
     Semantic,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+/// A destination of a release, listed in `publication`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Publication {
-    #[default]
-    Registry,
+    /// The crate archive on crates.io, or the registry `publish-command` uploads to.
+    CratesIo,
+    /// A GitHub Release of the tag.
     Github,
+}
+
+impl Publication {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CratesIo => "crates-io",
+            Self::Github => "github",
+        }
+    }
+}
+
+/// Spells a publication list the way `rcr.toml` does, such as `["crates-io", "github"]`.
+pub fn publication_list(publication: &[Publication]) -> String {
+    let names: Vec<_> = publication
+        .iter()
+        .map(|destination| format!("{:?}", destination.as_str()))
+        .collect();
+    format!("[{}]", names.join(", "))
+}
+
+/// Rejects configuration keys and values that earlier releases accepted, naming their replacement.
+fn check_replaced_keys(table: &toml::Table) -> Result {
+    if let Some(value) = table.get("publication").and_then(toml::Value::as_str) {
+        let replacement = match value {
+            "registry" => Some("publication = [\"crates-io\", \"github\"]"),
+            "github" => Some("publication = [\"github\"]"),
+            _ => None,
+        };
+        return Err(Error::invalid(match replacement {
+            Some(replacement) => format!(
+                "publication is a list of destinations now; replace publication = {value:?} with {replacement}"
+            ),
+            None => format!(
+                "publication is a list of destinations, such as [\"crates-io\", \"github\"], not {value:?}"
+            ),
+        }));
+    }
+    if let Some(value) = table.get("github-release") {
+        let replacement = if value.as_bool() == Some(false) {
+            "replace github-release = false with publication = [\"crates-io\"]"
+        } else {
+            "remove it; publication = [\"crates-io\", \"github\"] is the default"
+        };
+        return Err(Error::invalid(format!(
+            "github-release is replaced by the publication list; {replacement}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -133,7 +183,8 @@ pub enum ChangelogFormat {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Configuration {
-    pub publication: Publication,
+    /// Where a release goes: `crates-io`, `github`, or both, the default.
+    pub publication: Vec<Publication>,
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
@@ -167,8 +218,6 @@ pub struct Configuration {
     pub sections: Vec<String>,
     pub next_version: Option<String>,
     pub validation: Vec<Vec<String>>,
-    /// Enables hosting when a GitHub repository is configured or discovered.
-    pub github_release: bool,
     pub github_repository: Option<String>,
     pub artifact_directory: Option<PathBuf>,
     pub verification_attempts: usize,
@@ -178,7 +227,7 @@ pub struct Configuration {
 impl Default for Configuration {
     fn default() -> Self {
         Self {
-            publication: Publication::Registry,
+            publication: vec![Publication::CratesIo, Publication::Github],
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
@@ -205,7 +254,6 @@ impl Default for Configuration {
             sections: Vec::new(),
             next_version: None,
             validation: CommandValidator::default().commands,
-            github_release: true,
             github_repository: None,
             artifact_directory: None,
             verification_attempts: 6,
@@ -258,18 +306,28 @@ impl Configuration {
         Ok(current)
     }
 
+    /// Whether the release goes to GitHub only, with no crate archive on crates.io.
+    pub fn github_only(&self) -> bool {
+        !self.publication.contains(&Publication::CratesIo)
+    }
+
+    /// Whether the release creates a GitHub Release.
+    pub fn github_release(&self) -> bool {
+        self.publication.contains(&Publication::Github)
+    }
+
     fn hosting_repository(
         &self,
         root: &Path,
         values: &impl Fn(&str) -> Option<String>,
     ) -> Result<Option<String>> {
-        if !self.github_release {
+        if !self.github_release() {
             return Ok(None);
         }
         self.github_repository_of(root, values)
     }
 
-    /// The GitHub repository from configuration, Actions, or the remote, even with `github-release = false`.
+    /// The GitHub repository from configuration, Actions, or the remote, even without `github` in `publication`.
     fn github_repository_of(
         &self,
         root: &Path,
@@ -296,22 +354,33 @@ impl Configuration {
     pub fn load(root: &Path, explicit: Option<&Path>) -> Result<Self> {
         let path = root.join(explicit.unwrap_or_else(|| Path::new("rcr.toml")));
         let config: Self = match fs::read_to_string(path) {
-            Ok(source) => toml::from_str(&source).map_err(|error: toml::de::Error| {
-                Error::invalid(format!("invalid rcr configuration: {}", error.message()))
-            })?,
+            Ok(source) => {
+                let invalid = |error: toml::de::Error| {
+                    Error::invalid(format!("invalid rcr configuration: {}", error.message()))
+                };
+                check_replaced_keys(&toml::from_str(&source).map_err(invalid)?)?;
+                toml::from_str(&source).map_err(invalid)?
+            }
             Err(error) if explicit.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
                 Self::default()
             }
             Err(error) => return Err(error.into()),
         };
-        if config.publication == Publication::Github
-            && (!config.github_release || config.publish_command.is_some())
-        {
+        let mut destinations = config.publication.clone();
+        destinations.sort();
+        destinations.dedup();
+        if destinations.is_empty() || destinations.len() != config.publication.len() {
+            return Err(Error::invalid(format!(
+                "publication lists each destination once, such as [\"crates-io\", \"github\"], not {}",
+                publication_list(&config.publication)
+            )));
+        }
+        if config.github_only() && config.publish_command.is_some() {
             return Err(Error::invalid(
-                "GitHub-only publication requires hosting and forbids publish-command",
+                "publication = [\"github\"] publishes no crate archive, so it forbids publish-command",
             ));
         }
-        if config.publication == Publication::Github && !config.generated_files.is_empty() {
+        if config.github_only() && !config.generated_files.is_empty() {
             return Err(Error::invalid(
                 "generated-files applies to crate archives, which GitHub-only publication does not build",
             ));
@@ -377,7 +446,7 @@ impl Configuration {
         }
         if !config.crates.is_empty()
             && (matches!(config.workflow, Mode::Semantic)
-                || config.publication == Publication::Github
+                || config.github_only()
                 || config.publish_command.is_some())
         {
             return Err(Error::invalid(
@@ -1062,13 +1131,13 @@ fn verify(
     release_version: &Version,
     archive: &Path,
 ) -> Result<Value> {
-    let github_only = config.publication == Publication::Github;
+    let github_only = config.github_only();
     if github_only && config.assets.is_empty() {
         return Err(Error::invalid(
             "verify --archive is registry-only; GitHub releases are verified during release",
         ));
     }
-    if config.publication == Publication::Github {
+    if config.github_only() {
         let artifact = Artifact::open_assets(&root.join(archive))?;
         if artifact.name() != name || artifact.version() != release_version {
             return Err(Error::invalid(
@@ -1132,7 +1201,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     }
     let root = dunce::canonicalize(&cli.root)?;
     let config = Configuration::load(&root, cli.config.as_deref())?;
-    let github_only = config.publication == Publication::Github;
+    let github_only = config.github_only();
     if cli.test_registry.is_none()
         && (cli.test_host.is_some() && !github_only
             || cli.test_artifact_api.is_some() && (!github_only || cli.test_host.is_none()))
@@ -1150,7 +1219,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     {
         let mut verified = verify(&cli, &root, &config, name, release_version, archive)?;
         if attestations.contains(&crate::actions::Attestation::BuildProvenance) {
-            let artifact = if config.publication == Publication::Github {
+            let artifact = if config.github_only() {
                 Artifact::open_assets(&root.join(archive))?
             } else {
                 Artifact::open(&root.join(archive))?
@@ -1182,9 +1251,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         Command::Release(args) => ("release", args),
         Command::Verify { .. } | Command::Actions { .. } => unreachable!(),
     };
-    if config.publication == Publication::Github
-        && archive_option(&root, args.archive.clone()).is_some()
-    {
+    if config.github_only() && archive_option(&root, args.archive.clone()).is_some() {
         return Err(Error::invalid(
             "binary asset overrides are unsupported; use retained source-bound assets",
         ));
@@ -1241,7 +1308,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         }
         if !config.download.is_empty() {
             return Err(Error::invalid(
-                "download requires publication = \"github\" and nonempty assets",
+                "download requires publication = [\"github\"] and nonempty assets",
             ));
         }
         if github_only {
@@ -1252,7 +1319,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         } else {
             if !config.assets.is_empty() {
                 return Err(Error::invalid(
-                    "binary asset configuration requires publication = \"github\"",
+                    "binary asset configuration requires publication = [\"github\"]",
                 ));
             }
             let package = CargoPackage::from_manifest(root.join(&config.manifest))?
@@ -1609,20 +1676,78 @@ mod tests {
     }
 
     #[test]
+    fn publication_lists_the_destinations_of_a_release() -> Result {
+        let project = GitProject::cargo_library()?;
+        let load = |source: &str| {
+            fs::write(project.root().join("rcr.toml"), source)?;
+            Configuration::load(project.root(), None)
+        };
+        let default = load("")?;
+        assert_eq!(
+            default.publication,
+            [Publication::CratesIo, Publication::Github]
+        );
+        assert!(!default.github_only() && default.github_release());
+        let both = load("publication = [\"github\", \"crates-io\"]\n")?;
+        assert!(!both.github_only() && both.github_release());
+        let github = load("publication = [\"github\"]\n")?;
+        assert!(github.github_only() && github.github_release());
+        let crates_io = load("publication = [\"crates-io\"]\n")?;
+        assert!(!crates_io.github_only() && !crates_io.github_release());
+        assert_eq!(
+            publication_list(&default.publication),
+            "[\"crates-io\", \"github\"]"
+        );
+        for (source, message) in [
+            (
+                "publication = \"github\"\n",
+                "publication is a list of destinations now; replace publication = \"github\" with publication = [\"github\"]",
+            ),
+            (
+                "publication = \"registry\"\n",
+                "publication is a list of destinations now; replace publication = \"registry\" with publication = [\"crates-io\", \"github\"]",
+            ),
+            (
+                "publication = \"gitlab\"\n",
+                "publication is a list of destinations, such as [\"crates-io\", \"github\"], not \"gitlab\"",
+            ),
+            (
+                "github-release = false\n",
+                "github-release is replaced by the publication list; replace github-release = false with publication = [\"crates-io\"]",
+            ),
+            (
+                "github-release = true\n",
+                "github-release is replaced by the publication list; remove it; publication = [\"crates-io\", \"github\"] is the default",
+            ),
+            (
+                "publication = []\n",
+                "publication lists each destination once, such as [\"crates-io\", \"github\"], not []",
+            ),
+            (
+                "publication = [\"crates-io\", \"crates-io\"]\n",
+                "publication lists each destination once, such as [\"crates-io\", \"github\"], not [\"crates-io\", \"crates-io\"]",
+            ),
+        ] {
+            assert_eq!(load(source).unwrap_err().to_string(), message, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn downloads_require_binary_github_releases_and_replace_the_package_command() -> Result {
         let project = GitProject::cargo_library()?;
         let root = project.root().to_str().unwrap();
-        let github = "publication = \"github\"\ngithub-repository = \"owner/repo\"\n";
+        let github = "publication = [\"github\"]\ngithub-repository = \"owner/repo\"\n";
         let check = "artifact-check-command = [\"true\"]\nassets = [\"target/in/*\"]\n";
         let artifact = "[[download]]\nartifact = \"binary-*\"\ninto = \"target/in\"\n";
         for (config, message) in [
             (
                 artifact.to_owned(),
-                "download requires publication = \"github\"",
+                "download requires publication = [\"github\"]",
             ),
             (
                 format!("{github}{artifact}"),
-                "download requires publication = \"github\"",
+                "download requires publication = [\"github\"]",
             ),
             (
                 format!("{github}{check}"),
@@ -1698,7 +1823,7 @@ mod tests {
             config.hosting_repository(root, &|key| values.get(key).cloned())?,
             Some("override/project".into())
         );
-        config.github_release = false;
+        config.publication = vec![Publication::CratesIo];
         assert_eq!(config.hosting_repository(root, &|_| None)?, None);
         Ok(())
     }
@@ -1737,7 +1862,7 @@ mod tests {
                 "crates needs the numeric workflow",
             ),
             (
-                "publication = \"github\"\ncrates = [\"core\"]\n",
+                "publication = [\"github\"]\ncrates = [\"core\"]\n",
                 "crates.io publication",
             ),
             (

@@ -190,7 +190,7 @@ fn main() {
         ),
         (
             "rcr.toml",
-            "publication = \"github\"\nmanifest = \"product/Cargo.toml\"\npackage-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"package\"]\nartifact-check-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"check\", \"{artifact-directory}\", \"{release-version}\"]\nassets = [\"target/package/installer.tar.gz\", \"target/package/SHA256SUMS\"]\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
+            "publication = [\"github\"]\nmanifest = \"product/Cargo.toml\"\npackage-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"package\"]\nartifact-check-command = [\"cargo\", \"run\", \"--locked\", \"--offline\", \"--package\", \"xtask\", \"--\", \"check\", \"{artifact-directory}\", \"{release-version}\"]\nassets = [\"target/package/installer.tar.gz\", \"target/package/SHA256SUMS\"]\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
         ),
     ])?;
     let generated = Command::new("cargo")
@@ -985,7 +985,7 @@ fn github_project() -> Result<GitProject> {
     }
     fs::write(
         root.join("rcr.toml"),
-        "publication = \"github\"\nmanifest = \"product/Cargo.toml\"\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
+        "publication = [\"github\"]\nmanifest = \"product/Cargo.toml\"\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\n",
     )?;
     let lock = Command::new("cargo")
         .args(["generate-lockfile", "--offline"])
@@ -1237,8 +1237,6 @@ fn check_configuration(binary: &Path) -> Result {
         "validation = []\n",
         "verification-attempts = 0\n",
         "timezone = \"not-a-zone\"\n",
-        "publication = \"github\"\ngithub-release = false\n",
-        "publication = \"github\"\npublish-command = [\"must-not-run\"]\n",
         "branches = [\"\"]\n",
         "workflow = \"semantic\"\nbranches = [\"master\"]\n",
         "release-notes = \"pull-requests\"\n",
@@ -1275,9 +1273,49 @@ fn check_configuration(binary: &Path) -> Result {
             "generated-files entries must be relative glob patterns",
         ),
         (
-            "publication = \"github\"\ngenerated-files = [\"src/lib.rs\"]\n",
+            "publication = [\"github\"]\ngenerated-files = [\"src/lib.rs\"]\n",
             true,
             "generated-files applies to crate archives",
+        ),
+        (
+            "publication = \"github\"\n",
+            true,
+            "replace publication = \"github\" with publication = [\"github\"]",
+        ),
+        (
+            "publication = \"registry\"\n",
+            true,
+            "replace publication = \"registry\" with publication = [\"crates-io\", \"github\"]",
+        ),
+        (
+            "github-release = false\n",
+            true,
+            "replace github-release = false with publication = [\"crates-io\"]",
+        ),
+        (
+            "github-release = true\n",
+            true,
+            "remove it; publication = [\"crates-io\", \"github\"] is the default",
+        ),
+        (
+            "publication = []\n",
+            true,
+            "publication lists each destination once",
+        ),
+        (
+            "publication = [\"github\", \"github\"]\n",
+            true,
+            "publication lists each destination once",
+        ),
+        (
+            "publication = [\"npm\"]\n",
+            true,
+            "invalid rcr configuration",
+        ),
+        (
+            "publication = [\"github\"]\npublish-command = [\"must-not-run\"]\n",
+            true,
+            "publication = [\"github\"] publishes no crate archive, so it forbids publish-command",
         ),
     ] {
         let path = fixture.temporary_directory().join("github-notes.toml");
@@ -1818,7 +1856,7 @@ fn check_action(binary: &Path) -> Result {
     {
         fs::write(
             fixture.root().join("rcr.toml"),
-            "github-release = false\ngithub-repository = \"fixture/attested\"\n",
+            "publication = [\"crates-io\"]\ngithub-repository = \"fixture/attested\"\n",
         )?;
         check_attestation_verification(
             &|| {
