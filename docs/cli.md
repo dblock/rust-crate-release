@@ -68,6 +68,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `default-branch = "main"` | Override automatic default-branch discovery. |
 | `branches = ["main", "1-2-stable"]` | Release from these exact branches instead of only the default branch. See [Patch Branches](#patch-branches). |
 | `github-repository = "acme/widget"` | Override automatic GitHub repository discovery. |
+| `generated-files = ["src/bindings.rs"]` | Allow crate archive files that a build generates or downloads instead of committing them. See [Archive Contents](#archive-contents). |
 | `[[download]]` | Download files that other jobs, releases, or pinned URLs provide into a binary release. See [Download Files Built Elsewhere](#download-files-built-elsewhere). |
 
 Unknown settings, invalid values, and incompatible changelog/workflow choices are rejected. Validation commands are argument arrays, not shell scripts; use an explicit shell command if you need shell syntax.
@@ -123,6 +124,18 @@ A GitHub Release created from a listed branch other than the default is not mark
 In GitHub Actions, dispatch the release workflow from the maintenance branch, for example `gh workflow run release.yml --ref 1-2-stable`. See [Release a Patch From a Maintenance Branch](actions.md#release-a-patch-from-a-maintenance-branch).
 
 GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `github-release = false` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
+
+### Archive Contents
+
+Before publication, rcr checks that every file in the crate archive matches Git at the release commit, byte for byte. Cargo writes `Cargo.toml`, `Cargo.lock`, and `.cargo_vcs_info.json` itself, so they are not compared. A release fails when the archive holds a file that Git doesn't track or whose bytes differ, and the error names each file.
+
+If a build generates or downloads files that the crate ships, list them with `generated-files`. Each entry is a glob relative to the package root, where `*` stops at `/` and `**` crosses it. Entries cover only files that Git doesn't track, and each must match a file in the archive:
+
+```toml
+generated-files = ["src/bindings.rs", "data/**"]
+```
+
+Cargo marks an archive with such files as dirty. rcr accepts it only when `generated-files` is set, because the check proves that every other file matches Git. See [Archive Contents](cargo.md#archive-contents) for details.
 
 ### GitHub-Only Releases
 

@@ -1220,11 +1220,21 @@ impl Step<Committed> for BuildStep {
                     .build(directory, data.capture.inputs.source_date_epoch)?
             };
             assert_artifact(&data.release, &artifact)?;
-            if artifact.vcs_commit()?.as_deref() != Some(data.release_commit()?) {
+            let commit = match artifact.vcs_source()? {
+                Some((_, true)) if !components.package.allows_generated_files() => {
+                    return Err(Error::invalid("Cargo archive records dirty source"));
+                }
+                Some((commit, _)) => Some(commit),
+                None => None,
+            };
+            if commit.as_deref() != Some(data.release_commit()?) {
                 return Err(Error::invalid(
                     "archive VCS identity differs from prepared release commit",
                 ));
             }
+            components
+                .package
+                .audit_contents(&artifact, data.release_commit()?)?;
             components.package.verify_consumer(&artifact)?;
             components.repository.assert_clean()?;
             data.artifact = Some(artifact);

@@ -134,6 +134,8 @@ pub struct Configuration {
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
+    /// Crate archive files that a build generates or downloads instead of taking them from Git.
+    pub generated_files: Vec<String>,
     /// Files that binary packaging downloads before `package_command`.
     pub download: Vec<DownloadEntry>,
     pub prepare_command: Option<Vec<String>>,
@@ -171,6 +173,7 @@ impl Default for Configuration {
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
+            generated_files: Vec::new(),
             download: Vec::new(),
             prepare_command: None,
             publish_command: None,
@@ -285,6 +288,11 @@ impl Configuration {
         {
             return Err(Error::invalid(
                 "GitHub-only publication requires hosting and forbids publish-command",
+            ));
+        }
+        if config.publication == Publication::Github && !config.generated_files.is_empty() {
+            return Err(Error::invalid(
+                "generated-files applies to crate archives, which GitHub-only publication does not build",
             ));
         }
         if config.validation.is_empty()
@@ -1014,7 +1022,10 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     "binary asset configuration requires publication = \"github\"",
                 ));
             }
-            Arc::new(CargoPackage::from_manifest(root.join(&config.manifest))?)
+            Arc::new(
+                CargoPackage::from_manifest(root.join(&config.manifest))?
+                    .generated_files(config.generated_files.clone())?,
+            )
         }
     };
     let directory = cli
