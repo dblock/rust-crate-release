@@ -320,7 +320,27 @@ mod tests {
         assert!(index("Set Up Rust") < index("Set Up Project"));
         assert!(index("Install Release Tool") < index("Set Up Project"));
         assert!(index("Guard Release and Locate Diagnostics") < index("Set Up Project"));
-        assert!(index("Set Up Project") < index("Prepare Release"));
+        assert!(index("Set Up Project") < index("Check Release Prerequisites"));
+        assert!(index("Check Release Prerequisites") < index("Prepare Release"));
+        let preflight = composite_step("Check Release Prerequisites");
+        assert!(
+            preflight["if"].is_badvalue(),
+            "every run checks prerequisites"
+        );
+        assert!(
+            preflight["run"]
+                .as_str()
+                .unwrap()
+                .ends_with("actions preflight")
+        );
+        for (name, value) in [
+            ("RCR_VERSION", "${{ inputs.version }}"),
+            ("RCR_PUBLISH_COMMAND", "${{ inputs.publish-command }}"),
+            ("RCR_DRY_RUN", "${{ inputs.dry-run }}"),
+            ("GITHUB_TOKEN", "${{ github.token }}"),
+        ] {
+            assert_eq!(preflight["env"][name].as_str(), Some(value));
+        }
         let setup = composite_step("Set Up Project");
         assert_eq!(setup["if"].as_str(), Some("inputs.setup-command != ''"));
         assert_eq!(
@@ -402,7 +422,11 @@ mod tests {
             composite_step("Notify Release Result")["if"].as_str(),
             Some("always() && inputs.dry-run != 'true'")
         );
-        for step in ["Prepare Release", "Preserve Exact Release"] {
+        for step in [
+            "Check Release Prerequisites",
+            "Prepare Release",
+            "Preserve Exact Release",
+        ] {
             assert!(
                 composite_step(step)["if"].is_badvalue(),
                 "{step} always runs"

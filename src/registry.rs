@@ -144,6 +144,35 @@ impl CratesIoPublisher {
         }
     }
 
+    /// Exchanges the job's GitHub identity for a crates.io token exactly as publication does, then revokes it unused.
+    ///
+    /// Success means the job may request an identity token and crates.io trusts this repository, workflow,
+    /// and environment. It cannot prove that the publisher belongs to the released crate.
+    pub fn check_trusted_publishing(&self) -> Result<String> {
+        let authentication = match &self.authentication {
+            AuthenticationSource::Loopback(_) => {
+                return Err(Error::invalid(
+                    "simulated registries do not check trusted publishing",
+                ));
+            }
+            AuthenticationSource::Environment => self.github_authentication(),
+        };
+        self.checked_exchange(authentication)
+    }
+
+    fn checked_exchange(&self, authentication: Result<Authentication>) -> Result<String> {
+        let authentication = authentication.map_err(|error| {
+            error.context(
+                "crates.io trusted publishing is not ready; grant id-token: write and add a trusted publisher for this repository, workflow, and environment",
+            )
+        })?;
+        self.revoke(&authentication)?;
+        Ok(
+            "Verified crates.io trusted publishing; the short-lived token was revoked unused"
+                .into(),
+        )
+    }
+
     fn github_authentication(&self) -> Result<Authentication> {
         let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL")
             .ok()
@@ -1093,6 +1122,72 @@ mod tests {
         assert_eq!(
             requests[3].headers["authorization"],
             "Bearer explicit-short-lived-token"
+        );
+    }
+
+    #[test]
+    fn trusted_publishing_check_exchanges_and_revokes_without_uploading() {
+        let server = Server::start(vec![
+            Reply::Json(200, json!({"value": "explicit-test-jwt"})),
+            Reply::Json(200, json!({"token": "explicit-short-lived-token"})),
+            Reply::Json(200, json!({})),
+        ]);
+        let publisher = server.publisher();
+        let identity = Url::parse(&format!("{}/identity", server.endpoint)).unwrap();
+        let report = publisher
+            .checked_exchange(
+                publisher
+                    .exchange_identity(identity, &SecretToken("explicit-request-token".into())),
+            )
+            .unwrap();
+        assert!(report.starts_with("Verified crates.io trusted publishing"));
+        let requests = server.finish();
+        let calls: Vec<_> = requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect();
+        assert_eq!(calls[1], ("POST", "/api/v1/trusted_publishing/tokens"));
+        assert_eq!(calls[2], ("DELETE", "/api/v1/trusted_publishing/tokens"));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            requests[2].headers["authorization"],
+            "Bearer explicit-short-lived-token"
+        );
+    }
+
+    #[test]
+    fn trusted_publishing_check_explains_a_rejected_exchange() {
+        let server = Server::start(vec![
+            Reply::Json(200, json!({"value": "explicit-test-jwt"})),
+            Reply::Json(
+                400,
+                json!({"errors": [{"detail": "No matching publisher"}]}),
+            ),
+        ]);
+        let publisher = server.publisher();
+        let identity = Url::parse(&format!("{}/identity", server.endpoint)).unwrap();
+        let error = publisher
+            .checked_exchange(
+                publisher
+                    .exchange_identity(identity, &SecretToken("explicit-request-token".into())),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("add a trusted publisher"), "{error}");
+        assert!(error.contains("was rejected"), "{error}");
+        assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn simulated_registries_never_check_trusted_publishing() {
+        let error = CratesIoPublisher::with_endpoint("http://127.0.0.1:9", None)
+            .unwrap()
+            .check_trusted_publishing()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("simulated registries do not check trusted publishing"),
+            "{error}"
         );
     }
 
