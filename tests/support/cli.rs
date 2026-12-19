@@ -1007,6 +1007,7 @@ fn check_github_actions(binary: &Path) -> Result {
     assert_eq!(
         checked["checks"],
         serde_json::json!([
+            "Verified the checkout is clean after setup",
             "Skipped crates.io trusted publishing: GitHub-only publication",
             "Verified push access to master",
             "Verified no GitHub rule blocks pushing master and tag v0.1.0",
@@ -1487,6 +1488,27 @@ fn check_action(binary: &Path) -> Result {
         .output()?;
     assert!(value.status.success());
     assert_eq!(String::from_utf8(value.stdout)?.trim(), "ready with spaces");
+    let dirty_setup = setup()
+        .env(
+            "RCR_SETUP_COMMAND",
+            r#"["git","clone","--quiet","--no-checkout",".git","vendor/copy"]"#,
+        )
+        .output()?;
+    assert!(!dirty_setup.status.success());
+    assert!(
+        String::from_utf8_lossy(&dirty_setup.stderr)
+            .contains("Add these lines to .gitignore, or remove the files in setup:\n  /vendor/"),
+        "{}",
+        String::from_utf8_lossy(&dirty_setup.stderr)
+    );
+    let blocked_preflight = action_process()
+        .arg("--test-registry")
+        .arg(&registry)
+        .args(["actions", "preflight"])
+        .output()?;
+    assert!(!blocked_preflight.status.success());
+    assert!(String::from_utf8_lossy(&blocked_preflight.stderr).contains("  /vendor/"));
+    fs::remove_dir_all(fixture.root().join("vendor"))?;
     let failed_setup = setup()
         .env(
             "RCR_SETUP_COMMAND",
@@ -1515,6 +1537,7 @@ fn check_action(binary: &Path) -> Result {
     assert_eq!(
         checked["checks"],
         serde_json::json!([
+            "Verified the checkout is clean after setup",
             "Skipped crates.io trusted publishing: isolated test publication",
             "Verified push access to main",
             "Verified no GitHub rule blocks pushing main and tag v0.1.0",
@@ -1527,11 +1550,11 @@ fn check_action(binary: &Path) -> Result {
             .output()?,
     )?;
     assert_eq!(
-        checked["checks"][0],
+        checked["checks"][1],
         "Skipped crates.io trusted publishing: publish-command owns authentication"
     );
     assert_eq!(
-        checked["checks"][2],
+        checked["checks"][3],
         "Verified no GitHub rule blocks pushing main and tag v0.2.0"
     );
     {
