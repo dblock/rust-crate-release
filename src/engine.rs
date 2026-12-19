@@ -68,6 +68,7 @@ impl DevelopmentVersionPolicy for NextVersion {
         let next = match self {
             Self::Disabled => return Ok(None),
             Self::Exact(version) => version.clone(),
+            Self::Patch if release.is_prerelease() => next_prerelease(release.version())?,
             Self::Patch => Version::new(
                 release.version().major,
                 release.version().minor,
@@ -78,11 +79,38 @@ impl DevelopmentVersionPolicy for NextVersion {
                     .ok_or_else(|| Error::invalid("next version overflows SemVer"))?,
             ),
         };
-        if next <= *release.version() || !next.pre.is_empty() || !next.build.is_empty() {
-            return Err(Error::invalid("next version must be stable and increasing"));
+        if next <= *release.version() || !next.build.is_empty() {
+            return Err(Error::invalid(
+                "next version must be increasing and have no build metadata",
+            ));
         }
         Ok(Some(next))
     }
+}
+
+/// The next prerelease of the same version: `1.2.0-rc.1` becomes `1.2.0-rc.2`.
+///
+/// A prerelease whose last identifier is not a number gains one: `1.2.0-beta` becomes `1.2.0-beta.1`.
+fn next_prerelease(version: &Version) -> Result<Version> {
+    let pre = version.pre.as_str();
+    let (stem, last) = pre.rsplit_once('.').unwrap_or(("", pre));
+    let pre = match last.parse::<u64>() {
+        // A leading zero is not a SemVer number, so `1.2.0-rc.01` cannot occur.
+        Ok(number) => {
+            let number = number
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("next version overflows SemVer"))?;
+            if stem.is_empty() {
+                number.to_string()
+            } else {
+                format!("{stem}.{number}")
+            }
+        }
+        Err(_) => format!("{pre}.1"),
+    };
+    let mut next = version.clone();
+    next.pre = semver::Prerelease::new(&pre)?;
+    Ok(next)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

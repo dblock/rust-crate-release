@@ -376,6 +376,14 @@ impl Configuration {
             ));
         }
         if matches!(config.workflow, Mode::Semantic)
+            && let NextVersion::Exact(version) = config.next()?
+            && !version.pre.is_empty()
+        {
+            return Err(Error::invalid(
+                "semantic releases do not accept a prerelease next-version",
+            ));
+        }
+        if matches!(config.workflow, Mode::Semantic)
             && (config.placeholder.is_some() || !config.sections.is_empty())
         {
             return Err(Error::invalid(
@@ -1677,6 +1685,10 @@ mod tests {
             (
                 "workflow = \"semantic\"\nbranches = [\"master\"]\n",
                 "semantic releases do not accept branches",
+            ),
+            (
+                "workflow = \"semantic\"\nnext-version = \"2.0.0-rc.1\"\n",
+                "semantic releases do not accept a prerelease next-version",
             ),
         ] {
             fs::write(root.join("rcr.toml"), source)?;
