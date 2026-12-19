@@ -554,9 +554,20 @@ impl Configuration {
                 )));
             }
             config.check_channel(&channel_name)?;
-            if channel.publication != [Publication::Github] {
+            let mut destinations = channel.publication.clone();
+            destinations.sort();
+            destinations.dedup();
+            if destinations.len() != channel.publication.len()
+                || !destinations.contains(&Publication::Github)
+            {
                 return Err(Error::invalid(format!(
-                    "channel {name:?} supports only publication = [\"github\"]"
+                    "channel {name:?} publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not {}",
+                    publication_list(&channel.publication)
+                )));
+            }
+            if channel.publication.contains(&Publication::CratesIo) && config.github_only() {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} publishes to crates.io, which needs crates-io in publication"
                 )));
             }
         }
@@ -871,6 +882,13 @@ impl PackagePublisher for CommandPublisher {
 }
 
 impl Configuration {
+    /// Whether builds of `channel` also go to crates.io, besides GitHub prereleases.
+    pub(crate) fn channel_publishes_crates(&self, channel: &PrereleaseChannel) -> bool {
+        self.channels
+            .get(channel.name())
+            .is_some_and(|declared| declared.publication.contains(&Publication::CratesIo))
+    }
+
     /// A declared channel by name; an undeclared name lists the declared ones.
     pub(crate) fn declared_channel(&self, name: &str) -> Result<PrereleaseChannel> {
         if self.channels.contains_key(name) {
@@ -1450,8 +1468,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         })??);
     }
     let binary = config.github_only() && !config.assets.is_empty();
-    // A channel build publishes a GitHub prerelease and no registry version.
-    let github_only = config.github_only() || channel.is_some();
+    // A channel build publishes a GitHub prerelease, and a registry version only when its channel says so.
+    let github_only = config.github_only()
+        || channel
+            .as_ref()
+            .is_some_and(|channel| !config.channel_publishes_crates(channel));
     if cli.test_registry.is_none()
         && (cli.test_host.is_some() && !github_only
             || cli.test_artifact_api.is_some() && (!github_only || cli.test_host.is_none()))
@@ -2157,7 +2178,16 @@ mod tests {
             ("[channels.next]\nkeep = \"all\"\n", "unknown field"),
             (
                 "[channels.next]\npublication = [\"crates-io\"]\n",
-                "only publication = [\"github\"]",
+                "channel \"next\" publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not [\"crates-io\"]",
+            ),
+            ("[channels.next]\npublication = []\n", "not []"),
+            (
+                "[channels.next]\npublication = [\"github\", \"github\"]\n",
+                "not [\"github\", \"github\"]",
+            ),
+            (
+                "publication = [\"github\"]\n[channels.next]\npublication = [\"crates-io\", \"github\"]\n",
+                "channel \"next\" publishes to crates.io, which needs crates-io in publication",
             ),
             (
                 "[channels.next]\npublication = [\"registry\"]\n",
@@ -2197,6 +2227,20 @@ mod tests {
         let config = Configuration::load(root, None)?;
         assert_eq!(config.channels["next"], ChannelConfig::default());
         let next = PrereleaseChannel::new("next")?;
+        assert!(!config.channel_publishes_crates(&next));
+        // A channel may also publish its builds to crates.io, in either order.
+        for publication in ["[\"crates-io\", \"github\"]", "[\"github\", \"crates-io\"]"] {
+            fs::write(
+                root.join("rcr.toml"),
+                format!("[channels.next]\npublication = {publication}\n"),
+            )?;
+            assert!(Configuration::load(root, None)?.channel_publishes_crates(&next));
+        }
+        fs::write(
+            root.join("rcr.toml"),
+            "[channels.next]\n[channels.nightly]\npublication = [\"github\"]\n",
+        )?;
+        let config = Configuration::load(root, None)?;
         assert_eq!(config.resolve(None)?, (None, None));
         assert_eq!(
             config.resolve(Some(&request("next")?))?,
