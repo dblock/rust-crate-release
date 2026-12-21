@@ -300,6 +300,37 @@ One product is versioned, not the whole workspace. Its explicit manifest version
 
 For read-only historical checks, use `rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json` with `publication = ["github"]` and `github-repository` configured. Keep the inventory beside its assets. This checks released GitHub bytes and source identity without discovering the current manifest or advancing HEAD.
 
+### Container Images
+
+A GitHub release can also publish container images to one or more registries. Add `container` to `publication`, select the image files with `assets`, and describe each repository in a `[[container]]` table:
+
+```toml
+publication = ["github", "container"]
+package-command = ["cargo", "xtask", "package"]
+assets = ["target/package/*"]
+
+[[container]]
+registry = "ghcr.io"
+repository = "owner/widget"
+images = ["*-linux-amd64.tar.gz", "*-linux-arm64.tar.gz"]
+
+[[container]]
+registry = "widget.azurecr.io"
+repository = "widget"
+images = ["*-linux-amd64.tar.gz", "*-linux-arm64.tar.gz"]
+auth = "variables"
+username-variable = "ACR_USERNAME"
+token-variable = "ACR_TOKEN"
+```
+
+Each `images` pattern is a glob for the name of a retained asset, so the registry gets the files that your `package-command` built and your `artifact-check-command` checked. Each file is one platform's image, as `docker save` or `podman save --format docker-archive` writes it. A repository gets one index of all its files, so a pull picks the image for the machine. Two files for one platform are an error, and so is a table that matches no file.
+
+`auth` is `github-token`, the default, or `variables`. `github-token` logs in as `GITHUB_ACTOR` with `GH_TOKEN` or `GITHUB_TOKEN`, which is what `ghcr.io` accepts for the repository's own packages. `variables` reads the user name and the password or token from the environment variables that `username-variable` and `token-variable` name, for any other registry. When the variables aren't set, rcr tries the registry without credentials, which a push refuses.
+
+The images are published after the GitHub Release. Publishing reads every tag back before it returns, and a GitHub-only release reads the images again when it verifies. A stable version takes three tags in each repository: the version, `major.minor`, and `latest`. `major.minor` and `latest` stay where they are when the repository already holds a higher version, so releasing a patch to an older line doesn't move them. A version with a suffix, such as `1.2.0-rc.1`, and a [channel](#pre-release-channels) build take no tags, so they publish no image and their preparation doesn't read the registry. A tag that holds a published version is never replaced.
+
+The repositories are independent. If one fails, rcr still tries the others and then fails the release step with the name of each that failed. Run the release again to complete them: rcr writes only what a repository lacks. A dry run, and `rcr prepare`, read the images and each repository's tags without writing, so they find an unreadable image, a table that matches no file, an unreachable registry, or a version tag that already holds a different index. It can't prove that a token may push. The first release is the end-to-end test of that, and of the package's visibility on the registry.
+
 ### Download Files Built Elsewhere
 
 A binary release can include files that rcr doesn't build: binaries that other jobs built on Windows or macOS runners, assets of an earlier release, or a pinned file from the web. List them in `download`, and rcr downloads them right before `package-command`, after the release commit. Each entry names one source and an `into` directory:

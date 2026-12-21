@@ -786,6 +786,48 @@ impl SemanticHistory for CountingHistory {
     }
 }
 
+/// A host whose check refuses, and that counts what else it is asked to do.
+struct RefusingHost(AtomicUsize);
+
+impl ReleaseHost for RefusingHost {
+    fn publish(&self, _: &Release, _: &str, _: &str, _: &Artifact) -> Result {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn check(&self, _: &Release, _: &Artifact) -> Result {
+        Err(Error::invalid("the host refuses before publication"))
+    }
+}
+
+#[test]
+fn a_host_that_fails_its_check_stops_the_build_before_the_tag_exists() -> Result {
+    let mut fixture = Fixture::new()?;
+    let host = Arc::new(RefusingHost(AtomicUsize::new(0)));
+    fixture.engine.components.host = Some(host.clone());
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .expect_err("the check refuses");
+    assert!(
+        error
+            .to_string()
+            .contains("the host refuses before publication"),
+        "{error}"
+    );
+    let tags = command::run(fixture.project.root(), "git", &["tag", "--list"])?;
+    assert!(
+        String::from_utf8_lossy(&tags.stdout).trim().is_empty(),
+        "no tag exists after a failed check"
+    );
+    assert_eq!(
+        host.0.load(Ordering::SeqCst),
+        0,
+        "a check publishes nothing"
+    );
+    Ok(())
+}
+
 #[test]
 fn semantic_preparation_captures_analysis_once_and_skips_optional_host_and_next() -> Result {
     let mut fixture = Fixture::new()?;

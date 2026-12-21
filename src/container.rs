@@ -25,6 +25,7 @@
 //! ```
 
 pub mod archive;
+pub mod host;
 pub mod registry;
 pub mod tags;
 
@@ -133,6 +134,43 @@ fn plan(registry: &dyn Registry, index: &Document, version: &Version) -> Result<
     Ok(wanted)
 }
 
+/// Checks, without writing, that publishing `images` as `version` would succeed: the images
+/// make an index, the registry can be read, and the version's tag doesn't hold another index. A
+/// version with a suffix publishes nothing, so only the images are checked and the registry isn't
+/// read.
+///
+/// # Errors
+///
+/// Returns an error when an index can't be built, the registry can't be read, or the version's tag
+/// holds another index.
+pub fn check(registry: &dyn Registry, images: &[Image], version: &Version) -> Result {
+    let index = archive::index(images)?;
+    // A version with a suffix publishes nothing, so it needs no registry at all.
+    if !tags::is_stable(version) {
+        return Ok(());
+    }
+    plan(registry, &index, version).map(|_| ())
+}
+
+/// Checks, without writing, that `registry` holds `images` as one index under every tag that
+/// `version` takes. A version with a suffix takes none, so nothing is checked.
+///
+/// # Errors
+///
+/// Returns an error when the registry can't be read or a tag doesn't hold the index.
+pub fn verify(registry: &dyn Registry, images: &[Image], version: &Version) -> Result {
+    let index = archive::index(images)?;
+    for tag in tags::tags(version, &tags::versions(&registry.tags()?)) {
+        if registry.manifest_digest(&tag)?.as_deref() != Some(index.digest.as_str()) {
+            return Err(Error::invalid(format!(
+                "{tag} doesn't hold the index {} of this release",
+                index.digest
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn put(registry: &dyn Registry, reference: &str, document: &Document) -> Result {
     if registry.manifest_digest(reference)?.as_deref() != Some(document.digest.as_str()) {
         registry.put_manifest(reference, document)?;
@@ -157,6 +195,7 @@ mod tests {
         pub drop_tag: Mutex<Option<String>>,
         /// Tags to add when the first manifest is written, as a concurrent release would.
         pub concurrent: Mutex<Vec<(String, String)>>,
+        pub fail_writes: Mutex<bool>,
     }
 
     impl Registry for Memory {
@@ -174,6 +213,9 @@ mod tests {
             Ok(self.blobs.lock().expect("lock").contains_key(digest))
         }
         fn put_blob(&self, blob: &Blob) -> Result {
+            if *self.fail_writes.lock().expect("lock") {
+                return Err(Error::invalid("the registry refused the write"));
+            }
             self.writes
                 .lock()
                 .expect("lock")
@@ -384,5 +426,64 @@ mod tests {
             registry.manifests.lock().expect("lock")["1.2.3"],
             "sha256:other"
         );
+    }
+
+    #[test]
+    fn verify_reads_each_tag_and_writes_nothing() {
+        let registry = Memory::default();
+        let v = version("1.2.3");
+        let error = verify(&registry, &images(), &v).expect_err("nothing published");
+        assert!(
+            error.to_string().contains("doesn't hold the index"),
+            "{error}"
+        );
+        publish(&registry, &images(), &v).expect("publishes");
+        registry.writes.lock().expect("lock").clear();
+        verify(&registry, &images(), &v).expect("published");
+        assert!(registry.writes.lock().expect("lock").is_empty());
+        registry
+            .manifests
+            .lock()
+            .expect("lock")
+            .insert("latest".to_owned(), "sha256:x".to_owned());
+        assert!(verify(&registry, &images(), &v).is_err());
+        assert!(verify(&registry, &images(), &version("1.2.3-rc.1")).is_ok());
+    }
+
+    #[test]
+    fn check_finds_a_version_that_holds_another_index_and_writes_nothing() {
+        let registry = Memory::default();
+        let v = version("1.2.3");
+        check(&registry, &images(), &v).expect("an empty registry is fine");
+        registry
+            .manifests
+            .lock()
+            .expect("lock")
+            .insert("1.2.3".to_owned(), "sha256:other".to_owned());
+        let error = check(&registry, &images(), &v).expect_err("a conflict");
+        assert!(error.to_string().contains("never replaced"), "{error}");
+        assert!(registry.writes.lock().expect("lock").is_empty());
+        check(&registry, &images(), &version("1.2.4-rc.1")).expect("a suffix takes no tags");
+        // A version with a suffix doesn't read the registry, so an unreadable one doesn't matter.
+        struct Unreachable;
+        impl Registry for Unreachable {
+            fn tags(&self) -> Result<Vec<String>> {
+                Err(Error::invalid("unreachable"))
+            }
+            fn has_blob(&self, _: &str) -> Result<bool> {
+                Err(Error::invalid("unreachable"))
+            }
+            fn put_blob(&self, _: &Blob) -> Result {
+                Err(Error::invalid("unreachable"))
+            }
+            fn manifest_digest(&self, _: &str) -> Result<Option<String>> {
+                Err(Error::invalid("unreachable"))
+            }
+            fn put_manifest(&self, _: &str, _: &Document) -> Result {
+                Err(Error::invalid("unreachable"))
+            }
+        }
+        check(&Unreachable, &images(), &version("1.2.4-next.3")).expect("no registry read");
+        assert!(check(&Unreachable, &images(), &v).is_err());
     }
 }

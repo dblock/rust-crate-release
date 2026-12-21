@@ -1522,6 +1522,11 @@ impl Step<Committed> for BuildStep {
         }
         let state = Committed(data);
         let head = components.repository.inspect()?.head;
+        // A dry run stops after this step, so what the host needs for publication is checked here,
+        // before the tag exists.
+        if let (Some(host), Some(artifact)) = (&components.host, &state.0.artifact) {
+            host.check(&state.0.release, artifact)?;
+        }
         self.tag_hooks.before(&state, execution, "tag")?;
         components.repository.assert_clean()?;
         let data = &state.0;

@@ -45,6 +45,47 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// The HTTPS origin of the registry at `host`, such as `ghcr.io`.
+///
+/// # Errors
+///
+/// Returns an error unless `host` is a plain host name with an optional port.
+pub fn validate_host(host: &str) -> Result<Url> {
+    if host.contains(['/', '?', '#', '@', ' ']) {
+        return Err(Error::invalid(format!("{host} is not a registry host")));
+    }
+    Url::parse(&format!("https://{host}/"))
+        .ok()
+        .filter(|url| url.host_str().is_some() && url.username().is_empty())
+        .filter(|url| url.path() == "/" && url.query().is_none() && url.fragment().is_none())
+        .ok_or_else(|| Error::invalid(format!("{host} is not a registry host")))
+}
+
+/// Checks a repository name: lowercase letters, digits, and `.`, `_`, `-`, in parts separated by
+/// `/`.
+///
+/// # Errors
+///
+/// Returns an error naming the repository when it isn't one.
+pub fn validate_repository(repository: &str) -> Result {
+    let valid = !repository.is_empty()
+        && repository.split('/').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'_' | b'-')
+                })
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "{repository} is not a repository name: use lowercase letters, digits, and . _ - in parts separated by /"
+        )))
+    }
+}
+
 /// What publishing needs from one repository.
 pub trait Registry: Send + Sync {
     /// The repository's tags, empty when it doesn't exist yet.
@@ -92,12 +133,7 @@ impl HttpRegistry {
     ///
     /// Returns an error when the host or repository name is invalid or the client can't start.
     pub fn new(host: &str, repository: &str, credentials: Option<Credentials>) -> Result<Self> {
-        let origin = Url::parse(&format!("https://{host}/"))
-            .ok()
-            .filter(|url| url.host_str().is_some() && url.username().is_empty())
-            .filter(|url| url.path() == "/" && url.query().is_none())
-            .ok_or_else(|| Error::invalid(format!("{host} is not a registry host")))?;
-        Self::build(origin, repository, credentials, false)
+        Self::build(validate_host(host)?, repository, credentials, false)
     }
 
     /// A repository on a loopback server, for tests.
@@ -123,21 +159,7 @@ impl HttpRegistry {
         credentials: Option<Credentials>,
         test_server: bool,
     ) -> Result<Self> {
-        let valid = !repository.is_empty()
-            && repository.split('/').all(|part| {
-                !part.is_empty()
-                    && part.bytes().all(|byte| {
-                        byte.is_ascii_lowercase()
-                            || byte.is_ascii_digit()
-                            || matches!(byte, b'.' | b'_' | b'-')
-                    })
-            });
-        if !valid {
-            return Err(Error::invalid(format!(
-                "{repository} is not a repository name: use lowercase letters, digits, and . _ - \
-                 in parts separated by /"
-            )));
-        }
+        validate_repository(repository)?;
         let client = Client::builder()
             .user_agent("rust-crate-release")
             .redirect(reqwest::redirect::Policy::none())

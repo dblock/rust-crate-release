@@ -180,6 +180,89 @@ pub enum Publication {
     CratesIo,
     /// A GitHub Release of the tag.
     Github,
+    /// The container images among the release's files, in each `[[container]]` repository.
+    Container,
+}
+
+/// One repository of one registry that a release publishes container images to.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ContainerConfig {
+    /// The registry host, such as `ghcr.io`.
+    pub registry: String,
+    /// The repository in that registry, such as `owner/image`.
+    pub repository: String,
+    /// Glob patterns for the names of the retained assets that are images, one per platform.
+    pub images: Vec<String>,
+    /// How the registry login finds its credentials.
+    #[serde(default)]
+    pub auth: ContainerAuth,
+    /// The environment variable that holds the user name, with `auth = "variables"`.
+    pub username_variable: Option<String>,
+    /// The environment variable that holds the password or token, with `auth = "variables"`.
+    pub token_variable: Option<String>,
+}
+
+/// How a `[[container]]` repository logs in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerAuth {
+    /// The Actions run's `GITHUB_ACTOR` and `GITHUB_TOKEN`, for `ghcr.io`.
+    #[default]
+    GithubToken,
+    /// The variables that `username-variable` and `token-variable` name.
+    Variables,
+}
+
+impl ContainerConfig {
+    /// The `registry/repository` name that messages use.
+    #[must_use]
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.registry, self.repository)
+    }
+
+    fn validate(&self) -> Result {
+        let name = self.name();
+        crate::container::registry::validate_host(&self.registry)?;
+        crate::container::registry::validate_repository(&self.repository)?;
+        if self.images.is_empty() || self.images.iter().any(String::is_empty) {
+            return Err(Error::invalid(format!(
+                "container {name} needs images patterns that name its image files"
+            )));
+        }
+        for pattern in &self.images {
+            globset::Glob::new(pattern).map_err(|error| {
+                Error::invalid(format!(
+                    "container {name} image pattern {pattern} is invalid: {error}"
+                ))
+            })?;
+        }
+        let variables = (&self.username_variable, &self.token_variable);
+        match (self.auth, variables) {
+            (ContainerAuth::GithubToken, (None, None))
+            | (ContainerAuth::Variables, (Some(_), Some(_))) => Ok(()),
+            (ContainerAuth::GithubToken, _) => Err(Error::invalid(format!(
+                "container {name} takes username-variable and token-variable only with auth = \"variables\""
+            ))),
+            (ContainerAuth::Variables, _) => Err(Error::invalid(format!(
+                "container {name} with auth = \"variables\" needs username-variable and token-variable"
+            ))),
+        }
+    }
+
+    /// The credentials from the environment, or none when the variables aren't set.
+    #[must_use]
+    pub fn credentials(&self) -> Option<crate::container::registry::Credentials> {
+        let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let (user, token) = match (self.auth, &self.username_variable, &self.token_variable) {
+            (ContainerAuth::Variables, Some(user), Some(token)) => (read(user), read(token)),
+            _ => (
+                read("GITHUB_ACTOR"),
+                read("GH_TOKEN").or_else(|| read("GITHUB_TOKEN")),
+            ),
+        };
+        Some(crate::container::registry::Credentials::new(user?, token?))
+    }
 }
 
 impl Publication {
@@ -187,6 +270,7 @@ impl Publication {
         match self {
             Self::CratesIo => "crates-io",
             Self::Github => "github",
+            Self::Container => "container",
         }
     }
 }
@@ -249,6 +333,8 @@ pub struct Configuration {
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
+    /// The repositories that container images are published to, with `publication = [..., "container"]`.
+    pub container: Vec<ContainerConfig>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
     pub generated_files: Vec<String>,
     /// Other workspace members released with the manifest package, under its version and tag.
@@ -294,6 +380,7 @@ impl Default for Configuration {
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
+            container: Vec::new(),
             generated_files: Vec::new(),
             crates: Vec::new(),
             version_references: Vec::new(),
@@ -375,6 +462,37 @@ impl Configuration {
         !self.publication.contains(&Publication::CratesIo)
     }
 
+    fn validate_containers(&self) -> Result {
+        let publishes = self.publication.contains(&Publication::Container);
+        if publishes != !self.container.is_empty() {
+            return Err(Error::invalid(
+                "publication lists \"container\" exactly when rcr.toml has [[container]] tables",
+            ));
+        }
+        if !publishes {
+            return Ok(());
+        }
+        if !self.github_release() || self.assets.is_empty() {
+            return Err(Error::invalid(
+                "publishing container images needs publication to list \"github\" and assets to select the image files",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for container in &self.container {
+            container.validate()?;
+            if !seen.insert((
+                container.registry.to_ascii_lowercase(),
+                container.repository.clone(),
+            )) {
+                return Err(Error::invalid(format!(
+                    "container {} is listed twice",
+                    container.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the release creates a GitHub Release.
     pub fn github_release(&self) -> bool {
         self.publication.contains(&Publication::Github)
@@ -439,6 +557,7 @@ impl Configuration {
                 publication_list(&config.publication)
             )));
         }
+        config.validate_containers()?;
         if config.github_only() && config.publish_command.is_some() {
             return Err(Error::invalid(
                 "publication = [\"github\"] publishes no crate archive, so it forbids publish-command",
@@ -1751,6 +1870,28 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             root.join(path),
         )?));
     }
+    if !config.container.is_empty() {
+        let inner =
+            workflow.components.host.take().ok_or_else(|| {
+                Error::invalid("container publication needs a GitHub release host")
+            })?;
+        let mut targets = Vec::new();
+        for container in &config.container {
+            let registry = crate::container::registry::HttpRegistry::new(
+                &container.registry,
+                &container.repository,
+                container.credentials(),
+            )?;
+            targets.push(crate::container::host::Target::new(
+                container.name(),
+                Arc::new(registry),
+                &container.images,
+            )?);
+        }
+        workflow.components.host = Some(Arc::new(
+            crate::container::host::ContainerReleaseHost::new(inner, targets),
+        ));
+    }
     if !config.version_references.is_empty() || !config.release_references.is_empty() {
         let references = ReferenceEdits {
             root: root.clone(),
@@ -2023,6 +2164,121 @@ mod tests {
         assert!(!project.root().join("isolated-host").exists());
         assert!(!project.root().join(".git/rcr").exists());
         Ok(())
+    }
+
+    #[test]
+    fn container_repositories_are_configured_as_a_list_and_validated() -> Result {
+        let project = GitProject::cargo_library()?;
+        let load = |source: &str| {
+            fs::write(project.root().join("rcr.toml"), source)?;
+            Configuration::load(project.root(), None)
+        };
+        let head = "publication = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
+        let ghcr = "[[container]]\nregistry = \"ghcr.io\"\nrepository = \"owner/image\"\nimages = [\"*-amd64.tar.gz\", \"*-arm64.tar.gz\"]\n";
+        let acr = "[[container]]\nregistry = \"example.azurecr.io\"\nrepository = \"image\"\nimages = [\"*.tar.gz\"]\nauth = \"variables\"\nusername-variable = \"ACR_USER\"\ntoken-variable = \"ACR_TOKEN\"\n";
+        let config = load(&format!("{head}{ghcr}{acr}"))?;
+        assert_eq!(
+            config.publication,
+            [Publication::Github, Publication::Container]
+        );
+        let names: Vec<String> = config.container.iter().map(ContainerConfig::name).collect();
+        assert_eq!(names, ["ghcr.io/owner/image", "example.azurecr.io/image"]);
+        assert_eq!(config.container[0].auth, ContainerAuth::GithubToken);
+        assert_eq!(config.container[1].auth, ContainerAuth::Variables);
+        assert_eq!(config.container[0].images.len(), 2);
+        for (source, message) in [
+            (
+                head.to_owned(),
+                "exactly when rcr.toml has [[container]] tables",
+            ),
+            (
+                format!("publication = [\"github\"]\n{ghcr}"),
+                "exactly when rcr.toml has [[container]] tables",
+            ),
+            (
+                format!(
+                    "publication = [\"crates-io\", \"container\"]\nassets = [\"dist/*\"]\n{ghcr}"
+                ),
+                "needs publication to list",
+            ),
+            (
+                format!("publication = [\"github\", \"container\"]\n{ghcr}"),
+                "needs publication to list",
+            ),
+            (
+                format!("{head}{ghcr}{ghcr}"),
+                "ghcr.io/owner/image is listed twice",
+            ),
+            (
+                format!("{head}{ghcr}{}", ghcr.replace("ghcr.io", "GHCR.io")),
+                "is listed twice",
+            ),
+            (
+                format!("{head}{}", ghcr.replace("owner/image", "Owner/Image")),
+                "is not a repository name",
+            ),
+            (
+                format!("{head}{}", ghcr.replace("ghcr.io", "https://ghcr.io")),
+                "is not a registry host",
+            ),
+            (
+                format!("{head}{}", ghcr.replace("*-amd64.tar.gz", "[")),
+                "image pattern [ is invalid",
+            ),
+            (
+                format!(
+                    "{head}{}",
+                    ghcr.replace(
+                        "images = [\"*-amd64.tar.gz\", \"*-arm64.tar.gz\"]",
+                        "images = []"
+                    )
+                ),
+                "needs images patterns",
+            ),
+            (
+                format!("{head}{ghcr}username-variable = \"X\"\n"),
+                "only with auth = \"variables\"",
+            ),
+            (
+                format!(
+                    "{head}{}",
+                    acr.replace("token-variable = \"ACR_TOKEN\"\n", "")
+                ),
+                "needs username-variable and token-variable",
+            ),
+            (format!("{head}{ghcr}colour = \"red\"\n"), "unknown field"),
+        ] {
+            let error = load(&source).expect_err(&source);
+            assert!(error.to_string().contains(message), "{source}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn container_credentials_come_from_the_named_variables_only_when_both_are_set() {
+        let container = |auth, user: Option<&str>, token: Option<&str>| ContainerConfig {
+            registry: "example.com".to_owned(),
+            repository: "image".to_owned(),
+            images: vec!["*".to_owned()],
+            auth,
+            username_variable: user.map(str::to_owned),
+            token_variable: token.map(str::to_owned),
+        };
+        let unset = container(
+            ContainerAuth::Variables,
+            Some("RCR_TEST_CONTAINER_USER_UNSET"),
+            Some("RCR_TEST_CONTAINER_TOKEN_UNSET"),
+        );
+        assert!(unset.credentials().is_none());
+        // PATH is set in every environment this runs in.
+        let set = container(ContainerAuth::Variables, Some("PATH"), Some("PATH"));
+        assert!(set.credentials().is_some());
+        let half = container(
+            ContainerAuth::Variables,
+            Some("PATH"),
+            Some("RCR_TEST_CONTAINER_TOKEN_UNSET"),
+        );
+        assert!(half.credentials().is_none());
     }
 
     #[test]
