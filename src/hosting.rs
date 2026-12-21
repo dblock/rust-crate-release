@@ -98,6 +98,12 @@ pub trait ReleaseHost: Send + Sync {
         Err(Error::invalid("host does not verify source-only releases"))
     }
 
+    /// Checks what publication needs before anything is changed, so a dry run finds it. It
+    /// writes nothing. The default checks nothing.
+    fn check(&self, _: &Release, _: &Artifact) -> Result {
+        Ok(())
+    }
+
     fn verify(&self, _: &Release, _: &str, _: &str, _: &Artifact) -> Result {
         Err(Error::invalid(
             "this release host does not support independent verification",

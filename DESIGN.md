@@ -36,11 +36,11 @@ The explicit GitHub-only publication target selects one Cargo binary product ind
 
 ## Container Images
 
-The `container` module publishes container images to a repository of any registry that speaks the OCI distribution protocol. It is a library today. Configuration and the release step come later.
+The `container` module publishes container images to a repository of any registry that speaks the OCI distribution protocol. A release uses it through `publication = ["github", "container"]` and `[[container]]` tables in `rcr.toml`.
 
 It has three parts that know nothing about each other's details. The archive reader takes a `docker save` file, from the classic layout or the OCI layout that newer Docker writes, checks every layer against the digests in the image configuration, and builds one index for all platforms. The registry client logs in with the registry's token challenge or a Basic challenge and sends credentials only to the registry's origin and its token realm. The tag rules give a stable version its own tag, `major.minor`, and `latest`, and give a version with a suffix no tag.
 
-Publishing follows the same rule as the other providers: read what the registry holds, write only what is missing, and read it back. It never retries a request, never replaces a published version's tag, and decides the floating tags again after the uploads, so a release that landed meanwhile keeps `latest`. A registry other than the first is another repository with its own credentials, not a change to these parts.
+Publishing follows the same rule as the other providers: read what the registry holds, write only what is missing, and read it back. It never retries a request, never replaces a published version's tag, and decides the floating tags again after the uploads, so a release that landed meanwhile keeps `latest`. `ContainerReleaseHost` wraps the host of the release, so the images follow the GitHub Release and are read back when it verifies, and needs no phase of its own. Each `[[container]]` table is one repository with its own credentials, and the repositories are independent: a failure in one doesn't stop the others, and a rerun completes what is missing. Preparation, and so a dry run, reads the images and each repository through the host's `check` before the tag exists, so a conflict or an unreachable registry fails before anything is published.
 
 ## Cargo Artifact Boundary
 

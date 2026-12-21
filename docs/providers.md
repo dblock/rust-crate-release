@@ -28,7 +28,7 @@ The helpers are framework-independent and do not sandbox trusted callbacks or re
 
 ## Container Images
 
-The `container` module publishes a container image to a repository of any registry that speaks the OCI distribution protocol, such as `ghcr.io`, Docker Hub, or an Azure container registry. It is a library module. A release doesn't use it yet.
+The `container` module publishes a container image to a repository of any registry that speaks the OCI distribution protocol, such as `ghcr.io`, Docker Hub, or an Azure container registry. A release uses it for the `[[container]]` tables of [`rcr.toml`](cli.md#container-images). Use the module directly to publish from your own code.
 
 Read each platform's image file, then publish them together as one index:
 

@@ -2,6 +2,12 @@
 
 use semver::Version;
 
+/// Whether `version` is a stable release, with no pre-release or build suffix.
+#[must_use]
+pub fn is_stable(version: &Version) -> bool {
+    version.pre.is_empty() && version.build.is_empty()
+}
+
 /// The tags that `version` takes, given the stable versions the repository already holds.
 ///
 /// A stable version takes its own tag, such as `1.2.3`. It also takes `1.2` unless the repository
@@ -10,11 +16,10 @@ use semver::Version;
 /// pre-release or build suffix takes no tags, since none of them should move `latest`.
 #[must_use]
 pub fn tags(version: &Version, published: &[Version]) -> Vec<String> {
-    let stable = |version: &Version| version.pre.is_empty() && version.build.is_empty();
-    if !stable(version) {
+    if !is_stable(version) {
         return Vec::new();
     }
-    let others = || published.iter().filter(|other| stable(other));
+    let others = || published.iter().filter(|other| is_stable(other));
     let mut tags = vec![version.to_string()];
     if !others().any(|other| {
         (other.major, other.minor) == (version.major, version.minor) && other > version

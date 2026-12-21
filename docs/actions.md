@@ -479,6 +479,19 @@ jobs:
       attestations: build-provenance
 ```
 
+### Publish Container Images
+
+To publish [container images](cli.md#container-images) to `ghcr.io`, the job needs `packages: write` as well, so declare it in your caller:
+
+```yaml
+permissions:
+  actions: read
+  contents: write
+  packages: write
+```
+
+The first push creates the package. In the package's settings on GitHub, link it to the repository and set its visibility. A registry other than `ghcr.io` needs a secret for its login, which you set in the job's `env`, not in one step, because the preparation and the preflight read the registry too. The variables are the ones that `username-variable` and `token-variable` name in `rcr.toml`.
+
 ## Terminal Callbacks
 
 The composite and reusable workflows accept `success-command` and `failure-command` as JSON argv, for example `["cargo","run","--locked","--example","notify","--"]`. Alternatively configure `success = ["program", "argument"]` and `failure = ["program", "argument"]` in `rcr.toml`. Commands execute directly in the project root without implicit shell evaluation. The terminal `always()` step covers preparation, external preservation, publication, and diagnostic-upload failures without reporting success twice. Ordinary local `rcr release` uses the same configured callbacks; preparation alone does not run them.
