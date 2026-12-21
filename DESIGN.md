@@ -34,6 +34,14 @@ Built-ins target one explicitly selected Cargo package, crates.io, Git, and opti
 
 The explicit GitHub-only publication target selects one Cargo binary product independently of registry publication policy, including private workspace members. Project commands package and exercise retained assets; a source-bound SHA-256 inventory represents these files without pretending they are Cargo archives. The same typed preparation, preservation, push, hosting, next-development, and verification stages apply, with no registry publisher or authentication stage. GitHub-only asset reconciliation never replaces conflicting hosted bytes or metadata. Workspace path dependency requirements targeting the selected product advance with its explicit manifest version and lockfile, without orchestrating other packages.
 
+## Container Images
+
+The `container` module publishes container images to a repository of any registry that speaks the OCI distribution protocol. It is a library today. Configuration and the release step come later.
+
+It has three parts that know nothing about each other's details. The archive reader takes a `docker save` file, from the classic layout or the OCI layout that newer Docker writes, checks every layer against the digests in the image configuration, and builds one index for all platforms. The registry client logs in with the registry's token challenge or a Basic challenge and sends credentials only to the registry's origin and its token realm. The tag rules give a stable version its own tag, `major.minor`, and `latest`, and give a version with a suffix no tag.
+
+Publishing follows the same rule as the other providers: read what the registry holds, write only what is missing, and read it back. It never retries a request, never replaces a published version's tag, and decides the floating tags again after the uploads, so a release that landed meanwhile keeps `latest`. A registry other than the first is another repository with its own credentials, not a change to these parts.
+
 ## Cargo Artifact Boundary
 
 Without asset configuration, opt-in `publication = ["github"]` is a source-only lifecycle: there is no package build, archive, registry publisher, registry authentication, or product asset upload. Private packages are accepted only through the explicit source metadata constructor; default Cargo publication policy remains strict. The same typed engine validates and versions source, creates the release commit/tag/bundle, verifies durable recovery bytes, pushes refs, creates immutable matching GitHub metadata, and optionally advances development. Hosting is independently checked before development and again afterward against the captured commit/notes and remote tag. `Verification::Hosted` is distinct from archive verification. See [SDK Migration](UPGRADING.md).

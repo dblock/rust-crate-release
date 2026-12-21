@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#64](https://github.com/dblock/rust-crate-release/pull/64): Add the `container` library module. It reads a `docker save` image file and pushes it to a repository of any registry that speaks the OCI distribution protocol, as one index for all platforms. Tags never move backwards and a published version tag is never replaced - [@dblock](https://github.com/dblock).
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
