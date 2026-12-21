@@ -2,7 +2,7 @@
 
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-21
 
 ### Added
 
@@ -114,7 +114,8 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#25](https://github.com/dblock/rust-crate-release/pull/25): Remove the logo background and shadow and align its visible height with sibling release-tool logos - [@dblock](https://github.com/dblock).
 - [#24](https://github.com/dblock/rust-crate-release/pull/24): Automatically detect supported handwritten changelogs or skip missing files, reject unknown or ambiguous formats before source edits, and preserve explicit overrides and semantic generated notes - [@dblock](https://github.com/dblock).
 
-[Unreleased]: https://github.com/dblock/rust-crate-release/compare/v0.4.0...master
+[Unreleased]: https://github.com/dblock/rust-crate-release/compare/v0.5.0...master
+[0.5.0]: https://github.com/dblock/rust-crate-release/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/dblock/rust-crate-release/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dblock/rust-crate-release/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/dblock/rust-crate-release/compare/v0.2.0...v0.2.1
