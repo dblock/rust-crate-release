@@ -25,3 +25,38 @@ Trusted preparation starts from a clean checkout. `stage_changes` enumerates cha
 `LocalRegistry` implements the real publisher interface by retaining validated archives in a local directory, refusing version/checksum conflicts, and reusing identical bytes. `DirectoryReleaseHost` retains captured metadata and the exact archive under the release tag; matching output is reused and differing owned metadata/assets are replaced. Both expose mutation counts for behavioral assertions and are selected only by explicit injection.
 
 The helpers are framework-independent and do not sandbox trusted callbacks or replace production publication with a simulation implicitly. Release tests must inject explicit local registry/hosting adapters; no fixture helper authorizes network publication or credential setup.
+
+## Container Images
+
+The `container` module publishes a container image to a repository of any registry that speaks the OCI distribution protocol, such as `ghcr.io`, Docker Hub, or an Azure container registry. It is a library module. A release doesn't use it yet.
+
+Read each platform's image file, then publish them together as one index:
+
+```rust,no_run
+use rust_crate_release::container::{self, archive, registry::{Credentials, HttpRegistry}};
+use semver::Version;
+
+fn main() -> rust_crate_release::Result {
+    let images = ["image-amd64.tar.gz", "image-arm64.tar.gz"]
+        .into_iter()
+        .map(|file| archive::read(&std::fs::read(file)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let credentials = Credentials::new("octocat", std::env::var("REGISTRY_TOKEN").unwrap_or_default());
+    let registry = HttpRegistry::new("ghcr.io", "octocat/example", Some(credentials))?;
+    match container::publish(&registry, &images, &Version::parse("1.2.3")?)? {
+        Some(published) => println!("Published {} as {:?}.", published.digest, published.tags),
+        None => println!("A version with a suffix takes no tags, so nothing was published."),
+    }
+    Ok(())
+}
+```
+
+`archive::read` takes the file that `docker save` or `podman save --format docker-archive` writes, compressed or not, and the OCI layout that newer Docker writes. It checks every layer against the digests in the image configuration, so the registry gets the image the file describes. It refuses a file that lists more than one image, a layer compressed with zstd, and a file that holds more than 2 GiB. Each file is one platform, taken from its configuration, and two files for the same platform are an error.
+
+`HttpRegistry` takes the registry host, the repository, and optional credentials. It logs in the way `docker login` does, with the token or Basic challenge the registry answers with, and sends the credentials only to the registry and the token realm it names. It refuses an upload location on another origin and never retries a request. To publish to several registries, call `publish` once for each, with its own `HttpRegistry`. A failure in one leaves the others as they were.
+
+A stable version takes three tags: itself, `major.minor`, and `latest`. `major.minor` and `latest` stay where they are when the repository already holds a higher version, so publishing an older release never moves them backwards. A version with a suffix, such as `1.2.3-rc.1`, takes no tag and publishes nothing. `publish` never replaces the tag of a version that holds another index. It checks again after the uploads, so a release that landed meanwhile keeps its tags.
+
+`publish` writes only what the registry lacks, in an order that leaves the registry consistent at every step: blobs, then each platform's manifest, then the index, then the tags. It reads every tag back before it returns. If a run fails partway, run it again. The `Published` it returns marks each tag `Pushed` or `Reused`.
+
+To test code that publishes, implement the `Registry` trait over a directory or memory. The module's own tests use a loopback server that serves the token challenge, uploads, and tag pages.

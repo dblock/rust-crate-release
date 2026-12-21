@@ -5,6 +5,7 @@ pub mod changelog;
 pub mod channel;
 pub mod cli;
 pub mod command;
+pub mod container;
 pub mod download;
 pub mod engine;
 mod error;
