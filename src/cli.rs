@@ -57,6 +57,9 @@ pub struct Cli {
     /// Explicit loopback GitHub PR API; never reads real credentials.
     #[arg(long, global = true, hide = true)]
     pub test_github_api: Option<String>,
+    /// Explicit loopback crates.io API for isolated trusted publisher tests; the token still comes from the usual places.
+    #[arg(long, global = true, hide = true)]
+    pub test_crates_api: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -91,6 +94,40 @@ pub enum Command {
     /// Write the next channel build version into the manifest, Cargo.lock, and version references,
     /// so a job can build release files for it.
     SetVersion { version: VersionRequest },
+    /// List or add the crates.io trusted publishers of the crate, so its releases from GitHub Actions need no token.
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+}
+
+/// What `rcr trust` does.
+#[derive(Clone, Debug, Subcommand)]
+pub enum TrustAction {
+    /// Print the crate's trusted publishers.
+    List(TrustArgs),
+    /// Trust the repository's release workflow and environment, unless the crate already does.
+    Add(TrustArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct TrustArgs {
+    /// The crate, by default the package of the manifest. It must already exist on crates.io.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// The GitHub repository as owner/name, by default the one that rcr releases to.
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// The workflow file that publishes, in the repository's `.github/workflows` directory.
+    #[arg(long, default_value = "release.yml")]
+    pub workflow: String,
+    /// The environment that the publishing job runs in.
+    #[arg(long, default_value = "release")]
+    pub environment: String,
+    /// A file holding a crates.io token with the publish-new and trusted-publishing scopes. By default
+    /// rcr reads CRATES_IO_TOKEN, then ~/.config/crates-io/token.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
 }
 
 /// What `--release-version` and the Actions `version` input select: an exact version, or a declared channel.
@@ -1269,7 +1306,7 @@ pub fn run(cli: Cli) -> Result<Value> {
         }
     ) || matches!(
         cli.command,
-        Command::Channel { .. } | Command::SetVersion { .. }
+        Command::Channel { .. } | Command::SetVersion { .. } | Command::Trust { .. }
     ) {
         return run_with(cli, &|_| Ok(()));
     }
@@ -1396,6 +1433,8 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
         Command::SetVersion { version } => {
             args.extend(["set-version".into(), version.to_string().into()]);
         }
+        // Trust runs in rcr itself, never through a project runner.
+        Command::Trust { .. } => unreachable!(),
     }
     args
 }
@@ -1447,6 +1486,55 @@ fn downloader(
         releases,
         web: Web::new()?,
     })))
+}
+
+/// `rcr trust list` and `rcr trust add`: the crates.io trusted publishers of the crate.
+pub(crate) fn trust_command(
+    root: &Path,
+    config: &Configuration,
+    action: &TrustAction,
+    test_api: Option<&str>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Value> {
+    let (operation, args) = match action {
+        TrustAction::List(args) => ("list", args),
+        TrustAction::Add(args) => ("add", args),
+    };
+    let name = match &args.name {
+        Some(name) => name.clone(),
+        None => config.version_package(root)?.metadata()?.name,
+    };
+    let token = crate::trust::read_token(args.token_file.as_deref(), env)?;
+    let publishers = match test_api {
+        Some(endpoint) => crate::trust::TrustedPublishers::with_endpoint(endpoint, &token)?,
+        None => crate::trust::TrustedPublishers::new(&token)?,
+    };
+    if operation == "list" {
+        let found = publishers.list(&name)?;
+        return Ok(json!({
+            "operation": "trust",
+            "action": "list",
+            "crate": name,
+            "publishers": found.iter().map(crate::trust::TrustedPublisher::to_json).collect::<Vec<_>>(),
+        }));
+    }
+    let repository = match &args.repository {
+        Some(repository) => {
+            crate::hosting::validate_repository(repository)?;
+            repository.clone()
+        }
+        None => config.github_repository_of(root, env)?.ok_or_else(|| {
+            Error::invalid("trust needs a GitHub repository: pass --repository owner/name")
+        })?,
+    };
+    let added = publishers.add(&name, &repository, &args.workflow, &args.environment)?;
+    Ok(json!({
+        "operation": "trust",
+        "action": "add",
+        "crate": name,
+        "created": added.created,
+        "publisher": added.publisher.to_json(),
+    }))
 }
 
 /// Selects the next channel build without releasing it, and optionally applies its version to the checkout.
@@ -1592,13 +1680,20 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     match &cli.command {
         Command::Channel { version } => return channel_command(&root, &config, version, false),
         Command::SetVersion { version } => return channel_command(&root, &config, version, true),
+        Command::Trust { action } => {
+            let env = |key: &str| std::env::var(key).ok();
+            return trust_command(&root, &config, action, cli.test_crates_api.as_deref(), &env);
+        }
         _ => {}
     }
     let (operation, args) = match cli.command.clone() {
         Command::Prepare(args) => ("prepare", args),
         Command::Release(args) => ("release", args),
         Command::Verify { .. } => ("verify", ReleaseArgs::default()),
-        Command::Actions { .. } | Command::Channel { .. } | Command::SetVersion { .. } => {
+        Command::Actions { .. }
+        | Command::Channel { .. }
+        | Command::SetVersion { .. }
+        | Command::Trust { .. } => {
             unreachable!()
         }
     };

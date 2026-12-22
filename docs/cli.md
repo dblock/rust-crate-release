@@ -17,6 +17,7 @@ cargo install --locked rust-crate-release --version 0.5.0
 | `rcr verify --name widget --release-version 0.1.1 --archive PATH` | Checks a published version against an archive without changing anything. |
 | `rcr channel next` | Prints the next build of the `next` [pre-release channel](#pre-release-channels) without changing anything. |
 | `rcr set-version next` | Writes the next build's version into the manifest, `Cargo.lock`, and version references, so a job can build files for it. |
+| `rcr trust add` | Trusts the repository's `release.yml` workflow and `release` environment as a [crates.io publisher](actions.md#configure-the-cratesio-publisher) of the crate, unless it is trusted already. `rcr trust list` prints the crate's trusted publishers. |
 | `rcr --version` | Prints the installed tool version. |
 
 Use `--release-version` to select your crate's version, not the tool version, or a [pre-release channel](#pre-release-channels) such as `next`. For a first publication with Cargo's saved credentials, follow [First-Time Publication](actions.md#publish-a-new-crate-once).

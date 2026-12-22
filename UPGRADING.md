@@ -4,6 +4,8 @@
 
 [#67](https://github.com/dblock/rust-crate-release/pull/67) adds `next-version = "minor"` and `"major"`. `NextVersion` has the new `Minor` and `Major` variants, so exhaustive matches add them, and it implements `PartialEq` and `Eq`.
 
+[#68](https://github.com/dblock/rust-crate-release/pull/68) adds `rcr trust`. `Command` has the new `Trust` variant, so exhaustive matches add it, and `Cli` has the hidden `test_crates_api` field, so struct literals add `test_crates_api: None`.
+
 [#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[container]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerConfig::credentials` for `github-token` with another registry.
 
 Before:

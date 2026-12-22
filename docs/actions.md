@@ -73,6 +73,8 @@ On crates.io, open your crate's **Settings**, for example `https://crates.io/cra
 
 Click **Add** to save, then check the listed repository, workflow, and environment. You must be a crate owner with a verified email and linked GitHub account. Use `release` for the environment even though the form labels it optional.
 
+`rcr trust add` does the same from a terminal, with the crate from the manifest and the repository from the `github-repository` setting, Actions, or the `origin` remote. It adds `release.yml` and `release` unless the crate trusts them already, and `--name`, `--repository`, `--workflow` and `--environment` override each value. `rcr trust list` prints the publishers that the crate has. Both need a crates.io token with only the `publish-new` and `trusted-publishing` scopes, from `--token-file`, the `CRATES_IO_TOKEN` variable, or `~/.config/crates-io/token`. Create one at <https://crates.io/settings/tokens/new>, and revoke it when you are done. rcr never prints it, and the crate must exist, so publish its first version by hand.
+
 Use **your** repository and `release.yml`, not `dblock/rust-crate-release`. The crate name can differ from the repository name. Each crate needs its own publisher configuration; adding a repository URL to `Cargo.toml` does not register one.
 
 rcr handles authentication automatically using GitHub's identity service (OIDC). It obtains a short-lived crates.io token and revokes it after the upload attempt. Do not add a separate authentication action or pass a Cargo token to the workflow.
