@@ -335,7 +335,7 @@ The action installs the Rust toolchain with rustfmt and Clippy, caches Cargo dep
 
 ## Preservation and Failure Boundaries
 
-Before publishing, the job uploads the Git bundle, source inputs and the crate or binary assets, then rcr downloads them through GitHub's [artifact API](https://docs.github.com/en/rest/actions/artifacts) and checks them byte for byte. A missing or different file blocks publication. ZIP downloads are limited to 1 GiB and diagnostics to 2 MiB each. A new attempt starts fresh. rcr never reads diagnostics back to skip a step.
+Before publishing, the job uploads the Git bundle, source inputs and the crate or binary assets, then rcr downloads them through GitHub's [artifact API](https://docs.github.com/en/rest/actions/artifacts) and checks them byte for byte. A missing or different file blocks publication. GitHub can take a moment to find a new artifact, so rcr tries up to six times, five seconds apart, while the API answers not found. ZIP downloads are limited to 1 GiB and diagnostics to 2 MiB each. A new attempt starts fresh. rcr never reads diagnostics back to skip a step.
 
 ## Customize Release Phases
 

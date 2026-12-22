@@ -451,3 +451,131 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
     );
     Ok(())
 }
+
+struct UploadExecution;
+
+impl ExecutionProvider for UploadExecution {
+    fn metadata(&self) -> crate::execution::RunMetadata {
+        crate::execution::RunMetadata {
+            platform: "github".into(),
+            repository: Some("fixture/project".into()),
+            run_id: Some("42".into()),
+            attempt: Some("1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn summary(&self, _markdown: &str) -> Result {
+        Ok(())
+    }
+}
+
+const METADATA: &str = "/repos/fixture/project/actions/artifacts/123";
+const ZIP: &str = "/repos/fixture/project/actions/artifacts/123/zip";
+
+/// Verifies a source-only upload against a simulator, after `change` alters its answers.
+/// Returns the result, the requested targets and the waits, which never sleep.
+fn verify_upload(change: impl FnOnce(&mut Value)) -> TestResult<(Result, Vec<String>, Vec<u64>)> {
+    let directory = tempfile::tempdir()?;
+    let files = ["widget-1.0.0.bundle", "source-inputs.json"]
+        .map(|name| (name.to_owned(), name.as_bytes().to_vec()));
+    for (name, bytes) in &files {
+        std::fs::write(directory.path().join(name), bytes)?;
+    }
+    let zip = zip_files(&files)?;
+    let digest = format!("sha256:{}", checksum(&zip));
+    let server = Server::new(zip)?;
+    {
+        let mut metadata = server.metadata.lock().unwrap();
+        metadata["digest"] = digest.into();
+        change(&mut metadata);
+    }
+    let waits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = waits.clone();
+    let mut preserver = GitHubArtifacts::for_test_server(123, &server.endpoint)?.source_only();
+    preserver.http.wait = std::sync::Arc::new(move |delay: std::time::Duration| {
+        recorded.lock().unwrap().push(delay.as_secs());
+    });
+    let version = semver::Version::new(1, 0, 0);
+    let release = Release::new(
+        "widget",
+        version.clone(),
+        version,
+        "a".repeat(40),
+        "2026/01/01",
+    )?;
+    let result = preserver.preserve(&release, directory.path(), &UploadExecution);
+    let requests = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request.split_whitespace().nth(1).map(str::to_owned))
+        .collect();
+    let waits = waits.lock().unwrap().clone();
+    Ok((result, requests, waits))
+}
+
+fn count(requests: &[String], target: &str) -> usize {
+    requests.iter().filter(|request| *request == target).count()
+}
+
+#[test]
+fn upload_verification_waits_for_an_artifact_github_does_not_find_yet() -> TestResult {
+    let (result, requests, waits) = verify_upload(|metadata| {
+        metadata["failures"] = json!({
+            METADATA: ["404 Not Found", 5],
+            ZIP: ["404 Not Found", 5],
+        });
+    })?;
+    result?;
+    assert_eq!(count(&requests, METADATA), 6);
+    assert_eq!(count(&requests, ZIP), 6);
+    assert_eq!(waits, [5; 10]);
+    Ok(())
+}
+
+#[test]
+fn upload_verification_gives_up_after_six_tries() -> TestResult {
+    for target in [METADATA, ZIP] {
+        let (result, requests, waits) = verify_upload(|metadata| {
+            metadata["failures"] = json!({ target: ["404 Not Found", 100] });
+        })?;
+        assert!(result.is_err(), "{target}");
+        assert_eq!(count(&requests, target), 6, "{target}");
+        assert_eq!(waits, [5; 5], "{target}");
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_verification_never_retries_other_failures() -> TestResult {
+    for target in [METADATA, ZIP] {
+        for status in [
+            "401 Unauthorized",
+            "403 Forbidden",
+            "500 Internal Server Error",
+        ] {
+            let (result, requests, waits) = verify_upload(|metadata| {
+                metadata["failures"] = json!({ target: [status, 100] });
+            })?;
+            assert!(result.is_err(), "{target} {status}");
+            assert_eq!(count(&requests, target), 1, "{target} {status}");
+            assert!(waits.is_empty(), "{target} {status}");
+        }
+    }
+    for (field, value) in [
+        ("name", json!("rcr-release-43-1")),
+        ("name", json!("rcr-release-42-2")),
+        ("workflow_run", json!({"id":43})),
+        ("digest", json!("sha256:wrong")),
+        ("size_in_bytes", json!(1)),
+    ] {
+        let (result, requests, waits) = verify_upload(|metadata| metadata[field] = value)?;
+        assert!(result.is_err(), "{field}");
+        assert_eq!(count(&requests, METADATA), 1, "{field}");
+        assert!(count(&requests, ZIP) <= 1, "{field}");
+        assert!(waits.is_empty(), "{field}");
+    }
+    Ok(())
+}
