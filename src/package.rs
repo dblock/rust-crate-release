@@ -947,6 +947,42 @@ fn cargo_metadata(manifest: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&output)?)
 }
 
+/// The `[package]` fields that setup commands default to.
+pub(crate) struct Defaults {
+    pub(crate) name: String,
+    pub(crate) license: Option<String>,
+    pub(crate) repository: Option<String>,
+    /// Whether `publish` in the manifest allows crates.io.
+    pub(crate) publishable: bool,
+}
+
+/// The manifest's package, with workspace inheritance resolved. Unlike a release, this needs no
+/// lockfile.
+pub(crate) fn defaults(manifest: &Path) -> Result<Defaults> {
+    let manifest = dunce::canonicalize(manifest)?;
+    let mut command = Command::new("cargo");
+    command
+        .args([
+            "metadata",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest);
+    let metadata: Value =
+        serde_json::from_slice(&run_cargo(&mut command, "Cargo package metadata")?)?;
+    let package = selected_package(&metadata, &manifest)?;
+    let optional = |key: &str| package[key].as_str().map(str::to_owned);
+    Ok(Defaults {
+        name: required_string(package, "name")?.to_owned(),
+        license: optional("license"),
+        repository: optional("repository"),
+        publishable: validate_publish(package).is_ok(),
+    })
+}
+
 fn selected_package<'a>(all: &'a Value, manifest: &Path) -> Result<&'a Value> {
     let canonical = dunce::canonicalize(manifest)?;
     let packages = all["packages"]

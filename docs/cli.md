@@ -17,14 +17,40 @@ cargo install --locked rust-crate-release --version 0.5.0
 | `rcr verify --name widget --release-version 0.1.1 --archive PATH` | Checks a published version against an archive without changing anything. |
 | `rcr channel next` | Prints the next build of the `next` [pre-release channel](#pre-release-channels) without changing anything. |
 | `rcr set-version next` | Writes the next build's version into the manifest, `Cargo.lock`, and version references, so a job can build files for it. |
-| `rcr trust add` | Trusts the repository's `release.yml` workflow and `release` environment as a [crates.io publisher](actions.md#configure-the-cratesio-publisher) of the crate, unless it is trusted already. `rcr trust list` prints the crate's trusted publishers. |
+| `rcr bootstrap` | Reserves a new crate name and trusts the release workflow. See [New Crate Setup](#new-crate-setup). |
+| `rcr reserve` | Reserves a new crate name with a yanked `0.0.0` placeholder. |
+| `rcr trust` | Trusts the repository's `release.yml` workflow and `release` environment as a [crates.io publisher](actions.md#configure-the-cratesio-publisher) of the crate, unless it is trusted already, then prints the crate's publishers. `rcr trust add` only adds and `rcr trust list` only prints. |
 | `rcr --version` | Prints the installed tool version. |
 
-Use `--release-version` to select your crate's version, not the tool version, or a [pre-release channel](#pre-release-channels) such as `next`. For a first publication with Cargo's saved credentials, follow [First-Time Publication](actions.md#publish-a-new-crate-once).
+Use `--release-version` to select your crate's version, not the tool version, or a [pre-release channel](#pre-release-channels) such as `next`. For a new crate, see [New Crate Setup](#new-crate-setup).
 
 Run commands from your project root, or set `--root PATH`. Paths are relative to that root unless absolute. `--config FILE` selects a different configuration file; a missing explicitly selected file is an error. Without it, a missing `rcr.toml` is fine.
 
 For scripts, successful commands print one JSON object to stdout; progress and errors go to stderr. Exit codes are 0 for success (including a bounded registry visibility timeout), 1 for an operational error, and 2 for invalid command syntax. See [Recovery](recovery.md#verify-without-publishing) for interpreting verification results.
+
+## New Crate Setup
+
+These commands set up a crate that is not on crates.io yet, as `npr bootstrap`, `reserve` and `trust` do for npm packages. Follow [First-Time Publication](actions.md#publish-a-new-crate-once) for the steps and the token.
+
+```sh
+rcr reserve [--name NAME] [--license SPDX] [--token-file PATH] [--dry-run]
+rcr trust [--name NAME] [--repo OWNER/REPO] [--file release.yml] [--env release] [--token-file PATH] [--dry-run]
+rcr bootstrap [--name NAME] [--license SPDX] [--repo OWNER/REPO] [--file release.yml] [--env release] [--token-file PATH] [--dry-run]
+```
+
+| Option | Default | Used By |
+| --- | --- | --- |
+| `--name` | The package of the manifest | All three |
+| `--license` | The `license` of the manifest, which may be inherited from the workspace | `reserve`, `bootstrap` |
+| `--repo` | The `github-repository` setting, Actions, the `repository` of the manifest, then the `origin` remote | `trust`, `bootstrap` |
+| `--file` | `release.yml` | `trust`, `bootstrap` |
+| `--env` | `release` | `trust`, `bootstrap` |
+| `--token-file` | `CRATES_IO_TOKEN`, then `~/.config/crates-io/token` | All three |
+| `--dry-run` | Off | All three |
+
+The placeholder takes `repository` from the manifest, if any. `reserve` runs `cargo publish` and `cargo yank` attached to your terminal. Without `--token-file`, a `CARGO_REGISTRY_TOKEN` variable that is not overridden by `CRATES_IO_TOKEN`, or your `cargo login`, works too. `trust` and `bootstrap` call the crates.io API themselves, so they need a token that rcr can read. A new crate needs no lockfile, `rcr.toml` or commit for these commands.
+
+The Rust API is the `setup` module: `Placeholder`, `Reserver` and `TrustedPublishers`.
 
 ## Local Publication
 

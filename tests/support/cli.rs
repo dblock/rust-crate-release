@@ -2,11 +2,15 @@ use rust_crate_release::git::{Git, ReleaseRepository};
 use rust_crate_release::testing::GitProject;
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::panic::{RefUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[path = "../../src/actions/test_support.rs"]
 mod artifacts;
@@ -100,6 +104,7 @@ pub fn check(binary: &Path) -> Result {
         ("Version References", check_version_references),
         ("Prerelease Version", check_prerelease),
         ("Floating Tags", check_floating_tags),
+        ("Setup Commands", check_setup),
         ("Several Crates", check_crate_set),
         ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
@@ -2775,5 +2780,369 @@ mod tests {
         let mut visited = visited.into_inner().unwrap();
         visited.sort();
         assert_eq!(visited, [0, 1, 2, 3, 4]);
+    }
+}
+
+/// `reserve`, `trust` and `bootstrap` run the real Cargo against a simulated crates.io.
+fn check_setup(binary: &Path) -> Result {
+    let fixture = project_without_configuration(None)?;
+    let root = fixture.root();
+    let token = fixture.temporary_directory().join("token");
+    fs::write(&token, "setup-token\n")?;
+    let cargo_home = fixture.temporary_directory().join("cargo-home");
+    fs::create_dir(&cargo_home)?;
+    let server = SimulatedCratesIo::start()?;
+    let run = |args: &[&str]| -> Result<Output> {
+        Ok(process(binary, root)
+            .env("CARGO_HOME", &cargo_home)
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CRATES_IO_TOKEN")
+            .arg("--test-crates-api")
+            .arg(&server.endpoint)
+            .args(args)
+            .arg("--token-file")
+            .arg(&token)
+            .output()?)
+    };
+    let failure = |args: &[&str]| -> Result<String> {
+        let output = run(args)?;
+        assert!(!output.status.success(), "{args:?} succeeded");
+        Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let repo = ["--repo", "dblock/release-fixture"];
+
+    // Without a manifest the options describe the crate, and crates.io requires a license.
+    let empty = fixture.temporary_directory().join("empty");
+    fs::create_dir(&empty)?;
+    let message = failure(&[
+        "reserve",
+        "--name",
+        "bare",
+        "--root",
+        empty.to_str().unwrap(),
+    ])?;
+    assert!(message.contains("pass --license"), "{message}");
+    let planned = run(&[
+        "bootstrap",
+        "--license",
+        "MIT",
+        repo[0],
+        repo[1],
+        "--dry-run",
+    ])?;
+    let log = String::from_utf8_lossy(&planned.stderr).into_owned();
+    let planned = success(planned)?;
+    let name = planned["crate"].as_str().unwrap().to_owned();
+    assert_eq!(planned["publisher"]["workflow"], "release.yml");
+    assert!(
+        log.contains("would run: cargo publish --no-verify"),
+        "{log}"
+    );
+    assert!(log.contains("version = \"0.0.0\""), "{log}");
+    let message = failure(&["bootstrap", "--license", "MIT", "--file", "x"])?;
+    assert!(
+        message.contains("GitHub repository") || message.contains("workflow filename"),
+        "{message}"
+    );
+    assert_eq!(server.requests(), Vec::<String>::new());
+
+    let done = success(run(&["bootstrap", "--license", "MIT", repo[0], repo[1]])?)?;
+    assert_eq!(done["reserve"]["yanked"], true);
+    assert_eq!(done["created"], true);
+    assert_eq!(done["publisher"]["repository"], "dblock/release-fixture");
+    let uploaded = server.uploaded();
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0]["name"], name.as_str());
+    assert_eq!(uploaded[0]["vers"], "0.0.0");
+    assert_eq!(uploaded[0]["license"], "MIT");
+    let requests = server.requests();
+    let position = |request: &str| requests.iter().position(|seen| seen == request);
+    let yank = position(&format!("DELETE /api/v1/crates/{name}/0.0.0/yank"));
+    let trust = position("POST /api/v1/trusted_publishing/github_configs");
+    assert!(yank.is_some() && yank < trust, "{requests:?}");
+
+    let message = failure(&["reserve", "--license", "MIT"])?;
+    assert!(message.contains("already exists on crates.io"), "{message}");
+    let trusted = success(run(&["trust", repo[0], repo[1]])?)?;
+    assert_eq!(trusted["created"], false);
+    assert_eq!(trusted["publishers"].as_array().unwrap().len(), 1);
+
+    let sticky = success(run(&["reserve", "--name", "sticky", "--license", "MIT"])?)?;
+    assert_eq!(sticky["yanked"], false);
+    let message = failure(&[
+        "bootstrap",
+        "--name",
+        "refused",
+        "--license",
+        "MIT",
+        repo[0],
+        repo[1],
+    ])?;
+    assert!(
+        message.contains(
+            "Reserved refused@0.0.0, but Trusted Publishing setup failed; rerun rcr trust --name refused --repo dblock/release-fixture "
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("setup-token"), "{message}");
+    assert!(
+        server.tokens().iter().all(|seen| seen == "setup-token"),
+        "another token was sent"
+    );
+
+    // The upload can succeed and Cargo still fail.
+    let message = failure(&["reserve", "--name", "lost", "--license", "MIT"])?;
+    assert!(
+        message.contains("lost now exists on crates.io") && message.contains("cargo yank"),
+        "{message}"
+    );
+
+    let listed = success(run(&["trust", "list", "--dry-run"])?)?;
+    assert_eq!(listed["dry_run"], true);
+    assert!(listed.get("publishers").is_none(), "{listed}");
+    let message = failure(&["trust", "--repo", "dblock/other", "add"])?;
+    assert!(message.contains("after list or add"), "{message}");
+    success(run(&[
+        "trust",
+        "--root",
+        ".",
+        "add",
+        repo[0],
+        repo[1],
+        "--dry-run",
+    ])?)?;
+
+    // The manifest's repository comes before the remote, as in npr.
+    let workspace = fixture.temporary_directory().join("virtual");
+    fs::create_dir(&workspace)?;
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+    let at = workspace.to_str().unwrap();
+    success(run(&[
+        "reserve",
+        "--name",
+        "bare",
+        "--license",
+        "MIT",
+        "--root",
+        at,
+        "--dry-run",
+    ])?)?;
+    fs::create_dir(workspace.join("src"))?;
+    fs::write(workspace.join("src/lib.rs"), "")?;
+    let manifest = "[package]\nname = \"private\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\nrepository = \"https://github.com/dblock/from-manifest\"\n";
+    fs::write(workspace.join("Cargo.toml"), manifest)?;
+    let planned = success(run(&["trust", "--root", at, "--dry-run"])?)?;
+    assert_eq!(planned["publisher"]["repository"], "dblock/from-manifest");
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!("{manifest}publish = false\n"),
+    )?;
+    let message = failure(&["reserve", "--root", at, "--dry-run"])?;
+    assert!(message.contains("exclude crates.io"), "{message}");
+    fixture_is_unchanged(root)
+}
+
+fn fixture_is_unchanged(root: &Path) -> Result {
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+    Ok(())
+}
+
+#[derive(Default)]
+struct CratesState {
+    requests: Vec<String>,
+    uploaded: Vec<Value>,
+    publishers: Vec<Value>,
+    /// The `Authorization` of each request that changes something.
+    tokens: Vec<String>,
+}
+
+/// The parts of the crates.io API and its sparse index that setup commands and Cargo use. The crate
+/// `sticky` cannot be yanked, and `refused` cannot be trusted.
+struct SimulatedCratesIo {
+    endpoint: String,
+    state: Arc<Mutex<CratesState>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl SimulatedCratesIo {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let state = Arc::new(Mutex::new(CratesState::default()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (seen, stop, origin) = (state.clone(), stopped.clone(), endpoint.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let (seen, origin) = (seen.clone(), origin.clone());
+                thread::spawn(move || {
+                    let _ = answer(stream, &seen, &origin);
+                });
+            }
+        });
+        Ok(Self {
+            endpoint,
+            state,
+            stopped,
+        })
+    }
+
+    /// The API requests so far, without the index requests of Cargo.
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn tokens(&self) -> Vec<String> {
+        self.state.lock().unwrap().tokens.clone()
+    }
+
+    fn uploaded(&self) -> Vec<Value> {
+        self.state.lock().unwrap().uploaded.clone()
+    }
+}
+
+impl Drop for SimulatedCratesIo {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+fn answer(stream: TcpStream, state: &Mutex<CratesState>, origin: &str) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut words = line.split_whitespace();
+    let method = words.next().unwrap_or_default().to_owned();
+    let path = words.next().unwrap_or_default().to_owned();
+    let (mut length, mut continues, mut token) = (0, false, String::new());
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("authorization")
+        {
+            token = value.trim().trim_start_matches("Bearer ").to_owned();
+        }
+        let header = header.to_ascii_lowercase();
+        if let Some(value) = header.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+        continues |= header.starts_with("expect: 100-continue");
+    }
+    let mut stream = stream;
+    if continues {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    if method != "GET" {
+        state.lock().unwrap().tokens.push(token);
+    }
+    let (status, reply) = route(&method, &path, &body, state, origin);
+    write!(
+        stream,
+        "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    )
+}
+
+fn route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    state: &Mutex<CratesState>,
+    origin: &str,
+) -> (u16, String) {
+    let mut state = state.lock().unwrap();
+    let ok = || (200, serde_json::json!({"ok": true}).to_string());
+    let missing = || {
+        (
+            404,
+            serde_json::json!({"errors": [{"detail": "not found"}]}).to_string(),
+        )
+    };
+    if path == "/index/config.json" {
+        let config = serde_json::json!({"dl": format!("{origin}/api/v1/crates"), "api": origin});
+        return (200, config.to_string());
+    }
+    if let Some(entry) = path.strip_prefix("/index/") {
+        let name = entry.rsplit('/').next().unwrap_or_default();
+        return match state.uploaded.iter().find(|upload| upload["name"] == name) {
+            Some(_) => (
+                200,
+                serde_json::json!({
+                    "name": name, "vers": "0.0.0", "deps": [], "cksum": "0".repeat(64),
+                    "features": {}, "yanked": false,
+                })
+                .to_string(),
+            ),
+            None => missing(),
+        };
+    }
+    state.requests.push(format!("{method} {path}"));
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    match (method, path) {
+        ("PUT", "/api/v1/crates/new") => {
+            // The body is the length of the JSON metadata, the metadata, then the archive.
+            let length = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+            let metadata = serde_json::from_slice(&body[4..4 + length]).unwrap();
+            let metadata: Value = metadata;
+            let lost = metadata["name"] == "lost";
+            state.uploaded.push(metadata);
+            if lost {
+                return missing();
+            }
+            (200, serde_json::json!({}).to_string())
+        }
+        ("DELETE", "/api/v1/crates/sticky/0.0.0/yank") => (
+            500,
+            serde_json::json!({"errors": [{"detail": "cannot yank"}]}).to_string(),
+        ),
+        ("DELETE", _) => ok(),
+        ("GET", "/api/v1/trusted_publishing/github_configs") => {
+            let configs: Vec<_> = state
+                .publishers
+                .iter()
+                .filter(|config| query.strip_prefix("crate=") == config["crate"].as_str())
+                .collect();
+            (
+                200,
+                serde_json::json!({"github_configs": configs}).to_string(),
+            )
+        }
+        ("POST", "/api/v1/trusted_publishing/github_configs") => {
+            let sent: Value = serde_json::from_slice(body).unwrap();
+            let mut config = sent["github_config"].clone();
+            if config["crate"] == "refused" {
+                return (
+                    403,
+                    serde_json::json!({"errors": [{"detail": "refused"}]}).to_string(),
+                );
+            }
+            config["id"] = (state.publishers.len() + 1).into();
+            state.publishers.push(config);
+            ok()
+        }
+        ("GET", path) => {
+            let name = path.strip_prefix("/api/v1/crates/").unwrap_or_default();
+            if state.uploaded.iter().any(|upload| upload["name"] == name) {
+                ok()
+            } else {
+                missing()
+            }
+        }
+        _ => missing(),
     }
 }
