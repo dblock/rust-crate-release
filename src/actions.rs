@@ -16,10 +16,14 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const ZIP_LIMIT: u64 = 1024 * 1024 * 1024;
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
+/// GitHub can briefly report a just-uploaded artifact as not found.
+const NOT_FOUND_ATTEMPTS: u32 = 6;
+const NOT_FOUND_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Subcommand)]
 pub enum ActionCommand {
@@ -655,6 +659,7 @@ struct ArtifactApi {
     api: Url,
     client: Client,
     test_server: bool,
+    wait: Arc<dyn Fn(Duration) + Send + Sync>,
 }
 
 #[derive(Deserialize)]
@@ -757,6 +762,7 @@ impl ArtifactApi {
         Ok(Self {
             api,
             test_server,
+            wait: Arc::new(std::thread::sleep),
             client: builder
                 .build()
                 .map_err(|_| Error::invalid("artifact HTTP client failed"))?,
@@ -787,8 +793,28 @@ impl ArtifactApi {
             .map_err(|_| Error::invalid("GitHub artifact request failed"))
     }
 
+    /// Requests this run's upload, waiting only while GitHub does not find it yet.
+    fn request_upload(&self, url: Url) -> Result<Response> {
+        for attempt in 1..NOT_FOUND_ATTEMPTS {
+            let response = self.request(url.clone())?;
+            if response.status() != StatusCode::NOT_FOUND {
+                return Ok(response);
+            }
+            eprintln!(
+                "GitHub does not find the artifact yet (attempt {attempt} of {NOT_FOUND_ATTEMPTS})."
+            );
+            (self.wait)(NOT_FOUND_DELAY);
+        }
+        self.request(url)
+    }
+
     fn download(&self, url: Url, size: u64) -> Result<Vec<u8>> {
         let response = self.request(url.clone())?;
+        self.receive(url, response, size)
+    }
+
+    /// Reads the ZIP of an API response, following its signed location without the token.
+    fn receive(&self, url: Url, response: Response, size: u64) -> Result<Vec<u8>> {
         let response = if response.status() == StatusCode::FOUND {
             let location = response
                 .headers()
@@ -1111,14 +1137,17 @@ impl ArtifactPreserver for GitHubArtifacts {
             self.id
         ))?;
         let stored: StoredArtifact =
-            serde_json::from_slice(&read_response(self.http.request(url)?, JSON_LIMIT)?)
+            serde_json::from_slice(&read_response(self.http.request_upload(url)?, JSON_LIMIT)?)
                 .map_err(|_| Error::invalid("invalid GitHub artifact metadata"))?;
         stored.validate(self.id, &run, &attempt)?;
         let download_url = self.http.url(&format!(
             "/repos/{repository}/actions/artifacts/{}/zip",
             self.id
         ))?;
-        let bytes = self.http.download(download_url, stored.size_in_bytes)?;
+        let response = self.http.request_upload(download_url.clone())?;
+        let bytes = self
+            .http
+            .receive(download_url, response, stored.size_in_bytes)?;
         if let Some(digest) = stored.digest
             && digest != format!("sha256:{}", checksum(&bytes))
         {

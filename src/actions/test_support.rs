@@ -85,7 +85,20 @@ impl Server {
                 let request = String::from_utf8_lossy(&request).into_owned();
                 requests.lock().unwrap().push(request.clone());
                 let target = request.split_whitespace().nth(1).unwrap_or("");
-                let (status, headers, body) = if target.ends_with("/zip") {
+                // `failures` maps a target to a status and how many requests receive it.
+                let failure = metadata
+                    .lock()
+                    .unwrap()
+                    .get_mut("failures")
+                    .and_then(|failures| failures.get_mut(target))
+                    .and_then(|failure| {
+                        let remaining = failure[1].as_u64()?.checked_sub(1)?;
+                        failure[1] = remaining.into();
+                        failure[0].as_str().map(str::to_owned)
+                    });
+                let (status, headers, body) = if let Some(status) = &failure {
+                    (status.as_str(), String::new(), Vec::new())
+                } else if target.ends_with("/zip") {
                     (
                         "302 Found",
                         format!("Location: {endpoint}/download?sig=private-location\r\n"),
