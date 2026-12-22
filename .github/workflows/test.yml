@@ -14,15 +14,17 @@ concurrency:
 
 jobs:
   test:
-    name: Rust ${{ matrix.entry.rust }} on ${{ matrix.entry.os }}
+    name: Rust ${{ matrix.entry.rust }} on ${{ matrix.entry.os }} (${{ matrix.entry.partition }})
     runs-on: ${{ matrix.entry.os }}
     strategy:
       fail-fast: false
       matrix:
         entry:
-          - { rust: '1.99.1', os: ubuntu-latest }
-          - { rust: stable, os: macos-latest }
-          - { rust: stable, os: windows-latest }
+          - { rust: '1.99.1', os: ubuntu-latest, partition: '1/1', threads: 'num-cpus' }
+          - { rust: stable, os: macos-latest, partition: '1/1', threads: '8' }
+          - { rust: stable, os: windows-latest, partition: '1/3', threads: 'num-cpus' }
+          - { rust: stable, os: windows-latest, partition: '2/3', threads: 'num-cpus' }
+          - { rust: stable, os: windows-latest, partition: '3/3', threads: 'num-cpus' }
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.entry.rust }}
     steps:
@@ -35,8 +37,15 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Test Runner
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-nextest@0.9.154
       - name: Run Tests
-        run: cargo test --locked --workspace
+        run: cargo nextest run --locked --workspace --partition slice:${{ matrix.entry.partition }} --test-threads ${{ matrix.entry.threads }} --no-fail-fast
+      - name: Run Doctests
+        if: startsWith(matrix.entry.partition, '1/')
+        run: cargo test --locked --workspace --doc
 
   coverage:
     name: Coverage
@@ -53,8 +62,12 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Coverage Tool
         run: cargo install --locked cargo-llvm-cov --version 0.9.1
+      - name: Install Test Runner
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-nextest@0.9.154
       - name: Measure Coverage
-        run: cargo llvm-cov --locked --workspace --lcov --output-path target/lcov.info
+        run: cargo llvm-cov nextest --test-threads 8 --locked --workspace --lcov --output-path target/lcov.info
       - name: Upload Coverage Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
