@@ -103,9 +103,9 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
     with:
-      tool-ref: v0.5.0
+      tool-ref: v0.6.0
       version: ${{ inputs.version }}
 ```
 
@@ -201,9 +201,9 @@ permissions:
 jobs:
   next:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
     with:
-      tool-ref: v0.5.0
+      tool-ref: v0.6.0
       version: next
 ```
 
@@ -234,7 +234,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - name: Install rcr
-        run: cargo install --locked rust-crate-release --version 0.5.0
+        run: cargo install --locked rust-crate-release --version 0.6.0
       - name: Select Build Version
         id: channel
         run: echo "version=$(rcr channel next | jq -r .version)" >> "$GITHUB_OUTPUT"
@@ -250,7 +250,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - name: Install rcr
-        run: cargo install --locked rust-crate-release --version 0.5.0
+        run: cargo install --locked rust-crate-release --version 0.6.0
       - name: Set Build Version
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -269,9 +269,9 @@ jobs:
 
   next:
     needs: [version, build]
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
     with:
-      tool-ref: v0.5.0
+      tool-ref: v0.6.0
       version: ${{ needs.version.outputs.version }}
 ```
 
@@ -293,7 +293,7 @@ Keep the checkout credentials in the version job, since `rcr channel next` reads
 
 ## Custom Jobs with the Composite Action
 
-For other job layouts, use `dblock/rust-crate-release@v0.5.0` and supply the environment, permissions, concurrency and checkout yourself. The `if` limits the job to the default branch, so relax it for other [`branches`](cli.md#patch-branches):
+For other job layouts, use `dblock/rust-crate-release@v0.6.0` and supply the environment, permissions, concurrency and checkout yourself. The `if` limits the job to the default branch, so relax it for other [`branches`](cli.md#patch-branches):
 
 ```yaml
 name: Release
@@ -326,7 +326,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Release Crate
-        uses: dblock/rust-crate-release@v0.5.0
+        uses: dblock/rust-crate-release@v0.6.0
 ```
 
 Add setup before the last step. The action has no `tool-ref`, `runs-on`, `container`, `system-setup-command` or `git-user-*` inputs, and adds `root` (default `.`). Its outputs are `name`, `version`, `archive`, `checksum` and `verification`. Keep the package inside its Git root, with no untracked tooling in the checkout.
@@ -427,9 +427,9 @@ jobs:
           overwrite: true
   release:
     needs: binaries
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
     with:
-      tool-ref: v0.5.0
+      tool-ref: v0.6.0
 ```
 
 `rcr.toml` downloads both artifacts and builds the Linux binary:
@@ -482,9 +482,9 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
     with:
-      tool-ref: v0.5.0
+      tool-ref: v0.6.0
       attestations: build-provenance
 ```
 
