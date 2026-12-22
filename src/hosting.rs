@@ -43,7 +43,7 @@ pub trait ReleaseNotes: Send + Sync {
 }
 
 /// GitHub's PR-based generated notes, bounded by the previous stable tag and captured source.
-pub struct GitHubPullRequestNotes {
+pub struct GitHubReleaseNotes {
     history: Arc<dyn SemanticHistory>,
     github: GitHubReleaseHost,
 }
@@ -53,13 +53,13 @@ struct GeneratedNotes {
     body: String,
 }
 
-impl GitHubPullRequestNotes {
+impl GitHubReleaseNotes {
     pub fn new(history: Arc<dyn SemanticHistory>, github: GitHubReleaseHost) -> Self {
         Self { history, github }
     }
 }
 
-impl ReleaseNotes for GitHubPullRequestNotes {
+impl ReleaseNotes for GitHubReleaseNotes {
     fn generate(&self, source_commit: &str, version: &semver::Version) -> Result<String> {
         let history = self.history.read(source_commit)?;
         let github = &self.github;
@@ -1257,7 +1257,7 @@ mod tests {
         }
         for previous in [false, true] {
             let server = Server::new();
-            let notes = GitHubPullRequestNotes::new(Arc::new(History(previous)), server.host());
+            let notes = GitHubReleaseNotes::new(Arc::new(History(previous)), server.host());
             assert_eq!(
                 notes.generate(&"b".repeat(40), &Version::new(0, 1, 0))?,
                 NOTES

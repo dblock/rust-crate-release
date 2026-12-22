@@ -4,7 +4,7 @@ use crate::git::{Git, GitHistory};
 use crate::package::{CargoPackage, PackageMetadata};
 use crate::registry::{PublishOutcome, PublishedCrate};
 use crate::store::DirectoryReleaseStore;
-use crate::testing::{DirectoryReleaseHost, GitProject, LocalRegistry};
+use crate::testing::{GitProject, SimulatedRegistry, SimulatedReleaseHost};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -28,8 +28,8 @@ struct Fixture {
     project: GitProject,
     git: Arc<Git>,
     package: Arc<CargoPackage>,
-    publisher: Arc<LocalRegistry>,
-    host: Arc<DirectoryReleaseHost>,
+    publisher: Arc<SimulatedRegistry>,
+    host: Arc<SimulatedReleaseHost>,
     store: Arc<DirectoryReleaseStore>,
     engine: ReleaseWorkflow,
 }
@@ -39,10 +39,10 @@ impl Fixture {
         let project = GitProject::cargo_library()?;
         let git = Arc::new(Git::new(project.root(), "master", "origin")?);
         let package = Arc::new(CargoPackage::new(project.root())?);
-        let publisher = Arc::new(LocalRegistry::new(
+        let publisher = Arc::new(SimulatedRegistry::new(
             project.temporary_directory().join("registry"),
         )?);
-        let host = Arc::new(DirectoryReleaseHost::new(
+        let host = Arc::new(SimulatedReleaseHost::new(
             project.temporary_directory().join("host"),
         )?);
         let store = Arc::new(DirectoryReleaseStore::new(git.artifact_directory()?)?);
@@ -674,7 +674,7 @@ fn failed_next_validation_retains_accepted_release_and_retries_after_explicit_cl
 }
 
 struct DelayedRegistry {
-    registry: Arc<LocalRegistry>,
+    registry: Arc<SimulatedRegistry>,
     missing: AtomicUsize,
     fail: bool,
     wrong_bytes: bool,
@@ -1298,7 +1298,7 @@ fn indexed_waits_for_the_registry_listing_without_downloading() -> Result {
         "a".repeat(40),
         "2026/11/11",
     )?;
-    let registry = LocalRegistry::new(project.temporary_directory().join("registry"))?;
+    let registry = SimulatedRegistry::new(project.temporary_directory().join("registry"))?;
     let verifier = RegistryVerifier::new(2, Duration::ZERO)?;
     assert!(matches!(
         verifier.indexed(&release, &artifact, &registry)?,

@@ -29,7 +29,7 @@ cargo install --locked rust-crate-release --version 0.5.0
 
 No `rcr.toml` or changelog is required. Set up the workflow and trusted publisher once, then run the workflow to release.
 
-To release on GitHub without crates.io, also for a private package, set `publication = ["github"]` in `rcr.toml` and skip step 2 and the crates.io publisher in step 3. See [GitHub-Only Releases](docs/cli.md#github-only-releases).
+To release on GitHub without crates.io, also for a private package, set `destinations = ["github"]` in `rcr.toml` and skip step 2 and the crates.io publisher in step 3. See [GitHub-Only Releases](docs/cli.md#github-only-releases).
 
 ### 1. Add the Release Workflow
 
@@ -114,7 +114,7 @@ If a release fails, [check what completed before retrying](docs/recovery.md), be
 `rcr.toml` is optional. For example, to publish to crates.io without a GitHub Release or a next development version:
 
 ```toml
-publication = ["crates-io"]
+destinations = ["crates-io"]
 next-version = "disabled"
 ```
 

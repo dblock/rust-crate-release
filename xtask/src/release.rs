@@ -84,7 +84,7 @@ mod tests {
     use super::*;
     use rust_crate_release::{
         git::{Git, ReleaseRepository},
-        testing::{GitProject, ReleaseFixture},
+        testing::{GitProject, ReleaseTestProject},
     };
 
     #[test]
@@ -142,7 +142,7 @@ mod tests {
                 .status()?
                 .success()
         );
-        let mut fixture = ReleaseFixture::new(project)?;
+        let mut fixture = ReleaseTestProject::new(project)?;
         fixture.configure_workflow(configure);
         let output = fixture.release(Some("0.2.0"))?;
         assert_eq!(output["verification"]["status"], "verified");

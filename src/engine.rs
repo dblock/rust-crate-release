@@ -761,7 +761,7 @@ impl WorkflowObserver for Diagnostics {
         )
     }
 
-    fn failure(&self, execution: &ExecutionContext, error: &Error) -> Result {
+    fn on_failure(&self, execution: &ExecutionContext, error: &Error) -> Result {
         let mut receipt = if phase(execution) == Phase::Capture {
             ReleaseReceipt::default()
         } else {
