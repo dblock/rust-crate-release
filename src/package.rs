@@ -913,6 +913,7 @@ fn replace_string(item: &mut Item, replacement: &str) -> Result {
 }
 
 fn run_cargo(command: &mut Command, operation: &str) -> Result<Vec<u8>> {
+    crate::command::apply_source_date(command);
     let output = command
         .output()
         .map_err(|error| Error::from(error).context(operation))?;

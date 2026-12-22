@@ -2424,6 +2424,23 @@ fn check_prerelease(binary: &Path) -> Result {
                 .output()?,
         )
     };
+    fs::write(
+        root.join("rcr.toml"),
+        "[[release-references]]\nfile = \"README.md\"\npattern = 'release-fixture = \"([^\"]+)\"'\n",
+    )?;
+    fs::write(root.join("README.md"), "release-fixture = \"0.1.0\"\n")?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Add a release reference"],
+        vec!["push", "origin", "main"],
+    ] {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let candidate = release("0.2.0-rc.1")?;
     assert_eq!(candidate["version"], "0.2.0-rc.1");
     assert_eq!(candidate["next_version"], "0.2.0-rc.2");
@@ -2435,6 +2452,10 @@ fn check_prerelease(binary: &Path) -> Result {
     );
     let manifest = fs::read_to_string(root.join("Cargo.toml"))?;
     assert!(manifest.contains("version = \"0.2.0-rc.2\""), "{manifest}");
+    assert_eq!(
+        fs::read_to_string(root.join("README.md"))?,
+        "release-fixture = \"0.1.0\"\n"
+    );
     let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
     assert!(
         changelog.starts_with("## [Unreleased]\n\n## [0.2.0-rc.1] - "),
@@ -2459,6 +2480,10 @@ fn check_prerelease(binary: &Path) -> Result {
     let complete = release("0.2.0")?;
     assert_eq!(complete["version"], "0.2.0");
     assert_eq!(complete["next_version"], "0.2.1");
+    assert_eq!(
+        fs::read_to_string(root.join("README.md"))?,
+        "release-fixture = \"0.2.0\"\n"
+    );
     assert!(git.remote_tag("v0.2.0")?.is_some());
     let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
     assert!(changelog.contains("## [0.2.0] - "), "{changelog}");

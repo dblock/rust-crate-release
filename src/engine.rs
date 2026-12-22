@@ -416,6 +416,7 @@ impl Captured {
 
 #[derive(Clone, Debug)]
 struct RunData {
+    source_date_epoch: i64,
     capture: Captured,
     release: Release,
     notes: String,
@@ -1163,6 +1164,14 @@ impl Step<Captured> for AnalyzeStep {
             &capture.inputs.source_commit,
             &capture.inputs.date,
         )?;
+        // A release of its own base is what the channel checks report.
+        let base = components
+            .channel
+            .is_some()
+            .then_some(&capture.inputs.manifest_version);
+        components
+            .repository
+            .check_newer_than_releases(release.version(), base)?;
         let next = components.next_version.next(&release)?;
         if components.channel.is_some() && next.is_some() {
             return Err(Error::invalid(
@@ -1224,7 +1233,13 @@ impl Step<Captured> for AnalyzeStep {
                 }
             }
         }
+        // The time of the commit the release is made from, also on a rerun at its release commit.
+        let source = components.repository.release_source(
+            existing.as_deref().unwrap_or(&capture.inputs.source_commit),
+            release.version(),
+        )?;
         let data = RunData {
+            source_date_epoch: components.repository.timestamp(&source)?,
             capture,
             release,
             next,
@@ -1404,6 +1419,7 @@ impl Step<Prepared> for ValidateStep {
     fn run(&self, input: Prepared, execution: &ExecutionContext) -> Result<Validated> {
         let data = input.0;
         let components = &self.0;
+        let _source_date = command::SourceDate::set(data.source_date_epoch);
         components.validator.validate(
             ValidationInput {
                 release: &data.release,
@@ -1452,7 +1468,11 @@ impl Step<Validated> for CommitStep {
             } else {
                 components.repository.commit(
                     data.tree.as_deref().unwrap(),
-                    &format!("Release {}", data.release.version()),
+                    &format!(
+                        "Release {}\n\nRelease-Source: {}",
+                        data.release.version(),
+                        data.release.source_commit()
+                    ),
                 )?
             },
         );
@@ -1482,6 +1502,7 @@ impl Step<Committed> for BuildStep {
     fn run(&self, input: Committed, execution: &ExecutionContext) -> Result<Packaged> {
         let mut data = input.0;
         let components = &self.components;
+        let _source_date = command::SourceDate::set(data.source_date_epoch);
         components.repository.assert_clean()?;
         let directory = components.store.directory();
         if components.publisher.is_some() || components.package.builds_assets() {
@@ -1523,7 +1544,7 @@ impl Step<Committed> for BuildStep {
                 {
                     components
                         .package
-                        .build(directory, data.capture.inputs.source_date_epoch)?;
+                        .build(directory, data.source_date_epoch)?;
                 }
                 components.package.open_artifact(&path)?
             } else {
@@ -1534,7 +1555,7 @@ impl Step<Committed> for BuildStep {
                 }
                 components
                     .package
-                    .build(directory, data.capture.inputs.source_date_epoch)?
+                    .build(directory, data.source_date_epoch)?
             };
             assert_artifact(&data.release, &artifact)?;
             let commit = match artifact.vcs_source()? {
@@ -1671,6 +1692,8 @@ impl Step<Preserved> for PublishStep {
     fn run(&self, input: Preserved, execution: &ExecutionContext) -> Result<Published> {
         let components = &self.components;
         let data = &input.0;
+        // A publish command may package again.
+        let _source_date = command::SourceDate::set(data.source_date_epoch);
         if let Some(artifact) = &data.artifact {
             assert_artifact(&data.release, artifact)?;
         }
@@ -1960,6 +1983,7 @@ impl Step<Hosted> for NextStep {
                 ));
             }
             let tree = components.repository.stage_changes()?;
+            let _source_date = command::SourceDate::set(data.source_date_epoch);
             components.validator.validate(
                 ValidationInput {
                     release: &data.release,

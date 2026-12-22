@@ -7,6 +7,7 @@ use crate::{Error, Release, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, LOCATION};
 use reqwest::{StatusCode, Url};
+use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -209,6 +210,15 @@ impl HostedRelease {
             .unwrap()
             .is_empty()
     }
+
+    /// Whether anything that a rerun does not correct differs. It corrects the prerelease and latest flags.
+    fn conflicts(&self, release: &Release, commit: &str, notes: &str) -> bool {
+        self.changes(release, commit, notes)
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| key != "prerelease")
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -362,6 +372,68 @@ impl GitHubReleaseHost {
         Ok(Some(hosted))
     }
 
+    /// The `make_latest` value that corrects the latest flag of an existing hosted release.
+    ///
+    /// A prerelease, or a release this host never marks latest, must not be the latest one. Any other release must
+    /// be, unless the latest release has a higher version or a tag that is not a version.
+    fn latest_correction(
+        &self,
+        hosted: &HostedRelease,
+        release: &Release,
+        token: &SecretToken,
+    ) -> Result<Option<&'static str>> {
+        let request = self.request(self.client.get(self.url("/latest")?), token)?;
+        let response = send(request, "GitHub latest release lookup")?;
+        let latest: Option<HostedRelease> = if response.status() == StatusCode::NOT_FOUND {
+            None
+        } else {
+            expect_status(&response, StatusCode::OK, "GitHub latest release lookup")?;
+            Some(decode(response, "GitHub latest release lookup")?)
+        };
+        let ours = latest.as_ref().is_some_and(|latest| latest.id == hosted.id);
+        // GitHub may mark a release latest when it stops being a draft or a prerelease, unless told not to.
+        let published = hosted.draft || (hosted.prerelease && !release.is_prerelease());
+        if !self.latest || release.is_prerelease() {
+            return Ok((ours || published).then_some("false"));
+        }
+        let lower = latest.as_ref().is_none_or(|latest| {
+            latest
+                .tag_name
+                .strip_prefix('v')
+                .and_then(|version| Version::parse(version).ok())
+                .is_some_and(|version| version < *release.version())
+        });
+        Ok(match (ours, lower) {
+            (true, _) => None,
+            (false, true) => Some("true"),
+            (false, false) => published.then_some("false"),
+        })
+    }
+
+    /// Corrects the prerelease and latest flags of an existing GitHub-only release, and nothing else.
+    fn correct_flags(
+        &self,
+        hosted: &HostedRelease,
+        release: &Release,
+        token: &SecretToken,
+    ) -> Result {
+        let mut changes = serde_json::Map::new();
+        if hosted.prerelease != release.is_prerelease() {
+            changes.insert("prerelease".into(), json!(release.is_prerelease()));
+        }
+        if let Some(make_latest) = self.latest_correction(hosted, release, token)? {
+            changes.insert("make_latest".into(), json!(make_latest));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let url = self.url(&format!("/{}", hosted.id))?;
+        let request = self.request(self.client.patch(url).json(&changes), token)?;
+        let response = send(request, "GitHub release update")?;
+        expect_status(&response, StatusCode::OK, "GitHub release update")?;
+        decode::<HostedRelease>(response, "GitHub release update")?.validate(release)
+    }
+
     fn assets(&self, release_id: u64, token: &SecretToken) -> Result<Vec<HostedAsset>> {
         let mut assets = Vec::new();
         let mut ids = BTreeSet::new();
@@ -489,13 +561,16 @@ impl GitHubReleaseHost {
         release: &Release,
         commit: &str,
         notes: &str,
+        make_latest: Option<&str>,
         token: &SecretToken,
     ) -> Result {
         let mut changes = hosted.changes(release, commit, notes);
-        if changes.as_object().unwrap().is_empty() {
+        if make_latest.is_none() && changes.as_object().unwrap().is_empty() {
             return Ok(());
         }
-        if !self.latest || release.is_prerelease() {
+        if let Some(make_latest) = make_latest {
+            changes["make_latest"] = json!(make_latest);
+        } else if !self.latest || release.is_prerelease() {
             changes["make_latest"] = json!("false");
         }
         let request = self.request(
@@ -930,14 +1005,18 @@ impl ReleaseHost for GitHubReleaseHost {
             ));
         }
         let token = self.token()?;
-        let hosted = match self.lookup(release, &token)? {
-            Some(hosted) => hosted,
-            None => self.create(release, commit, notes, &token)?,
-        };
-        if !hosted.matches(release, commit, notes) {
-            return Err(Error::invalid(
-                "existing GitHub release conflicts with source release",
-            ));
+        match self.lookup(release, &token)? {
+            Some(hosted) => {
+                if hosted.conflicts(release, commit, notes) {
+                    return Err(Error::invalid(
+                        "existing GitHub release conflicts with source release",
+                    ));
+                }
+                self.correct_flags(&hosted, release, &token)?;
+            }
+            None => {
+                self.create(release, commit, notes, &token)?;
+            }
         }
         self.verify_source(release, commit, notes)
     }
@@ -974,13 +1053,17 @@ impl ReleaseHost for GitHubReleaseHost {
         let length = bytes.len() as u64;
         let name = format!("{}-{}.crate", release.name(), release.version());
         let token = self.token()?;
-        let hosted = match self.lookup(release, &token)? {
-            Some(hosted) => hosted,
-            None => self.create(release, commit, notes, &token)?,
+        // A new release is created with the right flag; only an existing one can have a wrong one.
+        let (hosted, make_latest) = match self.lookup(release, &token)? {
+            Some(hosted) => {
+                let make_latest = self.latest_correction(&hosted, release, &token)?;
+                (hosted, make_latest)
+            }
+            None => (self.create(release, commit, notes, &token)?, None),
         };
         let assets = self.assets(hosted.id, &token)?;
         let existing = canonical_asset(&assets, &name)?;
-        self.patch(&hosted, release, commit, notes, &token)?;
+        self.patch(&hosted, release, commit, notes, make_latest, &token)?;
         let reuse = match existing {
             Some(asset) => self.asset_matches(asset, checksum, length, &token)?,
             None => false,
@@ -1090,11 +1173,11 @@ impl GitHubReleaseHost {
     ) -> Result {
         let snapshots = self.validate_binary(release, commit, artifact)?;
         let token = self.token()?;
-        let hosted = match self.lookup(release, &token)? {
-            Some(hosted) => hosted,
-            None => self.create(release, commit, notes, &token)?,
+        let (hosted, existed) = match self.lookup(release, &token)? {
+            Some(hosted) => (hosted, true),
+            None => (self.create(release, commit, notes, &token)?, false),
         };
-        if !hosted.matches(release, commit, notes) {
+        if hosted.conflicts(release, commit, notes) {
             return Err(Error::invalid(
                 "existing GitHub binary release conflicts with retained identity",
             ));
@@ -1108,6 +1191,10 @@ impl GitHubReleaseHost {
                     "existing GitHub binary asset conflicts; refusing to overwrite",
                 ));
             }
+        }
+        // Only after every asset check, so a conflicting release is left as it is.
+        if existed {
+            self.correct_flags(&hosted, release, &token)?;
         }
         for (name, bytes) in snapshots {
             if canonical_asset(&assets, &name)?.is_none() {
@@ -1495,6 +1582,9 @@ mod tests {
         next_id: u64,
         reads: BTreeMap<String, (u16, Value)>,
         read_queries: Vec<String>,
+        /// The ID and tag of the release that GitHub lists as the latest, or none. By default it is the
+        /// simulated release, when that is neither a draft nor a prerelease.
+        latest: Option<Option<(u64, String)>>,
     }
 
     struct Server {
@@ -1687,6 +1777,23 @@ mod tests {
         let suffix = path
             .strip_prefix("/repos/owner/repository/releases")
             .unwrap_or("");
+        if request.method == "GET" && suffix == "/latest" {
+            let latest = state.latest.clone().unwrap_or_else(|| {
+                state
+                    .release
+                    .as_ref()
+                    .filter(|release| release["draft"] != true && release["prerelease"] != true)
+                    .map(|release| (7, release["tag_name"].as_str().unwrap().to_owned()))
+            });
+            return match latest {
+                Some((id, tag)) => reply(
+                    200,
+                    json!({"id": id, "tag_name": tag, "target_commitish": "", "name": tag,
+                        "body": "", "draft": false, "prerelease": false}),
+                ),
+                None => reply(404, json!({"message": "Not Found"})),
+            };
+        }
         if request.method == "GET" && suffix.starts_with("/tags/") {
             if let Some((status, body)) = &state.lookup_failure {
                 return Reply {
@@ -2004,7 +2111,6 @@ mod tests {
             ("body", json!("conflicting notes")),
             ("name", json!("another release")),
             ("draft", json!(true)),
-            ("prerelease", json!(true)),
         ] {
             server.edit(|state| state.release.as_mut().unwrap()[field] = value);
             assert!(host.publish_source(&release, &commit, NOTES).is_err());
@@ -2083,6 +2189,8 @@ mod tests {
     fn releases_not_marked_latest_say_so_when_created_and_when_updated() {
         let (_project, artifact, release, commit) = fixture();
         let server = Server::new();
+        // Another release is the latest, so there is no flag to correct.
+        server.edit(|state| state.latest = Some(None));
         let host = server.host().latest(false);
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
@@ -2111,6 +2219,101 @@ mod tests {
             let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
             assert_eq!(creation["make_latest"], "false");
         });
+    }
+
+    #[test]
+    fn reruns_correct_the_latest_flag_of_an_existing_release() {
+        let (_project, artifact, release, commit) = fixture();
+        let server = Server::new();
+        let host = server.host().latest(true);
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        // A lower version or no release is the latest, so this one takes over.
+        for latest in [None, Some((9, "v0.0.1".to_owned()))] {
+            server.edit(|state| {
+                state.latest = Some(latest);
+                state.mutations.clear();
+            });
+            host.publish(&release, &commit, NOTES, &artifact).unwrap();
+            server.edit(|state| {
+                assert_eq!(state.mutations.len(), 1);
+                assert_eq!(state.mutations[0].method, "PATCH");
+                let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+                assert_eq!(changes, json!({"make_latest": "true"}));
+            });
+        }
+        // It is the latest already, or a higher version or another kind of tag is.
+        for latest in [
+            (7, release.tag().to_owned()),
+            (9, "v99.0.0".to_owned()),
+            (9, "nightly".to_owned()),
+        ] {
+            server.edit(|state| {
+                state.latest = Some(Some(latest));
+                state.mutations.clear();
+            });
+            host.publish(&release, &commit, NOTES, &artifact).unwrap();
+            server.edit(|state| assert!(state.mutations.is_empty()));
+        }
+        // A release from another branch gives the flag back.
+        server.edit(|state| state.latest = Some(Some((7, release.tag().to_owned()))));
+        server
+            .host()
+            .latest(false)
+            .publish(&release, &commit, NOTES, &artifact)
+            .unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(changes, json!({"make_latest": "false"}));
+        });
+    }
+
+    #[test]
+    fn a_release_that_stops_being_a_prerelease_does_not_take_the_latest_flag_by_default() {
+        let (_project, _artifact, release, commit) = fixture();
+        for host_latest in [true, false] {
+            let server = Server::new();
+            let host = server.host().latest(host_latest);
+            host.publish_source(&release, &commit, NOTES).unwrap();
+            server.edit(|state| {
+                state.release.as_mut().unwrap()["prerelease"] = json!(true);
+                state.latest = Some(Some((9, "v99.0.0".to_owned())));
+                state.mutations.clear();
+            });
+            host.publish_source(&release, &commit, NOTES).unwrap();
+            server.edit(|state| {
+                assert_eq!(state.mutations.len(), 1);
+                let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+                assert_eq!(
+                    changes,
+                    json!({"prerelease": false, "make_latest": "false"})
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn github_only_reruns_correct_the_flags_and_keep_other_metadata() {
+        let (_project, _artifact, release, commit) = fixture();
+        let server = Server::new();
+        let host = server.host().latest(true);
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        server.edit(|state| {
+            state.release.as_mut().unwrap()["prerelease"] = json!(true);
+            state.mutations.clear();
+        });
+        host.publish_source(&release, &commit, NOTES).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 1);
+            assert_eq!(state.mutations[0].method, "PATCH");
+            let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(changes, json!({"prerelease": false, "make_latest": "true"}));
+            state.release.as_mut().unwrap()["prerelease"] = json!(true);
+            state.release.as_mut().unwrap()["body"] = json!("conflicting notes");
+            state.mutations.clear();
+        });
+        assert!(host.publish_source(&release, &commit, NOTES).is_err());
+        server.edit(|state| assert!(state.mutations.is_empty()));
     }
 
     #[test]
@@ -2149,6 +2352,7 @@ mod tests {
                     "target_commitish": commit,
                     "body": NOTES,
                     "draft": false,
+                    "make_latest": "true",
                 })
             );
             assert_eq!(
@@ -2268,7 +2472,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("duplicate canonical"));
         server.edit(|state| {
-            assert_eq!(state.requests, 3);
+            assert_eq!(state.requests, 4);
             assert!(state.mutations.is_empty());
         });
     }

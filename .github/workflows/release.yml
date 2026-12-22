@@ -87,7 +87,7 @@ on:
         required: false
         default: ''
         type: string
-      runner:
+      runner-command:
         description: Optional trusted project runner as JSON argv
         required: false
         default: ''
@@ -113,9 +113,10 @@ on:
 # No permissions block: the job uses exactly what the caller grants, so `attestations` can add
 # `attestations: write` without breaking callers that leave it off.
 
-# Channel builds from workflow_run queue separately, so a pending one never replaces a pending release.
+# Releases of a repository queue. Channel builds from workflow_run queue separately, so a pending one never
+# replaces a pending release.
 concurrency:
-  group: rcr-${{ github.repository }}-${{ github.ref }}${{ github.event_name == 'workflow_run' && '-workflow-run' || '' }}
+  group: rcr-${{ github.repository }}${{ github.event_name == 'workflow_run' && '-workflow-run' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -200,7 +201,7 @@ jobs:
           bump-command: ${{ inputs.bump-command }}
           config: ${{ inputs.config }}
           version: ${{ inputs.version }}
-          runner: ${{ inputs.runner }}
+          runner-command: ${{ inputs.runner-command }}
           success-command: ${{ inputs.success-command }}
           failure-command: ${{ inputs.failure-command }}
           dry-run: ${{ inputs.dry-run }}

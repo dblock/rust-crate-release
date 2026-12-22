@@ -34,7 +34,7 @@ Tests prove this boundary against a local simulated registry: capture the reques
 
 ## Versions, References and Changelogs
 
-[Prereleases](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prereleases) work as in the common design, except that release references are also set for a prerelease and for a channel build. crates.io keeps prereleases out of default requirements.
+[Prereleases](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prereleases) work as in the common design. crates.io keeps prereleases out of default requirements.
 
 Each workflow resolves one changelog provider for preparation and next development. The provider that writes [GitHub release notes](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#github-release-notes) is not GitHub-specific, so another generator can capture notes the same way. Generated notes and semantic decisions survive separate Actions preparation and publication commands, without analyzing again against a newly created tag. Generation uses the hosting client's credential, bounded responses, redirect and loopback-test policies, and creates no release or tag.
 

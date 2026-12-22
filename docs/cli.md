@@ -18,7 +18,7 @@ To install a reviewed checkout instead, run `cargo install --locked --path .`.
 | `rcr prepare` | Prepares locally without publishing or pushing. It still edits files, commits and creates a tag. It is **not** a dry run. |
 | `rcr verify --name widget --release-version 0.1.1 --archive PATH` | Checks a published version against an archive. Changes nothing. |
 | `rcr channel next` | Prints the version, tag and number of the next build on the `next` [channel](#pre-release-channels). Changes nothing but fetching tags. |
-| `rcr set-version next` | Writes the next build's version into the manifest, `Cargo.lock` and [references](#version-and-release-references), so a job can build files for it. |
+| `rcr set-version next` | Writes the next build's version into the manifest, `Cargo.lock` and [version references](#version-and-release-references), so a job can build files for it. |
 | `rcr bootstrap`, `rcr reserve`, `rcr trust` | Set up a [new crate](#new-crate-setup). |
 | `rcr --version` | Prints the version of rcr. |
 
@@ -161,6 +161,8 @@ No changelog is required. With `automatic`, rcr detects Keep a Changelog or Intr
 
 `next-version` accepts `patch`, `minor`, `major`, `disabled` or an exact higher version without build metadata. `minor` and `major` reset the lower parts, so after `1.2.4` or `1.2.0-rc.1` development starts at `1.3.0` or `2.0.0`. A numeric release cannot be lower than the manifest version.
 
+A new version must also be higher than every release tagged on the history of the checked-out branch, including prereleases, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a rerun of a release is allowed. The order also applies to channel builds, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is refused. This needs full Git history.
+
 ### Prerelease Versions
 
 A numeric release can publish a prerelease, such as `1.2.0-rc.1`. Set it in the manifest or pass it as the version.
@@ -170,7 +172,7 @@ A numeric release can publish a prerelease, such as `1.2.0-rc.1`. Set it in the 
 - The changelog gets a heading such as `## [1.2.0-rc.1] - 2026-11-11`, and `[Unreleased]` or `Next` continues after it.
 - [GitHub release notes](changelogs.md#github-release-notes) start from the highest stable tag, so `1.2.0-rc.2` and `1.2.0` also list the changes of `1.2.0-rc.1`.
 - With `next-version = "patch"`, `1.2.0-rc.1` becomes `1.2.0-rc.2`, and `1.2.0-beta` becomes `1.2.0-beta.1`.
-- [Release references](#version-and-release-references) are updated to the prerelease too.
+- [Release references](#version-and-release-references) stay at the last stable release.
 
 To release the final version, set the manifest to `1.2.0`, refresh `Cargo.lock` and release, or pass `1.2.0` as the version. Semantic releases reject prereleases. Build metadata, such as `1.2.0+build.1`, is always rejected.
 
@@ -262,7 +264,7 @@ branches = ["main", "1-2-stable"]
 
 The list replaces the default, so include the default branch. Commit the setting on every branch you release from, since rcr reads `rcr.toml` from the checkout. The release runs from the checked-out branch, which must be listed and match the remote. The commit, tag and next version go to that branch only.
 
-A GitHub Release from a branch other than the default is not marked latest. If that branch is your newest line, mark it on GitHub yourself. Semantic releases do not accept `branches`, because commit history could select a version of a newer line. In Actions, [dispatch the workflow from the branch](actions.md#release-a-patch-from-a-maintenance-branch).
+A GitHub Release from a branch other than the default is not marked latest. If that branch is your newest line, mark it on GitHub yourself. A rerun of that release removes the mark, so set it again afterward. Semantic releases do not accept `branches`, because commit history could select a version of a newer line. In Actions, [dispatch the workflow from the branch](actions.md#release-a-patch-from-a-maintenance-branch).
 
 ### Floating Tags
 
@@ -297,7 +299,7 @@ pattern = 'widget = "([^"]+)"'
 ```
 
 - `version-references` follow the package version: the release version, then the next development version.
-- `release-references` are set to the released version only, **including prereleases and channel builds**.
+- `release-references` are set to stable releases only. A prerelease or a channel build leaves them alone.
 
 A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
 
@@ -328,7 +330,7 @@ No archive is built or uploaded unless you [add assets](#github-only-binary-rele
 
 Only GitHub authentication is needed. Workflow callers can drop `id-token: write` unless they set `attestations`. `publish-command` and archive overrides, including an inherited `CRATE_ARCHIVE`, are rejected.
 
-On failure, check the remote commits, tags and GitHub Releases, then retry with the same `--inputs`. Matching data is reused. Conflicting release metadata is never changed.
+On failure, check the remote commits, tags and GitHub Releases, then retry with the same `--inputs`. Matching data is reused. A wrong prerelease or latest flag of the GitHub Release is corrected. Other conflicting metadata of a GitHub-only release is never changed.
 
 ### GitHub-Only Binary Releases
 
@@ -343,7 +345,7 @@ assets = ["target/package/installer.tar.gz", "target/package/SHA256SUMS"]
 validation = [["cargo", "test", "--locked", "--workspace"]]
 ```
 
-The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
+The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every build and package command gets it, set to the committer time of the source commit, also in a rerun. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
 
 The check command must test the retained files, not rebuild them or use the originals:
 
@@ -436,7 +438,7 @@ Earlier jobs build the dispatched commit, before the release commit. So release 
 
 ## Project Runners
 
-Use a runner only for custom Rust hooks or providers. Call `cli::main_with(|workflow| { /* register hooks */ Ok(()) })` from your binary's `main`, or `cli::run_with(cli, &configure)` from a library, never `cli::run`, which would dispatch to itself. Select it in `rcr.toml`, through `RCR_RUNNER` as JSON argv, or through the Action's `runner` input. The variable wins over `rcr.toml`.
+Use a runner only for custom Rust hooks or providers. Call `cli::main_with(|workflow| { /* register hooks */ Ok(()) })` from your binary's `main`, or `cli::run_with(cli, &configure)` from a library, never `cli::run`, which would dispatch to itself. Select it in `rcr.toml`, through `RCR_RUNNER` as JSON argv, or through the Action's `runner-command` input. The variable wins over `rcr.toml`.
 
 ```toml
 runner = ["cargo", "run", "--locked", "--quiet", "--example", "release", "--"]

@@ -122,11 +122,11 @@ jobs:
 | `git-user-name`, `git-user-email` | GitHub Actions bot | Identity of release commits and tags. |
 | `runs-on`, `container`, `system-setup-command` | `ubuntu-latest`, empty, empty | [Runner or container](#run-on-a-pinned-runner-or-container). |
 | `setup-command`, `validate-command`, `test-command`, `prepare-command`, `publish-command`, `bump-command`, `success-command`, `failure-command` | Empty | [Project commands](#customize-release-phases). |
-| `runner` | Empty | A [project runner](cli.md#project-runners). |
+| `runner-command` | Empty | A [project runner](cli.md#project-runners). |
 
 The outputs are `version` and `verification`, a JSON value.
 
-The job runs on a GitHub-hosted runner, in the `release` environment, with full history, a separate checkout of rcr and one run at a time per repository and branch, without cancellation. It runs only for a manual dispatch from the default branch or a [listed branch](cli.md#patch-branches), or for a [channel build](#pre-release-channel-builds).
+The job runs on a GitHub-hosted runner, in the `release` environment, with full history, a separate checkout of rcr and one run at a time per repository, without cancellation. GitHub keeps one pending run per concurrency group, so a third dispatch replaces the waiting one. Channel builds from `workflow_run` queue apart. It runs only for a manual dispatch from the default branch or a [listed branch](cli.md#patch-branches), or for a [channel build](#pre-release-channel-builds).
 
 | Permission | Purpose |
 | --- | --- |
@@ -152,7 +152,7 @@ With `0.1.1` in the manifest, rcr publishes `0.1.1`, pushes `v0.1.1`, creates a 
 
 ### Download and Verify Release Files
 
-Each run uploads `rcr-release-<run-id>-<attempt>`, the files saved before publishing, and `rcr-diagnostics-<run-id>-<attempt>`. To verify a release yourself:
+Each run uploads `rcr-release-<run-id>-<attempt>`, the files saved before publishing, and `rcr-diagnostics-<run-id>-<attempt>`, and keeps both for 30 days. To verify a release yourself:
 
 ```sh
 gh run download RUN_ID --repo acme/widget \
@@ -307,7 +307,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: rcr-${{ github.repository }}-${{ github.ref }}
+  group: rcr-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
