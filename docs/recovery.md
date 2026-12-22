@@ -9,7 +9,7 @@
 3. Look for the `vX.Y.Z` tag, the GitHub Release and the next development commit.
 4. [Download the release files and diagnostics](actions.md#download-and-verify-release-files). Keep them outside your checkout and do not change them.
 
-Then fix the reported problem. Do not delete published tags, force-push, discard local edits or upload the same version again. If validation failed, your edits are still in the checkout. Review and repair them.
+Then fix the reported problem. Do not delete published tags, force-push, discard local edits or upload the same version again. When a release fails before its release commit, rcr puts back the tracked files that preparation edited, including those of hooks and `prepare-command`. New files and other changes stay in the checkout, and rcr lists them. Remove them before you run the release again.
 
 To finish the release, run `rcr release --inputs PATH` with the original captured inputs. rcr checks what exists and completes the rest. Matching checksums and tags are reused, conflicts fail and the remote is never rewound. [Floating tags](cli.md#floating-tags) only move forward.
 

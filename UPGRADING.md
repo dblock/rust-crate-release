@@ -54,7 +54,8 @@ The `runner` key of `rcr.toml` and `RCR_RUNNER` keep their names.
 These behaviors change too:
 
 - A prerelease or a channel build no longer updates `release-references`.
-- A new version must be higher than every release tagged on the branch's history.
+- A new version must be higher than every release tagged on the branch's history. A channel build is compared with stable releases only.
+- A release that fails before its release commit restores the files it edited, which stayed in the checkout before. New files and other changes stay and are listed.
 - A custom `ReleaseRepository` must implement `check_newer_than_releases`.
 - A rerun corrects a wrong prerelease or latest flag, also of a GitHub-only release, which stopped with a conflict before.
 - Releases queue per repository, not per repository and branch. A composite-action workflow should use `group: rcr-${{ github.repository }}`.

@@ -10,7 +10,7 @@
 - `preserve_bundle` writes a recovery bundle. Recovery files go in `git rev-parse --git-path rcr`, so your checkout stays clean.
 - Pushes send the branch and tag atomically and read them back. A remote that already contains the release is kept, and diverged history fails.
 - Only [floating tags](cli.md#floating-tags) are force-pushed, with a lease, and never backwards. A tag that rcr cannot move fails before publication.
-- Nothing resets your checkout or discards edits.
+- Nothing resets your branch or discards your own changes. A release that fails before its commit puts back the files it edited. A custom provider does this through `edited_files` and `restore_files`, which restore nothing by default.
 
 ## Semantic History
 

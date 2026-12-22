@@ -536,6 +536,16 @@ fn trusted_hook_edits_are_staged_but_validator_changes_are_preserved_and_rejecte
         fs::read_to_string(fixture.project.root().join("README.md"))?,
         "Unexpected validator edit.\n"
     );
+    // The release edits are put back, and only the validator's change is left.
+    let remaining = command::text(command::run(
+        fixture.project.root(),
+        "git",
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )?)?;
+    assert!(
+        remaining.ends_with("README.md") && remaining.lines().count() == 1,
+        "{remaining}"
+    );
     let receipt = fixture.store.read()?.unwrap();
     assert_eq!(receipt.phase, Phase::Validate);
     assert!(receipt.error.unwrap().contains("validation changed"));
@@ -1655,6 +1665,144 @@ fn a_version_below_a_release_on_the_branch_is_refused_before_any_change() -> Res
         }
     }
     assert_eq!(fixture.publisher.publication_count(), 0);
+    Ok(())
+}
+
+struct EditThenFail(PathBuf);
+impl ReleaseValidator for EditThenFail {
+    fn validate(&self, _: ValidationInput<'_>, _: &ExecutionContext) -> Result {
+        Err(crate::Error::invalid("validation failed"))
+    }
+}
+impl crate::hooks::LifecycleHook<Analyzed, Edited> for EditThenFail {
+    fn id(&self) -> &str {
+        "edit-files"
+    }
+    fn after(&self, _: &Edited, _: &ExecutionContext) -> Result {
+        fs::write(self.0.join("src/lib.rs"), "// Release edit.\n")?;
+        fs::write(self.0.join("generated.txt"), "New file.\n")?;
+        command::run(&self.0, "git", &["mv", "notes.txt", "renamed.txt"])?;
+        Ok(())
+    }
+}
+
+struct FailAfterCommit(PathBuf);
+impl crate::hooks::LifecycleHook<Validated, Committed> for FailAfterCommit {
+    fn id(&self) -> &str {
+        "fail-after-commit"
+    }
+    fn after(&self, _: &Committed, _: &ExecutionContext) -> Result {
+        fs::write(self.0.join("src/lib.rs"), "// Hook edit.\n")?;
+        Err(crate::Error::invalid("after commit"))
+    }
+}
+
+#[test]
+fn a_failure_after_the_release_commit_restores_nothing() -> Result {
+    let mut fixture = Fixture::new()?;
+    let root = fixture.project.root().to_path_buf();
+    fixture.engine.hooks.commit = fixture
+        .engine
+        .hooks
+        .commit
+        .with(FailAfterCommit(root.clone()));
+    let request = ReleaseRequest {
+        version: Some(Version::parse("0.2.0")?),
+        ..ReleaseRequest::default()
+    };
+    fixture.engine.release(request).unwrap_err();
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs"))?,
+        "// Hook edit.\n"
+    );
+    Ok(())
+}
+
+struct FailCommit;
+impl crate::hooks::LifecycleHook<Validated, Committed> for FailCommit {
+    fn id(&self) -> &str {
+        "fail-commit"
+    }
+    fn before(&self, _: &Validated, _: &ExecutionContext) -> Result {
+        Err(crate::Error::invalid("commit refused"))
+    }
+}
+
+#[test]
+fn a_failure_before_the_release_commit_restores_the_edited_files() -> Result {
+    for validation in [true, false] {
+        let mut fixture = Fixture::new()?;
+        let root = fixture.project.root().to_path_buf();
+        let head = push_change(&root, "notes.txt")?;
+        let before = fs::read_to_string(root.join("Cargo.toml"))?;
+        if validation {
+            fixture.engine.hooks.prepare = fixture
+                .engine
+                .hooks
+                .prepare
+                .with(EditThenFail(root.clone()));
+            fixture.engine.components.validator = Arc::new(EditThenFail(root.clone()));
+        } else {
+            fixture.engine.hooks.commit = fixture.engine.hooks.commit.with(FailCommit);
+        }
+        let request = ReleaseRequest {
+            version: Some(Version::parse("0.2.0")?),
+            ..ReleaseRequest::default()
+        };
+        fixture.engine.release(request).unwrap_err();
+        assert_eq!(fixture.git.inspect()?.head, head);
+        assert_eq!(fs::read_to_string(root.join("Cargo.toml"))?, before);
+        if validation {
+            // New files stay, so only they keep the checkout dirty.
+            assert!(
+                !root.join("README.md").exists()
+                    || !fs::read_to_string(root.join("README.md"))?.contains("Release edit.")
+            );
+            assert!(root.join("notes.txt").exists());
+            for new in ["generated.txt", "renamed.txt"] {
+                assert!(root.join(new).exists());
+                fs::remove_file(root.join(new))?;
+            }
+        }
+        fixture.git.assert_clean()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_release_keeps_the_changes_it_found() -> Result {
+    let fixture = Fixture::new()?;
+    let readme = fixture.project.root().join("README.md");
+    fs::write(&readme, "Work in progress.\n")?;
+    fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err();
+    assert_eq!(fs::read_to_string(readme)?, "Work in progress.\n");
+    Ok(())
+}
+
+#[test]
+fn a_channel_build_is_compared_with_stable_releases_on_the_remote_branch_only() -> Result {
+    let (fixture, engine) = channel_fixture()?;
+    let root = fixture.project.root();
+    let head = fixture.git.inspect()?.head;
+    command::run(root, "git", &["tag", "v0.1.0-rc.1", &head])?;
+    command::run(root, "git", &["push", "origin", "v0.1.0-rc.1"])?;
+    engine.prepare(ReleaseRequest::default())?;
+    command::run(root, "git", &["checkout", "--force", "master"])?;
+
+    // A release made on the branch after the source of the build counts too.
+    let later = push_change(root, "later")?;
+    command::run(root, "git", &["tag", "v0.9.0", &later])?;
+    command::run(root, "git", &["push", "origin", "v0.9.0"])?;
+    command::run(root, "git", &["reset", "--hard", &head])?;
+    let error = engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is not higher than v0.9.0"), "{error}");
+    fixture.git.assert_clean()?;
     Ok(())
 }
 
