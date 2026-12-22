@@ -127,7 +127,7 @@ publication = ["crates-io"]
 next-version = "disabled"
 ```
 
-See [CLI and Configuration](docs/cli.md#configuration) for all settings.
+See [CLI and Configuration](docs/cli.md#configuration) for all settings, including [floating tags](docs/cli.md#floating-tags) such as `v1` and `v1.2`.
 
 ## Extending the Workflow
 

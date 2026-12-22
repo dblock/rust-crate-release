@@ -427,6 +427,8 @@ pub struct Configuration {
     pub artifact_directory: Option<PathBuf>,
     pub verification_attempts: usize,
     pub verification_delay_seconds: u64,
+    /// Tags moved to each stable release, such as `["major", "minor"]` for `v1` and `v1.2`.
+    pub floating_tags: Option<Vec<crate::git::FloatingTag>>,
     /// Prerelease channels that `version = "<name>"` builds on, such as `[channels.next]`.
     pub channels: std::collections::BTreeMap<String, ChannelConfig>,
 }
@@ -461,6 +463,7 @@ impl Default for Configuration {
             placeholder: None,
             sections: Vec::new(),
             next_version: None,
+            floating_tags: None,
             validation: CommandValidator::default().commands,
             github_repository: None,
             artifact_directory: None,
@@ -616,6 +619,17 @@ impl Configuration {
             )));
         }
         config.validate_containers()?;
+        if let Some(tags) = &config.floating_tags
+            && (tags.is_empty()
+                || tags
+                    .iter()
+                    .enumerate()
+                    .any(|(index, tag)| tags[..index].contains(tag)))
+        {
+            return Err(Error::invalid(
+                "floating-tags must list \"major\", \"minor\" or both, each once",
+            ));
+        }
         if config.github_only() && config.publish_command.is_some() {
             return Err(Error::invalid(
                 "publication = [\"github\"] publishes no crate archive, so it forbids publish-command",
@@ -1944,6 +1958,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     });
     workflow.components.next_version = Arc::new(next);
     workflow.components.verifier = Arc::new(verifier);
+    workflow.components.floating_tags = config.floating_tags.unwrap_or_default();
     if let Some(channel) = channel.clone() {
         workflow = workflow.prerelease_channel(channel);
     }
@@ -2093,6 +2108,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 "bundle":workflow.components.store.directory().join(format!("{}-{}.bundle", output.release().name(), output.release().version())),
                 "captured":output.captured(),"next_version":output.next_version(),
                 "development_commit":output.development_commit(),"verification":output.verification(),
+                "floating_tags":output.floating_tags(),
             }))
         }}
     }
@@ -2279,6 +2295,33 @@ mod tests {
         }
         assert!(!project.root().join("isolated-host").exists());
         assert!(!project.root().join(".git/rcr").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn floating_tags_are_a_nonempty_list_of_distinct_kinds() -> Result {
+        use crate::git::FloatingTag;
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let load = |source: &str| {
+            fs::write(root.join("rcr.toml"), source).unwrap();
+            Configuration::load(root, None)
+        };
+        assert_eq!(load("")?.floating_tags, None);
+        assert_eq!(
+            load("floating-tags = [\"major\", \"minor\"]\n")?.floating_tags,
+            Some(vec![FloatingTag::Major, FloatingTag::Minor])
+        );
+        for tags in ["[]", "[\"major\", \"major\"]"] {
+            assert_eq!(
+                load(&format!("floating-tags = {tags}\n"))
+                    .unwrap_err()
+                    .to_string(),
+                "floating-tags must list \"major\", \"minor\" or both, each once"
+            );
+        }
+        assert!(load("floating-tags = [\"patch\"]\n").is_err());
+        assert!(load("floating-tags = true\n").is_err());
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog, NoChan
 use crate::channel::PrereleaseChannel;
 use crate::command;
 use crate::execution::{ExecutionContext, ExecutionProvider, LocalExecutionProvider, StepOutcome};
-use crate::git::{ReleaseRepository, RepositoryState};
+use crate::git::{FloatingTag, ReleaseRepository, RepositoryState};
 use crate::hooks::LifecycleHooks;
 use crate::hosting::{ReleaseHost, ReleaseNotes};
 use crate::package::{Artifact, PackageProject};
@@ -426,6 +426,7 @@ struct RunData {
     development_commit: Option<String>,
     verification: Verification,
     development: bool,
+    floating_tags: Vec<String>,
 }
 
 macro_rules! states {
@@ -440,6 +441,8 @@ macro_rules! states {
             pub fn artifact(&self) -> Option<&Artifact> { self.0.artifact.as_ref() }
             pub fn verification(&self) -> &Verification { &self.0.verification }
             pub fn development_commit(&self) -> Option<&str> { self.0.development_commit.as_deref() }
+            /// The floating tags that this run left at the release commit.
+            pub fn floating_tags(&self) -> &[String] { &self.0.floating_tags }
             pub fn next_version(&self) -> Option<&Version> { self.0.next.as_ref() }
             /// Whether the checkout already holds the next development version of this existing release.
             pub fn development(&self) -> bool { self.0.development }
@@ -483,6 +486,8 @@ pub struct ReleaseComponents {
     pub release_notes: Option<Arc<dyn ReleaseNotes>>,
     /// Releases an automatic channel build that pushes only its tag; see `ReleaseWorkflow::prerelease_channel`.
     pub channel: Option<PrereleaseChannel>,
+    /// Tags moved to each stable release; empty moves none.
+    pub floating_tags: Vec<FloatingTag>,
 }
 
 #[derive(Clone, Default)]
@@ -499,6 +504,8 @@ pub struct ReleaseHooks {
     pub authenticate: LifecycleHooks<Preserved, Preserved>,
     pub push: LifecycleHooks<Published, Pushed>,
     pub host: LifecycleHooks<Pushed, Hosted>,
+    /// Runs only when floating tags are configured.
+    pub floating_tags: LifecycleHooks<Hosted, Hosted>,
     pub next: LifecycleHooks<Hosted, NextEdited>,
     pub commit_next: LifecycleHooks<NextEdited, Development>,
     pub push_next: LifecycleHooks<Development, Development>,
@@ -555,6 +562,7 @@ impl ReleaseWorkflow {
                 history: None,
                 release_notes: None,
                 channel: None,
+                floating_tags: Vec::new(),
             },
             hooks: ReleaseHooks::default(),
             observers: Vec::new(),
@@ -645,7 +653,8 @@ impl ReleaseWorkflow {
 
     pub fn release_workflow(&self) -> Result<Workflow<ReleaseRequest, Completed>> {
         let components = self.resolved_components()?;
-        self.prepare_with_components(components.clone())?
+        let hosted = self
+            .prepare_with_components(components.clone())?
             .then(
                 self.hooks
                     .preserve
@@ -657,7 +666,18 @@ impl ReleaseWorkflow {
                 authentication_hooks: self.hooks.authenticate.clone(),
             }))?
             .then(self.hooks.push.clone().wrap(PushStep(components.clone())))?
-            .then(self.hooks.host.clone().wrap(HostStep(components.clone())))?
+            .then(self.hooks.host.clone().wrap(HostStep(components.clone())))?;
+        let hosted = if components.floating_tags.is_empty() {
+            hosted
+        } else {
+            hosted.then(
+                self.hooks
+                    .floating_tags
+                    .clone()
+                    .wrap(FloatingTagsStep(components.clone())),
+            )?
+        };
+        hosted
             .then(NextStep {
                 components: components.clone(),
                 hooks: self.hooks.next.clone(),
@@ -697,6 +717,7 @@ fn phase(execution: &ExecutionContext) -> Phase {
         Some("publish") => Phase::Publish,
         Some("push") => Phase::Push,
         Some("host") => Phase::Host,
+        Some("floating-tags") => Phase::FloatingTags,
         Some("next") => Phase::Next,
         Some("verify") => Phase::Verify,
         _ => Phase::Capture,
@@ -774,6 +795,7 @@ impl RunData {
         receipt.next_version = self.next.clone();
         receipt.development_commit = self.development_commit.clone();
         receipt.verification = self.verification.clone();
+        receipt.floating_tags = self.floating_tags.clone();
         if let Some(artifact) = &self.artifact {
             receipt.record_artifact(artifact)?;
         }
@@ -1147,6 +1169,12 @@ impl Step<Captured> for AnalyzeStep {
                 "a channel build prepares no next development version",
             ));
         }
+        // Before publication, so that a tag rcr will not move cannot strand a published release.
+        if !components.floating_tags.is_empty() && release.version().pre.is_empty() {
+            components
+                .repository
+                .check_floating_tags(release.version(), &components.floating_tags)?;
+        }
         let existing = components.repository.local_tag(release.tag())?;
         if components
             .repository
@@ -1204,6 +1232,7 @@ impl Step<Captured> for AnalyzeStep {
             tree: None,
             commit: None,
             artifact: None,
+            floating_tags: Vec::new(),
             development_commit: None,
             verification: Verification::Pending,
             development: false,
@@ -1797,6 +1826,46 @@ operation!(
     skipped = |_: &Hosted, components: &ReleaseComponents| components.host.is_none()
 );
 
+/// Moves `vX` and `vX.Y` to a stable release after its release tag and GitHub Release exist.
+#[derive(Clone)]
+pub struct FloatingTagsStep(pub Arc<ReleaseComponents>);
+
+impl Step<Hosted> for FloatingTagsStep {
+    type Output = Hosted;
+    fn id(&self) -> &str {
+        "floating-tags"
+    }
+    fn outcome(&self, output: &Hosted) -> StepOutcome {
+        if output.release().version().pre.is_empty() {
+            StepOutcome::Success
+        } else {
+            StepOutcome::Skipped
+        }
+    }
+    fn run(&self, input: Hosted, _: &ExecutionContext) -> Result<Hosted> {
+        let components = &self.0;
+        let mut data = input.0;
+        let version = data.release.version().clone();
+        if !version.pre.is_empty() {
+            eprintln!("rcr: floating tags not moved for prerelease v{version}");
+            return Ok(Hosted(data));
+        }
+        data.floating_tags = components.repository.move_floating_tags(
+            &version,
+            data.release_commit()?,
+            &components.floating_tags,
+        )?;
+        data.persist(components, Phase::FloatingTags)?;
+        let moved = if data.floating_tags.is_empty() {
+            "none".to_owned()
+        } else {
+            data.floating_tags.join(", ")
+        };
+        eprintln!("rcr: floating tags at v{version}: {moved}");
+        Ok(Hosted(data))
+    }
+}
+
 #[derive(Clone)]
 struct EditNextStep(Arc<ReleaseComponents>);
 
@@ -1932,6 +2001,9 @@ impl Step<Hosted> for NextStep {
 
 operation!(VerifyStep, Development, Completed, "verify", Complete, [mut], |components, data, _execution| {
     components.repository.assert_clean()?;
+    if !data.floating_tags.is_empty() {
+        components.repository.verify_floating_tags(data.release.version(), &data.floating_tags)?;
+    }
     data.verification = if let Some(publisher) = &components.publisher {
         let mut verification = components.verifier.verify(&data.release, data.archive()?, publisher.as_ref())?;
         // The release is verified only when every crate is.

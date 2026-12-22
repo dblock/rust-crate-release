@@ -38,7 +38,7 @@ These are diagnostic observations, not a recovery protocol: `phase = complete` d
 
 `DirectoryReleaseStore::retained_artifact(receipt)` reads only the captured canonical archive filename in that store. It reopens and validates the real `.crate`, rejects symbolic links, and compares package identity, SHA-256, and size to the receipt. It never uses the working manifest's now-current version. Damaged or missing evidence fails rather than being silently rebuilt or accepted from a claimed checksum.
 
-Registry acceptance, remote Git refs, hosted-release metadata, and next-development changes are independent outputs. Matching registry checksums and immutable tags are reusable; conflicts fail closed. A remote descendant containing a release is not a reason to rewind it. Git/hosting providers reconcile only their own observable outputs, and local test adapters never silently replace the production publisher.
+Registry acceptance, remote Git refs, hosted-release metadata, floating tags, and next-development changes are independent outputs. A rerun moves a floating tag forward with a lease, leaves one that already points at this release, and leaves one that a later release of its line holds. Matching registry checksums and immutable tags are reusable; conflicts fail closed. A remote descendant containing a release is not a reason to rewind it. Git/hosting providers reconcile only their own observable outputs, and local test adapters never silently replace the production publisher.
 
 ## Handle Partial Success
 

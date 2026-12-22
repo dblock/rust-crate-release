@@ -20,6 +20,8 @@ pub enum Phase {
     Publish,
     Push,
     Host,
+    #[serde(rename = "floating-tags")]
+    FloatingTags,
     Next,
     Verify,
     Complete,
@@ -38,6 +40,7 @@ impl Phase {
             Self::Publish => "publish",
             Self::Push => "push",
             Self::Host => "host",
+            Self::FloatingTags => "floating-tags",
             Self::Next => "next",
             Self::Verify => "verify",
             Self::Complete => "complete",
@@ -126,6 +129,8 @@ pub struct ReleaseReceipt {
     pub development_commit: Option<String>,
     pub verification: Verification,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_tags: Vec<String>,
 }
 
 fn object_id(value: &str) -> bool {

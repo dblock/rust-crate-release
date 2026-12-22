@@ -2,7 +2,8 @@ use crate::command;
 use crate::semantic::{SemanticCommit, SemanticHistory, SemanticHistoryData, SemanticTag};
 use crate::{Error, Result};
 use semver::Version;
-use std::collections::BTreeSet;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,69 @@ pub struct RepositoryState {
     pub remote_head: String,
     pub timestamp: i64,
     pub shallow: bool,
+}
+
+/// A tag that moves to each release: `major` is `vX`, and `minor` is `vX.Y`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FloatingTag {
+    Major,
+    Minor,
+}
+
+impl FloatingTag {
+    pub fn name(self, version: &Version) -> String {
+        match self {
+            Self::Major => format!("v{}", version.major),
+            Self::Minor => format!("v{}.{}", version.major, version.minor),
+        }
+    }
+}
+
+/// A remote tag: the object the reference holds, for leases, and the commit that object resolves to.
+struct RemoteTag {
+    object: String,
+    commit: String,
+}
+
+/// The highest release version tagged at `commit` in the line of the floating tag `name`.
+fn floating_version(
+    tags: &BTreeMap<String, RemoteTag>,
+    name: &str,
+    commit: &str,
+) -> Option<Version> {
+    let line = format!("{name}.");
+    tags.iter()
+        .filter(|(tag, found)| found.commit == commit && format!("{tag}.").starts_with(&line))
+        .filter_map(|(tag, _)| Version::parse(tag.strip_prefix('v')?).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .max()
+}
+
+/// Whether the floating tag `name` may move to the release of `version`: not when a later release of
+/// its line is tagged anywhere, and never away from a commit that carries no release of that line.
+fn floating_movable(
+    tags: &BTreeMap<String, RemoteTag>,
+    name: &str,
+    version: &Version,
+) -> Result<bool> {
+    let line = format!("{name}.");
+    let later = tags
+        .keys()
+        .filter(|tag| format!("{tag}.").starts_with(&line))
+        .filter_map(|tag| Version::parse(tag.strip_prefix('v')?).ok())
+        .any(|found| found.pre.is_empty() && found.build.is_empty() && found > *version);
+    if later {
+        return Ok(false);
+    }
+    if let Some(current) = tags.get(name)
+        && floating_version(tags, name, &current.commit).is_none()
+    {
+        return Err(Error::invalid(format!(
+            "Floating tag {name} points at a commit without a {name} release tag; inspect it before moving it."
+        )));
+    }
+    Ok(true)
 }
 
 pub trait ReleaseRepository: Send + Sync {
@@ -46,6 +110,29 @@ pub trait ReleaseRepository: Send + Sync {
     fn push_release(&self, commit: &str, tag: &str, expected_remote: &str) -> Result;
     fn push_development(&self, commit: &str, expected_remote: &str) -> Result;
     fn artifact_directory(&self) -> Result<PathBuf>;
+    /// Checks, before anything is published, that the remote floating tags of `version` can move.
+    /// The default supports no floating tags.
+    fn check_floating_tags(&self, version: &Version, tags: &[FloatingTag]) -> Result {
+        let _ = (version, tags);
+        Err(unsupported_floating_tags())
+    }
+    /// Moves each floating tag of `version` forward to its release `commit`, and returns those now at `commit`.
+    ///
+    /// A tag at a later release of its line stays there. The default supports no floating tags.
+    fn move_floating_tags(
+        &self,
+        version: &Version,
+        commit: &str,
+        tags: &[FloatingTag],
+    ) -> Result<Vec<String>> {
+        let _ = (version, commit, tags);
+        Err(unsupported_floating_tags())
+    }
+    /// Checks that each of the remote floating tags points at `version` or at a later release of its line.
+    fn verify_floating_tags(&self, version: &Version, names: &[String]) -> Result {
+        let _ = (version, names);
+        Err(unsupported_floating_tags())
+    }
     /// Every remote tag starting with `prefix`, such as `v0.2.0-next.`, with its commit and that commit's parent.
     ///
     /// The default supports no prerelease channels.
@@ -64,6 +151,10 @@ pub trait ReleaseRepository: Send + Sync {
         let _ = (commit, tag);
         Err(unsupported_channels())
     }
+}
+
+fn unsupported_floating_tags() -> Error {
+    Error::invalid("this repository provider does not support floating tags")
 }
 
 fn unsupported_channels() -> Error {
@@ -189,6 +280,34 @@ impl Git {
             return Err(Error::invalid("expected a complete Git object ID"));
         }
         Ok(())
+    }
+
+    fn remote_tags(&self) -> Result<BTreeMap<String, RemoteTag>> {
+        let mut tags = BTreeMap::<String, RemoteTag>::new();
+        for line in self.git(&["ls-remote", "--tags", &self.remote])?.lines() {
+            let (object, reference) = line
+                .split_once('\t')
+                .ok_or_else(|| Error::invalid("malformed remote tag"))?;
+            Self::object_id(object)?;
+            let name = reference
+                .strip_prefix("refs/tags/")
+                .ok_or_else(|| Error::invalid("unexpected remote tag reference"))?;
+            // Git lists an annotated tag first, then the commit it peels to.
+            if let Some(name) = name.strip_suffix("^{}") {
+                tags.get_mut(name)
+                    .ok_or_else(|| Error::invalid("unexpected remote tag reference"))?
+                    .commit = object.into();
+            } else {
+                tags.insert(
+                    name.into(),
+                    RemoteTag {
+                        object: object.into(),
+                        commit: object.into(),
+                    },
+                );
+            }
+        }
+        Ok(tags)
     }
 
     fn check_tag(&self, tag: &str) -> Result {
@@ -869,6 +988,77 @@ impl ReleaseRepository for Git {
         Ok(())
     }
 
+    fn check_floating_tags(&self, version: &Version, floating: &[FloatingTag]) -> Result {
+        let tags = self.remote_tags()?;
+        for name in floating.iter().map(|kind| kind.name(version)) {
+            floating_movable(&tags, &name, version)?;
+        }
+        Ok(())
+    }
+
+    fn move_floating_tags(
+        &self,
+        version: &Version,
+        commit: &str,
+        floating: &[FloatingTag],
+    ) -> Result<Vec<String>> {
+        Self::object_id(commit)?;
+        let release = format!("v{version}");
+        let tags = self.remote_tags()?;
+        if tags.get(&release).map(|tag| tag.commit.as_str()) != Some(commit) {
+            return Err(Error::invalid(format!(
+                "floating tags need the pushed release tag {release} at the release commit"
+            )));
+        }
+        let mut names = Vec::new();
+        let mut leases = Vec::new();
+        let mut specs = Vec::new();
+        for name in floating.iter().map(|kind| kind.name(version)) {
+            if !floating_movable(&tags, &name, version)? {
+                continue;
+            }
+            let current = tags.get(&name);
+            if current.map(|current| current.commit.as_str()) != Some(commit) {
+                // An empty expected value requires that the tag still does not exist.
+                let expected = current.map_or("", |current| current.object.as_str());
+                leases.push(format!("--force-with-lease=refs/tags/{name}:{expected}"));
+                specs.push(format!("{commit}:refs/tags/{name}"));
+            }
+            names.push(name);
+        }
+        if !specs.is_empty() {
+            let mut args = vec!["push", "--atomic"];
+            args.extend(leases.iter().map(String::as_str));
+            args.push(&self.remote);
+            args.extend(specs.iter().map(String::as_str));
+            self.git(&args)?;
+        }
+        let pushed = self.remote_tags()?;
+        for name in &names {
+            if pushed.get(name).map(|tag| tag.commit.as_str()) != Some(commit) {
+                return Err(Error::invalid(format!(
+                    "remote floating tag {name} could not be verified"
+                )));
+            }
+        }
+        Ok(names)
+    }
+
+    fn verify_floating_tags(&self, version: &Version, names: &[String]) -> Result {
+        let tags = self.remote_tags()?;
+        for name in names {
+            let pointed = tags
+                .get(name)
+                .and_then(|tag| floating_version(&tags, name, &tag.commit));
+            if pointed.is_none_or(|pointed| pointed < *version) {
+                return Err(Error::invalid(format!(
+                    "remote floating tag {name} does not point at v{version} or a later release of its line"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn artifact_directory(&self) -> Result<PathBuf> {
         let path = PathBuf::from(self.git(&["rev-parse", "--git-path", "rcr"])?);
         Ok(if path.is_absolute() {
@@ -1026,6 +1216,134 @@ mod tests {
             error.contains("cannot push to master; grant contents: write"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_tags_move_forward_and_never_backwards() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let git = repository(&project)?;
+        let both = [FloatingTag::Major, FloatingTag::Minor];
+        let release = |version: &str| -> Result<String> {
+            edit_commit(&git, "README.md", version, version)?;
+            let head = git.inspect()?.head;
+            git.ensure_tag(&format!("v{version}"), &head)?;
+            let remote = git.remote_head()?;
+            git.push_release(&head, &format!("v{version}"), &remote)?;
+            Ok(head)
+        };
+        let remote = |tag: &str| git.remote_tag(tag);
+        let version = |text: &str| Version::parse(text).unwrap();
+
+        let first = release("1.0.0")?;
+        for _ in 0..2 {
+            assert_eq!(
+                git.move_floating_tags(&version("1.0.0"), &first, &both)?,
+                ["v1", "v1.0"]
+            );
+        }
+        let second = release("1.1.0")?;
+        assert_eq!(
+            git.move_floating_tags(&version("1.1.0"), &second, &both)?,
+            ["v1", "v1.1"]
+        );
+        assert_eq!(remote("v1")?, Some(second.clone()));
+        assert_eq!(remote("v1.0")?, Some(first.clone()));
+        git.verify_floating_tags(&version("1.0.0"), &["v1".into(), "v1.0".into()])?;
+
+        // A patch of the older line moves only its own minor tag.
+        let patch = release("1.0.1")?;
+        assert_eq!(
+            git.move_floating_tags(&version("1.0.1"), &patch, &both)?,
+            ["v1.0"]
+        );
+        assert_eq!(remote("v1")?, Some(second.clone()));
+        assert_eq!(remote("v1.0")?, Some(patch.clone()));
+        // Recovering an older release leaves the later one alone.
+        assert!(
+            git.move_floating_tags(&version("1.0.0"), &first, &both)?
+                .is_empty()
+        );
+        assert_eq!(remote("v1.0")?, Some(patch.clone()));
+        assert!(
+            git.verify_floating_tags(&version("1.1.0"), &["v1.0".into()])
+                .is_err()
+        );
+        // A later release keeps its line even when the floating tag is missing or stale.
+        command::run(project.root(), "git", &["push", "origin", ":refs/tags/v1"])?;
+        assert_eq!(
+            git.move_floating_tags(&version("1.0.1"), &patch, &both)?,
+            ["v1.0"]
+        );
+        assert_eq!(remote("v1")?, None);
+        let stale = format!("{first}:refs/tags/v1");
+        command::run(project.root(), "git", &["push", "origin", &stale])?;
+        assert_eq!(
+            git.move_floating_tags(&version("1.0.1"), &patch, &both)?,
+            ["v1.0"]
+        );
+        assert_eq!(remote("v1")?, Some(first.clone()));
+
+        let error = git
+            .move_floating_tags(&version("2.0.0"), &patch, &both)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "floating tags need the pushed release tag v2.0.0 at the release commit"
+        );
+
+        // An annotated floating tag moves too, leased on its tag object.
+        command::run(
+            project.root(),
+            "git",
+            &[
+                "tag",
+                "--force",
+                "--annotate",
+                "--message",
+                "v2",
+                "v2",
+                &patch,
+            ],
+        )?;
+        command::run(project.root(), "git", &["push", "origin", "refs/tags/v2"])?;
+        let major = release("2.0.0")?;
+        let error = git
+            .move_floating_tags(&version("2.0.0"), &major, &both)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "Floating tag v2 points at a commit without a v2 release tag; inspect it before moving it."
+        );
+        assert_eq!(remote("v2.0")?, None);
+        command::run(
+            project.root(),
+            "git",
+            &["push", "origin", &format!("{patch}:refs/tags/v2.0.0-old")],
+        )?;
+        command::run(project.root(), "git", &["push", "origin", ":refs/tags/v2"])?;
+        command::run(
+            project.root(),
+            "git",
+            &[
+                "tag",
+                "--force",
+                "--annotate",
+                "--message",
+                "v2",
+                "v2",
+                &major,
+            ],
+        )?;
+        command::run(project.root(), "git", &["push", "origin", "refs/tags/v2"])?;
+        let next = release("2.0.1")?;
+        assert_eq!(
+            git.move_floating_tags(&version("2.0.1"), &next, &[FloatingTag::Major])?,
+            ["v2"]
+        );
+        assert_eq!(remote("v2")?, Some(next));
         Ok(())
     }
 

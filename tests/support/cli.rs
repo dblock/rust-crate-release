@@ -99,6 +99,7 @@ pub fn check(binary: &Path) -> Result {
         ("Semantic Release", check_semantic),
         ("Version References", check_version_references),
         ("Prerelease Version", check_prerelease),
+        ("Floating Tags", check_floating_tags),
         ("Several Crates", check_crate_set),
         ("Pull Request Notes", check_pull_request_notes),
         ("Configuration and Run Binding", check_configuration),
@@ -2467,6 +2468,112 @@ fn check_prerelease(binary: &Path) -> Result {
         .args(["release", "--release-version", "0.3.0+build.1"])
         .output()?;
     assert!(!failed.status.success());
+    Ok(())
+}
+
+fn check_floating_tags(binary: &Path) -> Result {
+    let fixture = project_without_configuration(None)?;
+    let root = fixture.root();
+    let registry = fixture.temporary_directory().join("registry");
+    let git = Git::new(root, "main", "origin")?;
+    fs::write(
+        root.join("rcr.toml"),
+        "floating-tags = [\"major\", \"minor\"]\n",
+    )?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Move floating tags"],
+        vec!["push", "origin", "main"],
+    ] {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let release = |version: &str| -> Result<Value> {
+        success(
+            process(binary, root)
+                .arg("--test-registry")
+                .arg(&registry)
+                .args(["release", "--release-version", version])
+                .output()?,
+        )
+    };
+    let commit = |value: &Value| Some(value["commit"].as_str().unwrap().to_owned());
+
+    let run = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    // A hand-made tag that rcr would not move fails the release before anything is published.
+    run(&["push", "origin", "HEAD:refs/tags/v0"])?;
+    let refused = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .args(["release", "--release-version", "0.2.0"])
+        .output()?;
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        message.contains("Floating tag v0 points at a commit without"),
+        "{message}"
+    );
+    assert_eq!(git.remote_tag("v0.2.0")?, None);
+    run(&["push", "origin", ":refs/tags/v0"])?;
+
+    let first = release("0.2.0")?;
+    assert_eq!(first["floating_tags"], serde_json::json!(["v0", "v0.2"]));
+    assert_eq!(git.remote_tag("v0")?, commit(&first));
+    assert_eq!(git.remote_tag("v0.2")?, commit(&first));
+
+    let candidate = release("0.3.0-rc.1")?;
+    assert_eq!(candidate["floating_tags"], serde_json::json!([]));
+    assert_eq!(git.remote_tag("v0")?, commit(&first));
+    assert_eq!(git.remote_tag("v0.3")?, None);
+
+    let second = release("0.3.0")?;
+    assert_eq!(second["floating_tags"], serde_json::json!(["v0", "v0.3"]));
+    assert_eq!(git.remote_tag("v0")?, commit(&second));
+    assert_eq!(git.remote_tag("v0.2")?, commit(&first));
+    assert_eq!(git.remote_tag("v0.3")?, commit(&second));
+
+    // A rejected floating tag push leaves next development unprepared, and a rerun completes it.
+    // Fixtures point every hooks path at an empty directory.
+    let remote = run(&["remote", "get-url", "origin"])?;
+    let hooks = run(&["--git-dir", remote.trim(), "config", "core.hooksPath"])?;
+    let hook = Path::new(hooks.trim()).join("update");
+    fs::write(&hook, "#!/bin/sh\ntest \"$1\" != refs/tags/v0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    }
+    let failed = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .args(["release", "--release-version", "0.4.0"])
+        .output()?;
+    assert!(!failed.status.success());
+    let released = git
+        .remote_tag("v0.4.0")?
+        .expect("the release tag is pushed");
+    assert_eq!(git.remote_head()?, released);
+    assert_eq!(git.remote_tag("v0")?, commit(&second));
+    assert_eq!(git.remote_tag("v0.4")?, None);
+    fs::remove_file(&hook)?;
+    let retried = release("0.4.0")?;
+    assert_eq!(retried["floating_tags"], serde_json::json!(["v0", "v0.4"]));
+    assert_eq!(git.remote_tag("v0")?, Some(released.clone()));
+    assert_eq!(git.remote_tag("v0.4")?, Some(released));
+    git.assert_clean()?;
     Ok(())
 }
 
