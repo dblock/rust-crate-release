@@ -33,7 +33,8 @@ impl LifecycleHook<Hosted, NextEdited> for DocumentationPins {
     }
 
     fn after(&self, output: &NextEdited, _: &ExecutionContext) -> Result {
-        if output.next_version().is_some() {
+        // Install instructions name stable releases only.
+        if output.next_version().is_some() && output.release().version().pre.is_empty() {
             update_documents(&self.0, &output.release().version().to_string())?;
         }
         Ok(())

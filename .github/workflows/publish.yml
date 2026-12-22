@@ -22,4 +22,4 @@ jobs:
       tool-ref: ${{ github.sha }}
       version: ${{ inputs.version }}
       setup-command: '["cargo", "xtask", "setup"]'
-      runner: '["cargo","run","--locked","--quiet","-p","xtask","--bin","rcr-release","--"]'
+      runner-command: '["cargo","run","--locked","--quiet","-p","xtask","--bin","rcr-release","--"]'

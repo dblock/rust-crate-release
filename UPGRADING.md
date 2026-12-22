@@ -21,6 +21,7 @@
 | `testing::LocalRegistry` | `testing::SimulatedRegistry` |
 | `testing::DirectoryReleaseHost` | `testing::SimulatedReleaseHost` |
 | `testing::ReleaseFixture` | `testing::ReleaseTestProject` |
+| `runner` input of the reusable workflow and the composite action | `runner-command` |
 
 Before:
 
@@ -47,6 +48,17 @@ images = ["*.tar.gz"]
 ```
 
 Rename the keys in the same commit that moves your workflow's `uses` and `tool-ref` to 0.6.0, because 0.5.0 rejects the new keys. rcr no longer names a replacement for `github-release` or a `publication` string from 0.3.0. See [0.3.0 to 0.4.0](#030-to-040).
+
+The `runner` key of `rcr.toml` and `RCR_RUNNER` keep their names.
+
+These behaviors change too:
+
+- A prerelease or a channel build no longer updates `release-references`.
+- A new version must be higher than every release tagged on the branch's history.
+- A custom `ReleaseRepository` must implement `check_newer_than_releases`.
+- A rerun corrects a wrong prerelease or latest flag, also of a GitHub-only release, which stopped with a conflict before.
+- Releases queue per repository, not per repository and branch. A composite-action workflow should use `group: rcr-${{ github.repository }}`.
+- The release and diagnostics artifacts are kept for 30 days, not for the repository's default.
 
 [#67](https://github.com/dblock/rust-crate-release/pull/67) adds `next-version = "minor"` and `"major"`. `NextVersion` has the new `Minor` and `Major` variants, so exhaustive matches add them, and it implements `PartialEq` and `Eq`.
 

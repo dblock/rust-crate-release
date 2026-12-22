@@ -1605,3 +1605,74 @@ fn channel_builds_can_also_publish_to_the_registry_after_claiming_their_tag() ->
     assert_eq!(fixture.git.remote_tag("v0.1.0-next.3")?, None);
     Ok(())
 }
+
+#[test]
+fn a_version_below_a_release_on_the_branch_is_refused_before_any_change() -> Result {
+    let fixture = Fixture::new()?;
+    let root = fixture.project.root();
+    let head = fixture.git.inspect()?.head;
+    // A higher release outside the history of the branch leaves an older line free to release.
+    let other = command::text(command::run(
+        root,
+        "git",
+        &["commit-tree", "HEAD^{tree}", "-m", "Another line"],
+    )?)?;
+    command::run(
+        root,
+        "git",
+        &["push", "origin", &format!("{other}:refs/tags/v9.0.0")],
+    )?;
+    command::run(
+        root,
+        "git",
+        &["push", "origin", &format!("{head}:refs/tags/v0.1.0-rc.1")],
+    )?;
+    fixture.engine.prepare(ReleaseRequest::default())?;
+    command::run(root, "git", &["reset", "--hard", &head])?;
+
+    // A release on the history, on the remote or only in this checkout, is refused.
+    for push in [true, false] {
+        command::run(root, "git", &["tag", "v0.9.0", &head])?;
+        if push {
+            command::run(root, "git", &["push", "origin", "v0.9.0"])?;
+            command::run(root, "git", &["tag", "--delete", "v0.9.0"])?;
+        }
+        for version in [None, Some(Version::parse("0.8.0")?)] {
+            let error = fixture
+                .engine
+                .prepare(ReleaseRequest {
+                    version,
+                    ..ReleaseRequest::default()
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("is not higher than v0.9.0"), "{error}");
+        }
+        assert_eq!(fixture.git.inspect()?.head, head);
+        fixture.git.assert_clean()?;
+        if push {
+            command::run(root, "git", &["push", "origin", ":refs/tags/v0.9.0"])?;
+        }
+    }
+    assert_eq!(fixture.publisher.publication_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_rerun_from_the_release_commit_keeps_the_source_commit_time() -> Result {
+    let fixture = Fixture::new()?;
+    let source = fixture.git.inspect()?.head;
+    let released = fixture.engine.release(ReleaseRequest::default())?;
+    let commit = released.commit().unwrap();
+    let version = released.release().version();
+    assert_eq!(fixture.git.release_source(commit, version)?, source);
+    // Any other commit is its own source.
+    assert_eq!(fixture.git.release_source(&source, version)?, source);
+    assert_eq!(
+        fixture
+            .git
+            .release_source(commit, &Version::parse("9.0.0")?)?,
+        commit
+    );
+    Ok(())
+}

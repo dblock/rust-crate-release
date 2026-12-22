@@ -35,7 +35,7 @@ inputs:
   version:
     description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next
     default: ''
-  runner:
+  runner-command:
     description: Optional trusted project runner as JSON argv
     default: ''
   success-command:
@@ -151,7 +151,7 @@ runs:
       env:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
-        RCR_RUNNER: ${{ inputs.runner }}
+        RCR_RUNNER: ${{ inputs.runner-command }}
         RCR_VALIDATE_COMMAND: ${{ inputs.validate-command }}
         RCR_PREPARE_COMMAND: ${{ inputs.prepare-command }}
         RCR_TEST_COMMAND: ${{ inputs.test-command }}
@@ -166,6 +166,7 @@ runs:
       with:
         name: rcr-release-${{ github.run_id }}-${{ github.run_attempt }}
         include-hidden-files: true
+        retention-days: 30
         if-no-files-found: error
         compression-level: 0
         path: ${{ steps.prepare.outputs.preservation-paths }}
@@ -183,7 +184,7 @@ runs:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
         RCR_VERSION: ${{ inputs.version }}
-        RCR_RUNNER: ${{ inputs.runner }}
+        RCR_RUNNER: ${{ inputs.runner-command }}
         RCR_VALIDATE_COMMAND: ${{ inputs.validate-command }}
         RCR_PREPARE_COMMAND: ${{ inputs.prepare-command }}
         RCR_TEST_COMMAND: ${{ inputs.test-command }}
@@ -203,6 +204,7 @@ runs:
       with:
         name: rcr-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
         include-hidden-files: true
+        retention-days: 30
         if-no-files-found: warn
         path: |
           ${{ steps.paths.outputs.directory }}/*

@@ -276,6 +276,11 @@ mod tests {
             release[0]["concurrency"]["cancel-in-progress"].as_bool(),
             Some(false)
         );
+        assert!(
+            release[0]["concurrency"]["group"]
+                .as_str()
+                .is_some_and(|group| group.starts_with("rcr-${{ github.repository }}${{"))
+        );
         Ok(())
     }
 

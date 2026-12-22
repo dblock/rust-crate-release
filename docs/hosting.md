@@ -22,7 +22,7 @@ The token comes from `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --host
 
 A missing release is created with the tag as its title, your notes, `draft: false` and `prerelease` set from the version. A prerelease, such as `1.2.0-rc.1` or a channel build, is never marked latest. An existing release is updated only where it differs.
 
-`.latest(false)` also keeps a stable release from becoming the latest one. The CLI uses it for [patch branches](cli.md#patch-branches). The latest flag is not read back.
+`.latest(false)` also keeps a stable release from becoming the latest one. The CLI uses it for [patch branches](cli.md#patch-branches). A rerun corrects a wrong prerelease or latest flag. A release that should be the latest one takes the flag only from a lower version.
 
 The asset is `{name}-{version}.crate`. An asset with the same size and checksum is reused. A different one with that name is replaced, and other assets are kept. Duplicates of that name fail.
 

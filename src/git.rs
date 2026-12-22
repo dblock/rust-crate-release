@@ -104,6 +104,16 @@ pub trait ReleaseRepository: Send + Sync {
         let _ = tag;
         Ok(None)
     }
+    /// The commit that the release at `commit` was made from: `commit` itself, unless it is the
+    /// release commit of `version`.
+    ///
+    /// The default returns `commit`.
+    fn release_source(&self, commit: &str, version: &Version) -> Result<String> {
+        let _ = version;
+        Ok(commit.to_owned())
+    }
+    /// Fails when a release tagged on the history of the checked-out branch is higher than `version`.
+    fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result;
     fn local_tag(&self, tag: &str) -> Result<Option<String>>;
     fn remote_tag(&self, tag: &str) -> Result<Option<String>>;
     fn preserve_bundle(&self, path: &Path, tag: &str, commit: &str) -> Result;
@@ -621,6 +631,66 @@ impl ReleaseRepository for Git {
 
     fn timestamp(&self, commit: &str) -> Result<i64> {
         Git::timestamp(self, commit)
+    }
+
+    fn release_source(&self, commit: &str, version: &Version) -> Result<String> {
+        Self::object_id(commit)?;
+        let output = self.git(&[
+            "show",
+            "-s",
+            "--format=%P%x00%s%x00%(trailers:key=Release-Source,valueonly)",
+            commit,
+        ])?;
+        let fields: Vec<_> = output.split('\0').map(str::trim).collect();
+        Ok(match fields[..] {
+            [parent, subject, source]
+                if source == parent && subject == format!("Release {version}") =>
+            {
+                source.to_owned()
+            }
+            _ => commit.to_owned(),
+        })
+    }
+
+    fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result {
+        let release = |tag: &str| {
+            let found = Version::parse(tag.strip_prefix('v')?).ok()?;
+            (found.build.is_empty() && found > *version && Some(&found) != base).then_some(found)
+        };
+        // Tags on the remote and tags that only this checkout has.
+        let mut higher = Vec::new();
+        for tag in self.git(&["tag", "--list", "v*"])?.lines() {
+            if let Some(found) = release(tag)
+                && let Some(commit) = self.local_tag(tag)?
+            {
+                higher.push((found, commit));
+            }
+        }
+        for (tag, remote) in self.remote_tags()? {
+            if let Some(found) = release(&tag) {
+                higher.push((found, remote.commit));
+            }
+        }
+        if higher.is_empty() {
+            return Ok(());
+        }
+        if self.git(&["rev-parse", "--is-shallow-repository"])? != "false" {
+            return Err(Error::invalid("release requires full Git history"));
+        }
+        higher.sort();
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        for (found, commit) in higher.into_iter().rev() {
+            // A commit that a full clone does not have is not in the history of its branch.
+            let present = self
+                .git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+                .is_ok();
+            if present && self.is_ancestor(&commit, &head)? {
+                return Err(Error::invalid(format!(
+                    "version {version} is not higher than v{found}, which is already released on this branch"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {

@@ -15,6 +15,31 @@ pub fn run_with_env(
     run_with_env_and_remove(root, program, args, environment, &[])
 }
 
+thread_local! {
+    static SOURCE_DATE_EPOCH: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets `SOURCE_DATE_EPOCH` for every build and package command that this thread starts.
+pub(crate) struct SourceDate(Option<i64>);
+
+impl SourceDate {
+    pub(crate) fn set(epoch: i64) -> Self {
+        Self(SOURCE_DATE_EPOCH.replace(Some(epoch)))
+    }
+}
+
+impl Drop for SourceDate {
+    fn drop(&mut self) {
+        SOURCE_DATE_EPOCH.set(self.0);
+    }
+}
+
+pub(crate) fn apply_source_date(command: &mut Command) {
+    if let Some(epoch) = SOURCE_DATE_EPOCH.get() {
+        command.env("SOURCE_DATE_EPOCH", epoch.to_string());
+    }
+}
+
 pub fn run_with_env_and_remove(
     root: &Path,
     program: &str,
@@ -27,6 +52,7 @@ pub fn run_with_env_and_remove(
     for name in remove {
         command.env_remove(name);
     }
+    apply_source_date(&mut command);
     let output = command
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(environment.iter().copied())
@@ -66,5 +92,25 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("test stdout"));
         assert!(error.to_string().contains("test stderr"));
+    }
+
+    #[test]
+    fn commands_get_the_source_date_only_while_it_is_set() {
+        let date = || {
+            let mut command = Command::new("cargo");
+            apply_source_date(&mut command);
+            command
+                .get_envs()
+                .find(|(name, _)| *name == "SOURCE_DATE_EPOCH")
+                .and_then(|(_, value)| value.map(|value| value.to_owned()))
+        };
+        let outer = SourceDate::set(1);
+        {
+            let _inner = SourceDate::set(2);
+            assert_eq!(date(), Some("2".into()));
+        }
+        assert_eq!(date(), Some("1".into()));
+        drop(outer);
+        assert_eq!(date(), None);
     }
 }

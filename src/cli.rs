@@ -996,8 +996,11 @@ impl LifecycleHook<Analyzed, Edited> for ReferenceEdits {
         for reference in &self.version {
             reference.update(&self.root, current)?;
         }
-        for reference in &self.release {
-            reference.update(&self.root, release)?;
+        // A prerelease, such as a channel build, never changes what users get by default.
+        if release.pre.is_empty() {
+            for reference in &self.release {
+                reference.update(&self.root, release)?;
+            }
         }
         Ok(())
     }
@@ -1918,11 +1921,7 @@ pub(crate) fn channel_command(
     }
     if apply {
         package.set_version(&selected.version)?;
-        for reference in config
-            .version_references
-            .iter()
-            .chain(&config.release_references)
-        {
+        for reference in &config.version_references {
             reference.update(root, &selected.version)?;
         }
     }
