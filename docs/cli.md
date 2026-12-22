@@ -229,6 +229,24 @@ In GitHub Actions, dispatch the release workflow from the maintenance branch, fo
 
 GitHub hosting uses `GITHUB_REPOSITORY` inside github.com Actions, otherwise the configured remote URL. HTTPS, SSH (`git@github.com:owner/name.git` and `ssh://`), and Git URLs are supported. Non-GitHub remotes skip hosting. `github-repository` overrides discovery; `publication = ["crates-io"]` disables hosting even with an explicit repository. GitHub authentication uses `GH_TOKEN`, `GITHUB_TOKEN`, or local `gh` credentials. Discovery does not configure the crates.io publisher or change repository protections.
 
+### Floating Tags
+
+Floating tags let users refer to the latest release of a line, such as `owner/action@v1`. They are off by default:
+
+```toml
+floating-tags = ["major", "minor"]
+```
+
+`major` is the `vX` tag and `minor` is the `vX.Y` tag. List one or both, such as `["major"]`. After the release tag and the GitHub Release exist, rcr moves the listed tags to the release commit, before it prepares the next development version. They work with every `publication` and with semantic releases, and they are the only tags rcr ever moves. `vX.Y.Z` tags never change.
+
+- A prerelease, including a channel build, moves no floating tag.
+- A tag never moves backwards. When a later release of a line is tagged, its floating tag stays as it is, even if it is missing or behind. A patch release of an older line, such as `1.0.1` after `1.1.0`, moves `v1.0` and leaves `v1` alone.
+- A floating tag that points at a commit without a release tag of its line stops the release before anything is published. Inspect the tag, then delete or move it yourself. Check any tags that you made by hand before you turn the option on.
+- rcr moves the tags in one atomic push that expects the values it read, so a tag that changed meanwhile fails the push. Run the release again to retry.
+- Removing `minor` from the list leaves the `vX.Y` tags where they are.
+
+The release output lists the tags now at the release commit in `floating_tags`. rcr moves them on the remote only, so run `git fetch --tags --force` to update them in a local clone. Tag rules must let the release create and move these tags, see [Release Prerequisites](actions.md#release-prerequisites).
+
 ### Version and Release References
 
 A reference is a file and a regular expression with exactly one capture group. rcr replaces the capture group with the version in every match, and a pattern that matches nothing stops the release, so a renamed file or a reworded line cannot go unnoticed:

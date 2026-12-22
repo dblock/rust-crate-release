@@ -29,6 +29,13 @@ const BRANCH_BLOCKERS: &[&str] = &[
 ];
 /// Tag rule types that reject creating an unsigned release tag unless the token can bypass them.
 const TAG_BLOCKERS: &[&str] = &["creation", "required_signatures"];
+/// Tag rule types that reject creating or moving a floating tag.
+const FLOATING_TAG_BLOCKERS: &[&str] = &[
+    "creation",
+    "update",
+    "non_fast_forward",
+    "required_signatures",
+];
 
 /// Reads and renders release notes before preparation; the engine retains the result for recovery.
 pub trait ReleaseNotes: Send + Sync {
@@ -658,7 +665,7 @@ impl GitHubReleaseHost {
             }
         }
         if let Some(tag) = tag {
-            failures.extend(self.tag_failures(tag, &token)?);
+            failures.extend(self.tag_failures(tag, TAG_BLOCKERS, &token)?);
         }
         if !failures.is_empty() {
             return Err(Error::invalid(format!(
@@ -688,7 +695,7 @@ impl GitHubReleaseHost {
 
     /// Reads the tag rulesets that would reject creating `tag`, for a channel build that pushes no branch.
     pub fn check_tag_rules(&self, tag: &str) -> Result<String> {
-        let failures = self.tag_failures(tag, &self.token()?)?;
+        let failures = self.tag_failures(tag, TAG_BLOCKERS, &self.token()?)?;
         if !failures.is_empty() {
             return Err(Error::invalid(format!(
                 "GitHub rules would reject the release push: {}",
@@ -698,7 +705,31 @@ impl GitHubReleaseHost {
         Ok(format!("Verified no GitHub rule blocks pushing tag {tag}"))
     }
 
-    fn tag_failures(&self, tag: &str, token: &SecretToken) -> Result<Vec<String>> {
+    /// Reads the tag rulesets that would reject creating or moving any of the floating tags `names`.
+    pub fn check_floating_tag_rules(&self, names: &[String]) -> Result<String> {
+        let token = self.token()?;
+        let mut failures = Vec::new();
+        for name in names {
+            failures.extend(self.tag_failures(name, FLOATING_TAG_BLOCKERS, &token)?);
+        }
+        if !failures.is_empty() {
+            return Err(Error::invalid(format!(
+                "GitHub rules would reject moving floating tags: {}",
+                failures.join("; ")
+            )));
+        }
+        Ok(format!(
+            "Verified no GitHub rule blocks moving floating tags {}",
+            names.join(" and ")
+        ))
+    }
+
+    fn tag_failures(
+        &self,
+        tag: &str,
+        blockers: &[&str],
+        token: &SecretToken,
+    ) -> Result<Vec<String>> {
         let reference = format!("refs/tags/{tag}");
         let mut failures = Vec::new();
         for summary in self.read_list(
@@ -722,7 +753,7 @@ impl GitHubReleaseHost {
                 .into_iter()
                 .flatten()
                 .filter_map(|rule| rule["type"].as_str())
-                .filter(|kind| TAG_BLOCKERS.contains(kind))
+                .filter(|kind| blockers.contains(kind))
                 .collect();
             if !types.is_empty() {
                 failures.push(format!(
@@ -1265,6 +1296,42 @@ mod tests {
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn floating_tag_rules_also_block_moves() -> Result {
+        let server = Server::new();
+        let read = |path: &str, body: Value| {
+            server.edit(|state| state.reads.insert(path.into(), (200, body)));
+        };
+        let ruleset = |kind: &str| {
+            json!({"name": "Tags", "enforcement": "active", "current_user_can_bypass": "never",
+                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                "rules": [{"type": kind}]})
+        };
+        read("/repos/owner/repository/rulesets", json!([{"id": 1}]));
+        let names = ["v1".to_owned(), "v1.2".to_owned()];
+        for kind in ["update", "non_fast_forward"] {
+            read("/repos/owner/repository/rulesets/1", ruleset(kind));
+            assert_eq!(
+                server
+                    .host()
+                    .check_floating_tag_rules(&names)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "GitHub rules would reject moving floating tags: tag v1: ruleset \"Tags\" requires {kind}; tag v1.2: ruleset \"Tags\" requires {kind}"
+                )
+            );
+            // Release tags are only created, so these rules do not block them.
+            server.host().check_tag_rules("v1.2.3")?;
+        }
+        read("/repos/owner/repository/rulesets/1", ruleset("deletion"));
+        assert_eq!(
+            server.host().check_floating_tag_rules(&names)?,
+            "Verified no GitHub rule blocks moving floating tags v1 and v1.2"
+        );
         Ok(())
     }
 

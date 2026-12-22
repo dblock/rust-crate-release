@@ -6,6 +6,20 @@
 
 [#68](https://github.com/dblock/rust-crate-release/pull/68) adds `rcr trust`. `Command` has the new `Trust` variant, so exhaustive matches add it, and `Cli` has the hidden `test_crates_api` field, so struct literals add `test_crates_api: None`.
 
+[#72](https://github.com/dblock/rust-crate-release/pull/72) adds [floating tags](docs/cli.md#floating-tags), off by default. `Phase` has the new `FloatingTags` variant, so exhaustive matches add it. `ReleaseComponents`, `ReleaseHooks`, `ReleaseReceipt` and `Configuration` have a new `floating_tags` field, so exhaustive struct literals add it.
+
+Before:
+
+```rust,ignore
+ReleaseReceipt { phase, verification, error, /* ... */ }
+```
+
+After:
+
+```rust,ignore
+ReleaseReceipt { phase, verification, error, floating_tags: Vec::new(), /* ... */ }
+```
+
 [#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[container]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerConfig::credentials` for `github-token` with another registry.
 
 Before:

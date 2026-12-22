@@ -511,8 +511,24 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         Some(endpoint) => crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint)?,
         None => crate::hosting::GitHubReleaseHost::new(repository)?,
     };
+    // Prereleases never move floating tags.
+    let floating: Vec<String> = version
+        .as_ref()
+        .filter(|version| version.pre.is_empty())
+        .into_iter()
+        .flat_map(|version| {
+            config
+                .floating_tags
+                .iter()
+                .flatten()
+                .map(move |kind| kind.name(version))
+        })
+        .collect();
     let tag = version.map(|version| format!("v{version}"));
     checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
+    if !floating.is_empty() {
+        checks.push(host.check_floating_tag_rules(&floating)?);
+    }
     if tag.is_none() {
         checks.push("Skipped tag rules: a semantic release decides its version later".into());
     }

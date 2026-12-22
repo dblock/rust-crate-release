@@ -8,6 +8,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#67](https://github.com/dblock/rust-crate-release/pull/67): Start the next development version at the next minor or major version with `next-version = "minor"` or `"major"` in `rcr.toml` - [@dblock](https://github.com/dblock).
 - [#68](https://github.com/dblock/rust-crate-release/pull/68): Add `rcr trust add` and `rcr trust list`, which add or list the crates.io trusted publishers of a crate from a terminal, in place of the web form - [@dblock](https://github.com/dblock).
+- [#72](https://github.com/dblock/rust-crate-release/pull/72): Move floating tags, such as `v1` and `v1.2`, to each stable release with `floating-tags = ["major", "minor"]` in `rcr.toml`. A tag never moves backwards - [@dblock](https://github.com/dblock).
 
 ### Changed
 
