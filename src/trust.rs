@@ -1,7 +1,7 @@
 //! Lists and adds the trusted publishers of a crate on crates.io, so its first release from GitHub
 //! Actions needs no web form.
 //!
-//! The crates.io API needs a token with the `publish-new` and `trusted-publishing` scopes, which is a
+//! The crates.io API needs a token with the `trusted-publishing` scope, which is a
 //! different credential from the one a release publishes with. The token never appears in output.
 
 use crate::registry::client;
@@ -130,6 +130,7 @@ impl TrustedPublishers {
         workflow: &str,
         environment: &str,
     ) -> Result<Added> {
+        validate(repository, workflow, environment)?;
         let (owner, project) = repository
             .split_once('/')
             .ok_or_else(|| Error::invalid("the repository must be owner/name"))?;
@@ -182,6 +183,26 @@ impl TrustedPublishers {
     }
 }
 
+/// Checks a publisher before crates.io is contacted: owner/name, a workflow filename and an environment name.
+pub(crate) fn validate(repository: &str, workflow: &str, environment: &str) -> Result {
+    crate::hosting::validate_repository(repository)?;
+    let plain = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    };
+    if !plain(workflow) || !(workflow.ends_with(".yml") || workflow.ends_with(".yaml")) {
+        return Err(Error::invalid(
+            "expected a workflow filename such as release.yml.",
+        ));
+    }
+    if !plain(environment) {
+        return Err(Error::invalid("expected a GitHub environment name."));
+    }
+    Ok(())
+}
+
 /// The JSON body of a successful response, or an error that carries crates.io's own explanation.
 fn body(response: Response, operation: &str) -> Result<Value> {
     let status = response.status();
@@ -202,9 +223,9 @@ fn body(response: Response, operation: &str) -> Result<Value> {
         .filter(|details| !details.is_empty());
     let hint = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            " The token needs the publish-new and trusted-publishing scopes."
+            " The token needs the trusted-publishing scope."
         }
-        StatusCode::NOT_FOUND => " The crate must exist, so publish its first version by hand.",
+        StatusCode::NOT_FOUND => " The crate must exist, so reserve its name with rcr reserve.",
         _ => "",
     };
     Err(Error::invalid(match details {
@@ -235,7 +256,7 @@ pub fn read_token(file: Option<&Path>, env: &impl Fn(&str) -> Option<String>) ->
     };
     let missing = || {
         Error::invalid(
-            "no crates.io token: set CRATES_IO_TOKEN, or pass --token-file, or save one in ~/.config/crates-io/token. Create it with the publish-new and trusted-publishing scopes at https://crates.io/settings/tokens/new.",
+            "no crates.io token: set CRATES_IO_TOKEN, or pass --token-file, or save one in ~/.config/crates-io/token. Create it with the trusted-publishing scope at https://crates.io/settings/tokens/new.",
         )
     };
     let path = path.ok_or_else(missing)?;
@@ -252,6 +273,25 @@ pub fn read_token(file: Option<&Path>, env: &impl Fn(&str) -> Option<String>) ->
             "cannot read the crates.io token file {}",
             path.display()
         ))),
+    }
+}
+
+/// The `CRATES_IO_TOKEN` variable or the saved token file, or `None` when there is neither. A saved
+/// file that is empty or unreadable is an error rather than a reason to use another login.
+pub(crate) fn saved_token(env: &impl Fn(&str) -> Option<String>) -> Result<Option<String>> {
+    let variable = env("CRATES_IO_TOKEN").is_some_and(|token| !token.trim().is_empty());
+    let file = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(|home| Path::new(&home).join(".config/crates-io/token"));
+    let saved = match file {
+        Some(file) => file.try_exists()?,
+        None => false,
+    };
+    if variable || saved {
+        read_token(None, env).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -469,14 +509,11 @@ mod tests {
         let message = publishers.list("widget").unwrap_err().to_string();
         assert!(message.contains("HTTP 403"), "{message}");
         assert!(message.contains("trusted-publishing scope"), "{message}");
-        assert!(
-            message.contains("publish-new and trusted-publishing"),
-            "{message}"
-        );
+        assert!(message.contains("trusted-publishing scope"), "{message}");
         assert!(!message.contains("secret-token"));
         let message = publishers.list("widget").unwrap_err().to_string();
         assert!(message.contains("crate not found"), "{message}");
-        assert!(message.contains("publish its first version"), "{message}");
+        assert!(message.contains("rcr reserve"), "{message}");
         let message = publishers.list("widget").unwrap_err().to_string();
         assert!(message.contains("HTTP 500"), "{message}");
         server.finish();
@@ -557,10 +594,17 @@ mod tests {
                 &token.to_string_lossy(),
             ])
             .unwrap();
-            let crate::cli::Command::Trust { action } = &cli.command else {
+            let crate::cli::Command::Trust { action, args } = &cli.command else {
                 unreachable!()
             };
-            crate::cli::trust_command(root, &configuration, action, Some(&server.endpoint), &none)
+            crate::cli::trust_command(
+                root,
+                &configuration,
+                action.as_ref(),
+                args,
+                Some(&server.endpoint),
+                &none,
+            )
         };
         let added = run("add")?;
         assert_eq!(added["created"], true);
@@ -609,6 +653,28 @@ mod tests {
         let profile = directory.path().to_string_lossy().into_owned();
         let environment = |key: &str| (key == "USERPROFILE").then(|| profile.clone());
         assert_eq!(read_token(None, &environment)?, "from-profile");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_missing_token_leaves_cargo_to_its_own_login() -> Result {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_str().unwrap().to_owned();
+        let env = |variable: &'static str| {
+            let root = root.clone();
+            move |key: &str| match key {
+                "HOME" => Some(root.clone()),
+                "CRATES_IO_TOKEN" => Some(variable.to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(saved_token(&env(""))?, None);
+        assert_eq!(saved_token(&env("variable"))?.as_deref(), Some("variable"));
+        std::fs::create_dir_all(home.path().join(".config/crates-io"))?;
+        std::fs::write(home.path().join(".config/crates-io/token"), "\n")?;
+        assert!(saved_token(&env("")).is_err());
+        std::fs::write(home.path().join(".config/crates-io/token"), "saved\n")?;
+        assert_eq!(saved_token(&env(""))?.as_deref(), Some("saved"));
         Ok(())
     }
 }

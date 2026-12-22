@@ -19,6 +19,7 @@ pub mod package;
 pub mod registry;
 mod release;
 pub mod semantic;
+pub mod setup;
 pub mod store;
 pub mod testing;
 mod trust;

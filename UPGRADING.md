@@ -20,6 +20,22 @@ After:
 ReleaseReceipt { phase, verification, error, floating_tags: Vec::new(), /* ... */ }
 ```
 
+[#73](https://github.com/dblock/rust-crate-release/pull/73) adds [new crate setup](docs/cli.md#new-crate-setup). `Command` has the new `Reserve` and `Bootstrap` variants, and `Command::Trust` now has an optional `action` and the `args` of `rcr trust` without one, so exhaustive matches change.
+
+Before:
+
+```rust,ignore
+Command::Trust { action } => trust(action),
+```
+
+After:
+
+```rust,ignore
+Command::Trust { action, args } => trust(action, args),
+Command::Reserve(args) => reserve(args),
+Command::Bootstrap(args) => bootstrap(args),
+```
+
 [#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[container]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerConfig::credentials` for `github-token` with another registry.
 
 Before:

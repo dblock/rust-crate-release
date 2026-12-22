@@ -24,9 +24,24 @@ Skip the crates.io bootstrap and trusted-publisher setup below. GitHub permissio
 
 ## Publish a New Crate Once
 
-**Skip this section if your crate is already published.** [crates.io requires an API token for the first publication](https://crates.io/docs/trusted-publishing); configure trusted publishing afterward.
+**Skip this section if your crate is already published.** [crates.io requires an API token for the first publication](https://crates.io/docs/trusted-publishing), and accepts a trusted publisher only for an existing crate. The supplied Actions workflow supports trusted publishing only; do not add a Cargo-token secret to it.
 
-Use Cargo locally for this one-time bootstrap. The supplied Actions workflow supports trusted publishing only; do not add a Cargo-token secret to it.
+### Reserve the Name
+
+`rcr bootstrap`, from 0.6.0, reserves the name and [trusts the release workflow](#configure-the-cratesio-publisher) from your terminal:
+
+1. Sign in to crates.io with GitHub and verify your email under [Account Settings](https://crates.io/settings/profile).
+2. Create a short-lived token under [API Tokens](https://crates.io/settings/tokens/new) with the `publish-new`, `yank` and `trusted-publishing` scopes, restricted to your crate name. Save it in `~/.config/crates-io/token`, or set `CRATES_IO_TOKEN`, or pass `--token-file`.
+3. Set `license` in `Cargo.toml`, then run `rcr bootstrap --dry-run` to see the placeholder, the Cargo commands and the publisher.
+4. Run `rcr bootstrap`, then revoke the token.
+
+The placeholder is an empty library, version `0.0.0`, that `cargo publish` uploads and `cargo yank` then yanks. A yanked version stays on crates.io and keeps the name yours, and new projects don't select it. rcr refuses a crate whose `publish` setting excludes crates.io or a name that crates.io already has, and checks the publisher before it publishes anything. If trusting fails afterward, the name stays reserved; fix the cause and run `rcr trust`. If yanking fails, or `cargo publish` fails after the upload, rcr says so and you can run the printed `cargo yank` command. Don't press Ctrl-C while Cargo waits for the index, even though Cargo offers it: that stops rcr before it yanks. If you did, run `cargo yank --version 0.0.0 <name>` and `rcr trust`. Don't create a Git tag or GitHub Release for the placeholder, and reserve only names that you are about to use: [crates.io policies](https://crates.io/policies) do not allow name squatting.
+
+Keep your intended first version, such as `0.1.0`, in `Cargo.toml`; the release workflow publishes it. `rcr reserve` does only the first half, with a `publish-new` and `yank` token or your `cargo login`.
+
+### Publish the First Version with Cargo
+
+To publish your real first version by hand instead:
 
 1. Sign in to crates.io with GitHub and verify your email under [Account Settings](https://crates.io/settings/profile), as described in Cargo's [first-publication prerequisites](https://doc.rust-lang.org/cargo/reference/publishing.html#before-your-first-publish).
 2. Create a short-lived token under [API Tokens](https://crates.io/settings/tokens). Grant `publish-new` for creating the crate and restrict the crate-name pattern to your intended name. Do not share the token or commit it to Git.
@@ -73,7 +88,7 @@ On crates.io, open your crate's **Settings**, for example `https://crates.io/cra
 
 Click **Add** to save, then check the listed repository, workflow, and environment. You must be a crate owner with a verified email and linked GitHub account. Use `release` for the environment even though the form labels it optional.
 
-`rcr trust add` does the same from a terminal, with the crate from the manifest and the repository from the `github-repository` setting, Actions, or the `origin` remote. It adds `release.yml` and `release` unless the crate trusts them already, and `--name`, `--repository`, `--workflow` and `--environment` override each value. `rcr trust list` prints the publishers that the crate has. Both need a crates.io token with only the `publish-new` and `trusted-publishing` scopes, from `--token-file`, the `CRATES_IO_TOKEN` variable, or `~/.config/crates-io/token`. Create one at <https://crates.io/settings/tokens/new>, and revoke it when you are done. rcr never prints it, and the crate must exist, so publish its first version by hand.
+`rcr trust` does the same from a terminal, with the crate from the manifest and the repository from the `github-repository` setting, Actions, the manifest's `repository`, or the `origin` remote. It adds `release.yml` and `release` unless the crate trusts them already, then prints the crate's publishers; `--name`, `--repo`, `--file` and `--env` override each value. `rcr trust add` only adds, `rcr trust list` only prints, and `--dry-run` contacts nothing. They need a crates.io token with only the `trusted-publishing` scope, from `--token-file`, the `CRATES_IO_TOKEN` variable, or `~/.config/crates-io/token`. Create one at <https://crates.io/settings/tokens/new>, and revoke it when you are done. rcr never prints it, and the crate must exist, so [reserve its name](#reserve-the-name) first.
 
 Use **your** repository and `release.yml`, not `dblock/rust-crate-release`. The crate name can differ from the repository name. Each crate needs its own publisher configuration; adding a repository URL to `Cargo.toml` does not register one.
 

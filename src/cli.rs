@@ -94,14 +94,20 @@ pub enum Command {
     /// Write the next channel build version into the manifest, Cargo.lock, and version references,
     /// so a job can build release files for it.
     SetVersion { version: VersionRequest },
-    /// List or add the crates.io trusted publishers of the crate, so its releases from GitHub Actions need no token.
+    /// Reserve a new crate name with an empty, yanked 0.0.0 placeholder.
+    Reserve(ReserveArgs),
+    /// Trust the repository's release workflow and environment to publish the crate with no token, then print the crate's trusted publishers.
     Trust {
         #[command(subcommand)]
-        action: TrustAction,
+        action: Option<TrustAction>,
+        #[command(flatten)]
+        args: TrustArgs,
     },
+    /// Reserve a new crate name, then trust the release workflow, checking both before publishing.
+    Bootstrap(BootstrapArgs),
 }
 
-/// What `rcr trust` does.
+/// What `rcr trust` does when it does not do both.
 #[derive(Clone, Debug, Subcommand)]
 pub enum TrustAction {
     /// Print the crate's trusted publishers.
@@ -111,23 +117,80 @@ pub enum TrustAction {
 }
 
 #[derive(Clone, Debug, Args)]
+pub struct ReserveArgs {
+    /// The crate, by default the package of the manifest. It must not exist on crates.io.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// The SPDX license of the placeholder, by default that of the manifest.
+    #[arg(long)]
+    pub license: Option<String>,
+    /// A file holding a crates.io token with the publish-new and yank scopes. By default rcr reads
+    /// CRATES_IO_TOKEN, then ~/.config/crates-io/token, and otherwise Cargo uses its own login.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    /// Print the placeholder and the Cargo commands without contacting crates.io.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, Args)]
 pub struct TrustArgs {
     /// The crate, by default the package of the manifest. It must already exist on crates.io.
     #[arg(long)]
     pub name: Option<String>,
     /// The GitHub repository as owner/name, by default the one that rcr releases to.
     #[arg(long)]
-    pub repository: Option<String>,
+    pub repo: Option<String>,
     /// The workflow file that publishes, in the repository's `.github/workflows` directory.
     #[arg(long, default_value = "release.yml")]
-    pub workflow: String,
+    pub file: String,
     /// The environment that the publishing job runs in.
     #[arg(long, default_value = "release")]
-    pub environment: String,
-    /// A file holding a crates.io token with the publish-new and trusted-publishing scopes. By default
+    pub env: String,
+    /// A file holding a crates.io token with the trusted-publishing scope. By default
     /// rcr reads CRATES_IO_TOKEN, then ~/.config/crates-io/token.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
+    /// Print what would be trusted without contacting crates.io.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl TrustArgs {
+    fn is_default(&self) -> bool {
+        self.name.is_none()
+            && self.repo.is_none()
+            && self.file == "release.yml"
+            && self.env == "release"
+            && self.token_file.is_none()
+            && !self.dry_run
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct BootstrapArgs {
+    /// The crate, by default the package of the manifest. It must not exist on crates.io.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// The SPDX license of the placeholder, by default that of the manifest.
+    #[arg(long)]
+    pub license: Option<String>,
+    /// The GitHub repository as owner/name, by default the one that rcr releases to.
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// The workflow file that publishes, in the repository's `.github/workflows` directory.
+    #[arg(long, default_value = "release.yml")]
+    pub file: String,
+    /// The environment that the publishing job runs in.
+    #[arg(long, default_value = "release")]
+    pub env: String,
+    /// A file holding a crates.io token with the publish-new, yank and trusted-publishing scopes. By
+    /// default rcr reads CRATES_IO_TOKEN, then ~/.config/crates-io/token.
+    #[arg(long)]
+    pub token_file: Option<PathBuf>,
+    /// Print the placeholder, the Cargo commands and what would be trusted without contacting crates.io.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// What `--release-version` and the Actions `version` input select: an exact version, or a declared channel.
@@ -1320,7 +1383,11 @@ pub fn run(cli: Cli) -> Result<Value> {
         }
     ) || matches!(
         cli.command,
-        Command::Channel { .. } | Command::SetVersion { .. } | Command::Trust { .. }
+        Command::Channel { .. }
+            | Command::SetVersion { .. }
+            | Command::Reserve(_)
+            | Command::Trust { .. }
+            | Command::Bootstrap(_)
     ) {
         return run_with(cli, &|_| Ok(()));
     }
@@ -1447,8 +1514,8 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
         Command::SetVersion { version } => {
             args.extend(["set-version".into(), version.to_string().into()]);
         }
-        // Trust runs in rcr itself, never through a project runner.
-        Command::Trust { .. } => unreachable!(),
+        // Setup commands run in rcr itself, never through a project runner.
+        Command::Reserve(_) | Command::Trust { .. } | Command::Bootstrap(_) => unreachable!(),
     }
     args
 }
@@ -1502,52 +1569,342 @@ fn downloader(
     })))
 }
 
-/// `rcr trust list` and `rcr trust add`: the crates.io trusted publishers of the crate.
+/// What the manifest's package gives setup commands, if it has one.
+#[derive(Default)]
+struct PackageDefaults(Option<crate::package::Defaults>);
+
+impl PackageDefaults {
+    /// Empty without a manifest, or with a virtual workspace one, so that options describe a crate.
+    fn load(root: &Path, config: &Configuration) -> Result<Self> {
+        let manifest = root.join(&config.manifest);
+        if !manifest.exists() {
+            return Ok(Self::default());
+        }
+        let source: toml::Table = toml::from_str(&std::fs::read_to_string(&manifest)?)
+            .map_err(|error| Error::invalid(format!("invalid manifest: {}", error.message())))?;
+        if !source.contains_key("package") {
+            return Ok(Self::default());
+        }
+        crate::package::defaults(&manifest).map(|package| Self(Some(package)))
+    }
+
+    fn repository(&self) -> Option<&str> {
+        self.0.as_ref()?.repository.as_deref()
+    }
+
+    fn name(&self, option: Option<&str>) -> Result<String> {
+        let package = self.0.as_ref().map(|package| package.name.as_str());
+        let name = option.or(package).ok_or_else(|| {
+            Error::invalid("pass --name, or run in a directory with a Cargo.toml package.")
+        })?;
+        crate::package::validate_name(name)?;
+        Ok(name.into())
+    }
+
+    fn placeholder(
+        &self,
+        name: Option<&str>,
+        license: Option<&str>,
+    ) -> Result<crate::setup::Placeholder> {
+        let name = self.name(name)?;
+        if let Some(package) = &self.0
+            && package.name == name
+            && !package.publishable
+        {
+            return Err(Error::invalid(format!(
+                "{name} sets publish in Cargo.toml to exclude crates.io, so its name is not reserved."
+            )));
+        }
+        let manifest_license = self
+            .0
+            .as_ref()
+            .and_then(|package| package.license.as_deref());
+        let license = license.or(manifest_license).ok_or_else(|| {
+            Error::invalid("pass --license, or set license in Cargo.toml; crates.io requires one.")
+        })?;
+        crate::setup::Placeholder::new(&name, license, self.repository())
+    }
+}
+
+/// A trusted publisher to add, checked before anything is contacted.
+struct TrustPlan {
+    name: String,
+    repository: String,
+    workflow: String,
+    environment: String,
+}
+
+impl TrustPlan {
+    fn new(
+        root: &Path,
+        config: &Configuration,
+        name: String,
+        package: &PackageDefaults,
+        repo: Option<&str>,
+        (file, environment): (&str, &str),
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let repository = match repo {
+            Some(repository) => repository.to_owned(),
+            None => {
+                // The configured repository and Actions come first, then, as npr does, the
+                // manifest's `repository`, then the remote.
+                let configured = config.github_repository.is_some()
+                    || env("GITHUB_ACTIONS").as_deref() == Some("true");
+                let manifest = package
+                    .repository()
+                    .filter(|_| !configured)
+                    .and_then(|url| repository_from_remote(url).ok().flatten());
+                match manifest {
+                    Some(repository) => repository,
+                    None => config.github_repository_of(root, env)?.ok_or_else(|| {
+                        Error::invalid("trust needs a GitHub repository: pass --repo owner/name")
+                    })?,
+                }
+            }
+        };
+        crate::trust::validate(&repository, file, environment)?;
+        Ok(Self {
+            name,
+            repository,
+            workflow: file.into(),
+            environment: environment.into(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "workflow": self.workflow,
+            "environment": self.environment,
+        })
+    }
+
+    fn add(&self, publishers: &crate::trust::TrustedPublishers) -> Result<Value> {
+        let added = publishers.add(
+            &self.name,
+            &self.repository,
+            &self.workflow,
+            &self.environment,
+        )?;
+        Ok(json!({
+            "operation": "trust",
+            "action": "add",
+            "crate": self.name,
+            "created": added.created,
+            "publisher": added.publisher.to_json(),
+        }))
+    }
+}
+
+fn trusted_publishers(
+    test_api: Option<&str>,
+    token: &str,
+) -> Result<crate::trust::TrustedPublishers> {
+    match test_api {
+        Some(endpoint) => crate::trust::TrustedPublishers::with_endpoint(endpoint, token),
+        None => crate::trust::TrustedPublishers::new(token),
+    }
+}
+
+fn publisher_list(publishers: &crate::trust::TrustedPublishers, name: &str) -> Result<Vec<Value>> {
+    Ok(publishers
+        .list(name)?
+        .iter()
+        .map(crate::trust::TrustedPublisher::to_json)
+        .collect())
+}
+
+/// `rcr trust`, `rcr trust list` and `rcr trust add`: the crates.io trusted publishers of the crate.
 pub(crate) fn trust_command(
     root: &Path,
     config: &Configuration,
-    action: &TrustAction,
+    action: Option<&TrustAction>,
+    args: &TrustArgs,
     test_api: Option<&str>,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<Value> {
-    let (operation, args) = match action {
-        TrustAction::List(args) => ("list", args),
-        TrustAction::Add(args) => ("add", args),
+    let args = match action {
+        Some(TrustAction::List(_) | TrustAction::Add(_)) if !args.is_default() => {
+            return Err(Error::invalid(
+                "put the options of rcr trust after list or add, not before.",
+            ));
+        }
+        Some(TrustAction::List(args) | TrustAction::Add(args)) => args,
+        None => args,
     };
-    let name = match &args.name {
-        Some(name) => name.clone(),
-        None => config.version_package(root)?.metadata()?.name,
+    let package = PackageDefaults::load(root, config)?;
+    let name = package.name(args.name.as_deref())?;
+    let connect = || {
+        let token = crate::trust::read_token(args.token_file.as_deref(), env)?;
+        trusted_publishers(test_api, &token)
     };
-    let token = crate::trust::read_token(args.token_file.as_deref(), env)?;
-    let publishers = match test_api {
-        Some(endpoint) => crate::trust::TrustedPublishers::with_endpoint(endpoint, &token)?,
-        None => crate::trust::TrustedPublishers::new(&token)?,
-    };
-    if operation == "list" {
-        let found = publishers.list(&name)?;
+    if matches!(action, Some(TrustAction::List(_))) {
+        let mut result = json!({"operation": "trust", "action": "list", "crate": name});
+        if args.dry_run {
+            eprintln!("rcr: would list the trusted publishers of {name}");
+            result["dry_run"] = true.into();
+        } else {
+            result["publishers"] = publisher_list(&connect()?, &name)?.into();
+        }
+        return Ok(result);
+    }
+    let plan = TrustPlan::new(
+        root,
+        config,
+        name,
+        &package,
+        args.repo.as_deref(),
+        (&args.file, &args.env),
+        env,
+    )?;
+    if args.dry_run {
+        eprintln!(
+            "rcr: would trust {} {} ({}) to publish {}",
+            plan.repository, plan.workflow, plan.environment, plan.name
+        );
         return Ok(json!({
             "operation": "trust",
-            "action": "list",
-            "crate": name,
-            "publishers": found.iter().map(crate::trust::TrustedPublisher::to_json).collect::<Vec<_>>(),
+            "action": "add",
+            "crate": plan.name,
+            "dry_run": true,
+            "publisher": plan.to_json(),
         }));
     }
-    let repository = match &args.repository {
-        Some(repository) => {
-            crate::hosting::validate_repository(repository)?;
-            repository.clone()
-        }
-        None => config.github_repository_of(root, env)?.ok_or_else(|| {
-            Error::invalid("trust needs a GitHub repository: pass --repository owner/name")
-        })?,
-    };
-    let added = publishers.add(&name, &repository, &args.workflow, &args.environment)?;
-    Ok(json!({
-        "operation": "trust",
-        "action": "add",
+    let publishers = connect()?;
+    let mut result = plan.add(&publishers)?;
+    if action.is_none() {
+        result["publishers"] = publisher_list(&publishers, &plan.name)?.into();
+    }
+    Ok(result)
+}
+
+fn reserver(test_api: Option<&str>) -> Result<crate::setup::Reserver> {
+    match test_api {
+        Some(endpoint) => crate::setup::Reserver::with_endpoint(endpoint),
+        None => crate::setup::Reserver::new(),
+    }
+}
+
+/// Prints the placeholder and Cargo commands of a dry run.
+fn log_reservation(
+    reserver: &crate::setup::Reserver,
+    placeholder: &crate::setup::Placeholder,
+) -> Result {
+    eprintln!("rcr: placeholder Cargo.toml:\n{}", placeholder.manifest()?);
+    for command in reserver.commands(placeholder) {
+        eprintln!("rcr: would run: cargo {}", command.join(" "));
+    }
+    Ok(())
+}
+
+fn reserved_json(name: &str, reservation: crate::setup::Reservation) -> Value {
+    json!({
+        "operation": "reserve",
         "crate": name,
-        "created": added.created,
-        "publisher": added.publisher.to_json(),
+        "version": crate::setup::PLACEHOLDER_VERSION,
+        "yanked": reservation == crate::setup::Reservation::Yanked,
+    })
+}
+
+fn dry_reservation_json(name: &str) -> Value {
+    json!({
+        "operation": "reserve",
+        "crate": name,
+        "version": crate::setup::PLACEHOLDER_VERSION,
+        "dry_run": true,
+    })
+}
+
+/// `rcr reserve`: the placeholder that creates a new crate on crates.io.
+pub(crate) fn reserve_command(
+    root: &Path,
+    config: &Configuration,
+    args: &ReserveArgs,
+    test_api: Option<&str>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Value> {
+    let placeholder = PackageDefaults::load(root, config)?
+        .placeholder(args.name.as_deref(), args.license.as_deref())?;
+    let mut reserver = reserver(test_api)?;
+    if args.dry_run {
+        log_reservation(&reserver, &placeholder)?;
+        return Ok(dry_reservation_json(placeholder.name()));
+    }
+    // Without a token of its own, Cargo uses its environment or its saved login.
+    let set = |key: &str| env(key).is_some_and(|value| !value.trim().is_empty());
+    let token = if args.token_file.is_some() {
+        Some(crate::trust::read_token(args.token_file.as_deref(), env)?)
+    } else if set("CARGO_REGISTRY_TOKEN") && !set("CRATES_IO_TOKEN") {
+        None
+    } else {
+        crate::trust::saved_token(env)?
+    };
+    if let Some(token) = token {
+        reserver = reserver.token(&token);
+    }
+    let reservation = reserver.reserve(&placeholder)?;
+    Ok(reserved_json(placeholder.name(), reservation))
+}
+
+/// `rcr bootstrap`: `reserve`, then `trust`, with both checked before anything is published.
+pub(crate) fn bootstrap_command(
+    root: &Path,
+    config: &Configuration,
+    args: &BootstrapArgs,
+    test_api: Option<&str>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Value> {
+    let package = PackageDefaults::load(root, config)?;
+    let placeholder = package.placeholder(args.name.as_deref(), args.license.as_deref())?;
+    let name = placeholder.name().to_owned();
+    let plan = TrustPlan::new(
+        root,
+        config,
+        name.clone(),
+        &package,
+        args.repo.as_deref(),
+        (&args.file, &args.env),
+        env,
+    )?;
+    let reserver = reserver(test_api)?;
+    if args.dry_run {
+        log_reservation(&reserver, &placeholder)?;
+        eprintln!(
+            "rcr: would trust {} {} ({}) to publish {name}",
+            plan.repository, plan.workflow, plan.environment
+        );
+        return Ok(json!({
+            "operation": "bootstrap",
+            "crate": name,
+            "dry_run": true,
+            "reserve": dry_reservation_json(&name),
+            "publisher": plan.to_json(),
+        }));
+    }
+    // Trusting needs a token that rcr reads, so fail before publishing without one.
+    let token = crate::trust::read_token(args.token_file.as_deref(), env)?;
+    let publishers = trusted_publishers(test_api, &token)?;
+    let reservation = reserver.token(&token).reserve(&placeholder)?;
+    let trusted = plan.add(&publishers).map_err(|error| {
+        let mut retry = format!(
+            "rcr trust --name {name} --repo {} --file {} --env {}",
+            plan.repository, plan.workflow, plan.environment
+        );
+        if let Some(path) = &args.token_file {
+            retry.push_str(&format!(" --token-file {}", path.display()));
+        }
+        Error::invalid(format!(
+            "Reserved {name}@{}, but Trusted Publishing setup failed; rerun {retry}. {error}",
+            crate::setup::PLACEHOLDER_VERSION
+        ))
+    })?;
+    Ok(json!({
+        "operation": "bootstrap",
+        "crate": name,
+        "reserve": reserved_json(&name, reservation),
+        "publisher": trusted["publisher"],
+        "created": trusted["created"],
     }))
 }
 
@@ -1691,12 +2048,37 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     }
     let root = dunce::canonicalize(&cli.root)?;
     let config = Configuration::load(&root, cli.config.as_deref())?;
+    let environment = |key: &str| std::env::var(key).ok();
     match &cli.command {
         Command::Channel { version } => return channel_command(&root, &config, version, false),
         Command::SetVersion { version } => return channel_command(&root, &config, version, true),
-        Command::Trust { action } => {
-            let env = |key: &str| std::env::var(key).ok();
-            return trust_command(&root, &config, action, cli.test_crates_api.as_deref(), &env);
+        Command::Reserve(args) => {
+            return reserve_command(
+                &root,
+                &config,
+                args,
+                cli.test_crates_api.as_deref(),
+                &environment,
+            );
+        }
+        Command::Trust { action, args } => {
+            return trust_command(
+                &root,
+                &config,
+                action.as_ref(),
+                args,
+                cli.test_crates_api.as_deref(),
+                &environment,
+            );
+        }
+        Command::Bootstrap(args) => {
+            return bootstrap_command(
+                &root,
+                &config,
+                args,
+                cli.test_crates_api.as_deref(),
+                &environment,
+            );
         }
         _ => {}
     }
@@ -1707,7 +2089,9 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         Command::Actions { .. }
         | Command::Channel { .. }
         | Command::SetVersion { .. }
-        | Command::Trust { .. } => {
+        | Command::Reserve(_)
+        | Command::Trust { .. }
+        | Command::Bootstrap(_) => {
             unreachable!()
         }
     };

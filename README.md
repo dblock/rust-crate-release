@@ -57,21 +57,18 @@ Commit this file and `Cargo.lock` to your default branch, even for a library. Th
 
 ### 2. First-Time Release
 
-**Skip this step if your crate is already on crates.io.** crates.io requires the first publication to use an API token; trusted publishing works for subsequent versions.
-
-Sign in to crates.io, verify your email, and create a short-lived [API token](https://crates.io/settings/tokens) with `publish-new` permission restricted to your crate name. Commit the intended `Cargo.toml` version and `Cargo.lock`. From your project root, authenticate interactively and publish:
+**Skip this step if your crate is already on crates.io.** crates.io accepts a trusted publisher only for an existing crate, so reserve the name first. With `rcr` 0.6.0 or later, create a short-lived [API token](https://crates.io/settings/tokens/new) with the `publish-new`, `yank` and `trusted-publishing` scopes, save it in `~/.config/crates-io/token`, and run from your project root:
 
 ```sh
-cargo login
-cargo publish --locked
-cargo logout
+rcr bootstrap --dry-run
+rcr bootstrap
 ```
 
-Paste the token at Cargo's prompt, never into a command or GitHub secret. **This publishes your crate.** Confirm it on crates.io and revoke the token. Cargo does not increment the version: if you published `0.1.0`, change `Cargo.toml` to `0.1.1`, run `cargo check` to refresh `Cargo.lock`, and commit both before your first workflow release. See [First-Time Publication](docs/actions.md#publish-a-new-crate-once) for the full procedure.
+**This publishes an empty `0.0.0` placeholder** under your crate's name, yanks it, and does step 3's crates.io part. Your first workflow release then publishes the version in `Cargo.toml`, such as `0.1.0`. Revoke the token afterward. See [First-Time Publication](docs/actions.md#publish-a-new-crate-once) for details, and for publishing the first version with Cargo instead.
 
 ### 3. Enable Trusted Publishing
 
-In your GitHub repository's **Settings > Environments**, create `release` and allow deployments from your default branch. On crates.io, open your crate's **Settings > Trusted Publishing**, click **Add**, select **GitHub**, and enter:
+In your GitHub repository's **Settings > Environments**, create `release` and allow deployments from your default branch. Unless you ran `rcr bootstrap`, on crates.io, open your crate's **Settings > Trusted Publishing**, click **Add**, select **GitHub**, and enter:
 
 | Field | Value |
 | --- | --- |
