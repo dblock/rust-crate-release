@@ -21,6 +21,7 @@ mod release;
 pub mod semantic;
 pub mod store;
 pub mod testing;
+mod trust;
 pub mod workflow;
 pub use error::{Error, Result};
 pub use release::Release;

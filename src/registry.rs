@@ -464,7 +464,7 @@ impl SecretToken {
     }
 }
 
-fn client(loopback: bool) -> Result<Client> {
+pub(crate) fn client(loopback: bool) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
