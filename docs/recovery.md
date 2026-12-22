@@ -13,7 +13,7 @@ Then fix the reported problem. Do not delete published tags, force-push, discard
 
 To finish the release, run `rcr release --inputs PATH` with the original captured inputs. rcr checks what exists and completes the rest. Matching checksums and tags are reused, conflicts fail and the remote is never rewound. [Floating tags](cli.md#floating-tags) only move forward.
 
-In GitHub Actions, captured inputs belong to one run and attempt. A new dispatch or attempt captures its own, so it does not resume the failed one. See [Preservation and Failure Boundaries](actions.md#preservation-and-failure-boundaries) before you start another run.
+In GitHub Actions, captured inputs belong to one run and attempt. A new dispatch or attempt captures its own, so it does not resume the failed one. It can still finish a release that pushed its release commit and tag. Run from the commit the release was made from, rcr finds that tagged release commit on the branch and continues from it, without a second release commit. It is refused after a higher version was released on the branch, and when the branch moved for another reason. If the next development commit was never pushed and other commits have landed since, the run still fails at that last push, so commit the next version by hand. See [Preservation and Failure Boundaries](actions.md#preservation-and-failure-boundaries) before you start another run.
 
 ## Verify Without Publishing
 

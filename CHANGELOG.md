@@ -24,6 +24,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#77](https://github.com/dblock/rust-crate-release/pull/77): **Breaking:** Leave release references alone for prereleases, and refuse a version that is not higher than the branch's releases. Correct wrong release flags on a rerun, and give every build and package command the source commit's time as `SOURCE_DATE_EPOCH` - [@dblock](https://github.com/dblock).
 - [#79](https://github.com/dblock/rust-crate-release/pull/79): Restore the edited files when a release fails before its release commit, and compare channel builds with stable releases only - [@dblock](https://github.com/dblock).
+- [#81](https://github.com/dblock/rust-crate-release/pull/81): Allow a rerun from the source commit after its release commit and tag are pushed, which failed as a lack of push access - [@dblock](https://github.com/dblock).
 
 ## [0.5.0] - 2026-12-21
 

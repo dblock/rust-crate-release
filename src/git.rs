@@ -112,6 +112,23 @@ pub trait ReleaseRepository: Send + Sync {
         let _ = version;
         Ok(commit.to_owned())
     }
+    /// The release commit on the remote branch that was made from `source` and has its release tag, if any.
+    /// It shows that a run from `source` is a rerun.
+    ///
+    /// The default finds none.
+    fn released_from(&self, source: &str) -> Result<Option<String>> {
+        let _ = source;
+        Ok(None)
+    }
+    /// Moves a clean checkout forward to `commit`, which descends from HEAD.
+    ///
+    /// The default moves nothing and fails.
+    fn fast_forward(&self, commit: &str) -> Result {
+        let _ = commit;
+        Err(Error::invalid(
+            "this repository provider cannot move the checkout to a release commit",
+        ))
+    }
     /// The paths that differ from HEAD and the untracked paths, which a failed release restores.
     ///
     /// The default lists none, so that nothing is restored.
@@ -261,6 +278,32 @@ impl Git {
             branch,
             remote,
         })
+    }
+
+    /// Fails when a higher version was released after the release `commit` on the branch at `head`.
+    /// Repeating the older release would take its place as the latest one.
+    fn check_no_later_release(&self, version: &Version, commit: &str, head: &str) -> Result {
+        for (tag, remote) in self.remote_tags()? {
+            let Some(found) = tag
+                .strip_prefix('v')
+                .and_then(|found| Version::parse(found).ok())
+                .filter(|found| found.build.is_empty() && found > version)
+            else {
+                continue;
+            };
+            let present = self
+                .git(&["cat-file", "-e", &format!("{}^{{commit}}", remote.commit)])
+                .is_ok();
+            if present
+                && self.is_ancestor(commit, &remote.commit)?
+                && self.is_ancestor(&remote.commit, head)?
+            {
+                return Err(Error::invalid(format!(
+                    "v{found} was released after v{version} on this branch, so {version} cannot be released again; finish it by hand"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Creates a lightweight tag, or an annotated one with an exact message; any tag already at `commit` is reused.
@@ -417,21 +460,21 @@ impl Git {
     ///
     /// GitHub authorizes the push connection itself, so a read-only token fails here.
     pub fn check_push(&self) -> Result<String> {
-        let output = std::process::Command::new("git")
-            .current_dir(&self.root)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["push", "--dry-run", "--porcelain", &self.remote])
-            .arg(format!("HEAD:refs/heads/{}", self.branch))
-            .output()?;
+        let mut output = self.dry_run_push("HEAD")?;
+        if !output.status.success() && Self::rejection(&output).is_some() {
+            // A rerun has nothing to push from HEAD, so pushing the branch's own head checks access.
+            let head = self.git(&["rev-parse", "HEAD"])?;
+            if self.released_from(&head)?.is_some() {
+                output = self.dry_run_push(&self.remote_head()?)?;
+            }
+        }
         if output.status.success() {
             return Ok(format!("Verified push access to {}", self.branch));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(rejected) = stdout.lines().find(|line| line.starts_with('!')) {
+        if let Some(rejected) = Self::rejection(&output) {
             return Err(Error::invalid(format!(
-                "the remote rejects the release commit on {}; the branch may have moved since dispatch: {}",
+                "the remote rejects the release commit on {}; the branch may have moved since dispatch, and no pushed release tag shows that this is a rerun: {rejected}",
                 self.branch,
-                rejected.trim_start_matches('!').trim()
             )));
         }
         Err(Error::invalid(format!(
@@ -439,6 +482,23 @@ impl Git {
             self.branch,
             String::from_utf8_lossy(&output.stderr).trim_end()
         )))
+    }
+
+    fn dry_run_push(&self, source: &str) -> Result<std::process::Output> {
+        Ok(std::process::Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["push", "--dry-run", "--porcelain", &self.remote])
+            .arg(format!("{source}:refs/heads/{}", self.branch))
+            .output()?)
+    }
+
+    /// The porcelain line of a ref that the push rejects.
+    fn rejection(output: &std::process::Output) -> Option<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find(|line| line.starts_with('!'))
+            .map(|line| line.trim_start_matches('!').trim().to_owned())
     }
 
     /// Asks the remote to accept a new channel build `tag` at HEAD without sending objects or changing refs.
@@ -670,6 +730,50 @@ impl ReleaseRepository for Git {
         })
     }
 
+    fn released_from(&self, source: &str) -> Result<Option<String>> {
+        Self::object_id(source)?;
+        let head = self.remote_head()?;
+        if !self.remote_contains(source, &head)? {
+            return Ok(None);
+        }
+        let children = self.git(&["rev-list", "--parents", &format!("{source}..{head}")])?;
+        for line in children.lines() {
+            let mut commits = line.split_whitespace();
+            let Some(commit) = commits.next() else {
+                continue;
+            };
+            if commits.collect::<Vec<_>>() != [source] {
+                continue;
+            }
+            let subject = self.git(&["show", "-s", "--format=%s", commit])?;
+            let Some(version) = subject
+                .strip_prefix("Release ")
+                .and_then(|version| Version::parse(version).ok())
+            else {
+                continue;
+            };
+            if self.release_source(commit, &version)? == source
+                && self.remote_tag(&format!("v{version}"))?.as_deref() == Some(commit)
+            {
+                self.check_no_later_release(&version, commit, &head)?;
+                // The release goes on with the local tag, which this checkout may not have fetched.
+                let tag = format!("v{version}");
+                if self.local_tag(&tag)?.is_none() {
+                    let spec = format!("refs/tags/{tag}:refs/tags/{tag}");
+                    self.git(&["fetch", "--no-tags", &self.remote, &spec])?;
+                }
+                return Ok(Some(commit.into()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn fast_forward(&self, commit: &str) -> Result {
+        Self::object_id(commit)?;
+        self.git(&["reset", "--quiet", "--keep", commit])?;
+        Ok(())
+    }
+
     fn edited_files(&self) -> Result<Vec<String>> {
         self.changed_paths()
     }
@@ -812,10 +916,22 @@ impl ReleaseRepository for Git {
         if self.git(&["rev-parse", "HEAD^{tree}"])? != tree {
             let head = self.git(&["rev-parse", "HEAD"])?;
             let remote = self.remote_head()?;
-            if self.remote_contains(&head, &remote)?
-                && self.git(&["rev-parse", &format!("{remote}^{{tree}}")])? == tree
-            {
-                self.git(&["update-ref", "HEAD", &remote, &head])?;
+            // The branch already has this commit when a rerun prepares it again, at its tip or below.
+            let pushed = if !self.remote_contains(&head, &remote)? {
+                None
+            } else if self.git(&["rev-parse", &format!("{remote}^{{tree}}")])? == tree {
+                Some(remote)
+            } else {
+                let range = format!("{head}..{remote}");
+                self.git(&["log", "--format=%H %T %P", &range])?
+                    .lines()
+                    .find_map(|line| {
+                        let (commit, rest) = line.split_once(' ')?;
+                        (rest == format!("{tree} {head}")).then(|| commit.to_owned())
+                    })
+            };
+            if let Some(pushed) = pushed {
+                self.git(&["update-ref", "HEAD", &pushed, &head])?;
             } else {
                 self.git(&["commit", "-m", message])?;
             }

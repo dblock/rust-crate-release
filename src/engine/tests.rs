@@ -1824,3 +1824,106 @@ fn a_rerun_from_the_release_commit_keeps_the_source_commit_time() -> Result {
     );
     Ok(())
 }
+
+struct LaterClock;
+
+impl crate::engine::ReleaseClock for LaterClock {
+    fn date(&self) -> Result<String> {
+        Ok("2099/01/01".into())
+    }
+}
+
+#[test]
+fn a_rerun_from_the_source_commit_reuses_the_release_commit() -> Result {
+    let mut fixture = Fixture::new()?;
+    let root = fixture.project.root().to_path_buf();
+    let source = fixture.git.inspect()?.head;
+    let released = fixture.engine.release(ReleaseRequest::default())?;
+    let commit = released.commit().unwrap().to_owned();
+    let head = fixture.git.remote_head()?;
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    // A rerun on a later day, as separate preparation and release steps.
+    fixture.engine.components.clock = Arc::new(LaterClock);
+    command::run(&root, "git", &["reset", "--hard", &source])?;
+    assert_eq!(fixture.git.check_push()?, "Verified push access to master");
+    let prepared = fixture.engine.prepare(ReleaseRequest::default())?;
+    assert_eq!(prepared.commit(), Some(commit.as_str()));
+    let again = fixture.engine.release(Fixture::request(&prepared))?;
+    assert_eq!(again.commit(), Some(commit.as_str()));
+    assert_eq!(fixture.git.remote_head()?, head);
+    assert_eq!(fs::read_to_string(root.join("CHANGELOG.md"))?, changelog);
+    assert_eq!(fixture.publisher.publication_count(), 1);
+    assert_eq!(fixture.host.publication_count(), 1);
+
+    // The release commit of another version is not a rerun of this one.
+    command::run(&root, "git", &["reset", "--hard", &source])?;
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest {
+            version: Some(Version::parse("2.0.0")?),
+            ..ReleaseRequest::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("which does not release 2.0.0"), "{error}");
+    assert_eq!(fixture.git.inspect()?.head, source);
+    assert_eq!(fixture.git.remote_head()?, head);
+
+    // Work merged after the next development commit does not stop the rerun, also without the local tag.
+    command::run(&root, "git", &["reset", "--hard", &head])?;
+    let merged = push_change(&root, "merged.txt")?;
+    command::run(&root, "git", &["reset", "--hard", &source])?;
+    command::run(&root, "git", &["tag", "--delete", "v0.1.0"])?;
+    let again = fixture.engine.release(ReleaseRequest::default())?;
+    assert_eq!(again.commit(), Some(commit.as_str()));
+    assert_eq!(fixture.git.remote_head()?, merged);
+
+    // A later release on the branch does.
+    command::run(&root, "git", &["reset", "--hard", &merged])?;
+    let pending = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        pending.replace(
+            "- Your contribution here.",
+            "- Merged.\n- Your contribution here.",
+        ),
+    )?;
+    push_change(&root, "entry.txt")?;
+    fixture.engine.release(ReleaseRequest::default())?;
+    command::run(&root, "git", &["reset", "--hard", &source])?;
+    let error = fixture.git.check_push().unwrap_err().to_string();
+    assert!(error.contains("was released after v0.1.0"), "{error}");
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("was released after v0.1.0"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_branch_that_moved_without_a_release_of_the_source_stays_refused() -> Result {
+    let fixture = Fixture::new()?;
+    let root = fixture.project.root();
+    let source = fixture.git.inspect()?.head;
+    let moved = push_change(root, "moved.txt")?;
+    // A release made from a later commit is not a rerun of the source commit.
+    fixture.engine.release(ReleaseRequest::default())?;
+    command::run(root, "git", &["reset", "--hard", &source])?;
+    assert_eq!(fixture.git.released_from(&source)?, None);
+    assert!(fixture.git.released_from(&moved)?.is_some());
+    let error = fixture.git.check_push().unwrap_err().to_string();
+    assert!(error.contains("no pushed release tag"), "{error}");
+    let error = fixture
+        .engine
+        .prepare(ReleaseRequest::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("must match its remote"), "{error}");
+
+    // Without its pushed tag, a release commit shows nothing.
+    command::run(root, "git", &["push", "origin", ":refs/tags/v0.1.0"])?;
+    assert_eq!(fixture.git.released_from(&moved)?, None);
+    Ok(())
+}

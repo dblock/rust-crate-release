@@ -405,6 +405,8 @@ pub struct Captured {
     inputs: CapturedInputs,
     repository: RepositoryState,
     actual_version: Version,
+    /// The release commit of a rerun from its source commit, which the checkout moves to after analysis.
+    released: Option<String>,
     archive: Option<PathBuf>,
 }
 
@@ -1005,6 +1007,7 @@ impl Step<ReleaseRequest> for CaptureStep {
                 "source release manifest must be inside the Git root",
             ));
         }
+        let mut released = None;
         let inputs = if let Some(inputs) = request.captured {
             if components.release_notes.is_some() && inputs.release_notes.is_none() {
                 return Err(Error::invalid(
@@ -1039,11 +1042,15 @@ impl Step<ReleaseRequest> for CaptureStep {
                     ));
                 }
             } else if repository.head != repository.remote_head {
-                return Err(Error::invalid(
-                    "release checkout must match its remote before preparation",
-                ));
+                // A rerun from the source commit of a pushed release continues from its release commit.
+                released = components.repository.released_from(&repository.head)?;
+                if released.is_none() {
+                    return Err(Error::invalid(
+                        "release checkout must match its remote before preparation",
+                    ));
+                }
             }
-            CapturedInputs {
+            let inputs = CapturedInputs {
                 name: package.name,
                 manifest_version: package.version.clone(),
                 source_commit: repository.head.clone(),
@@ -1059,6 +1066,14 @@ impl Step<ReleaseRequest> for CaptureStep {
                 semantic: None,
                 release_notes: None,
                 channel_version: None,
+            };
+            // A rerun has the inputs of the run that it repeats, whose branch was at its source.
+            match released {
+                Some(_) => CapturedInputs {
+                    remote_source: inputs.source_commit.clone(),
+                    ..inputs
+                },
+                None => inputs,
             }
         };
         let archive = request.archive.filter(|path| !path.as_os_str().is_empty());
@@ -1066,6 +1081,7 @@ impl Step<ReleaseRequest> for CaptureStep {
             inputs,
             repository,
             actual_version: package.version,
+            released,
             archive,
         })
     }
@@ -1261,6 +1277,14 @@ impl Step<Captured> for AnalyzeStep {
                 .check_floating_tags(release.version(), &components.floating_tags)?;
         }
         let existing = components.repository.local_tag(release.tag())?;
+        if let Some(released) = &capture.released
+            && existing.as_ref() != Some(released)
+        {
+            return Err(Error::invalid(format!(
+                "the branch has release commit {released} of this source commit, which does not release {}; rerun with its version or release from the latest commit",
+                release.version()
+            )));
+        }
         if components
             .repository
             .remote_tag(release.tag())?
@@ -1314,6 +1338,12 @@ impl Step<Captured> for AnalyzeStep {
             existing.as_deref().unwrap_or(&capture.inputs.source_commit),
             release.version(),
         )?;
+        // Only now, so that a refused run leaves the checkout where it was.
+        if let Some(released) = &capture.released {
+            components.repository.fast_forward(released)?;
+            capture.repository = components.repository.inspect()?;
+            capture.actual_version = components.package.metadata()?.version;
+        }
         let data = RunData {
             source_date_epoch: components.repository.timestamp(&source)?,
             capture,
