@@ -207,7 +207,7 @@ pub struct ContainerConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContainerAuth {
-    /// The Actions run's `GITHUB_ACTOR` and `GITHUB_TOKEN`, for `ghcr.io`.
+    /// The Actions run's `GITHUB_ACTOR` and `GITHUB_TOKEN`, only for `ghcr.io`.
     #[default]
     GithubToken,
     /// The variables that `username-variable` and `token-variable` name.
@@ -237,6 +237,13 @@ impl ContainerConfig {
                 ))
             })?;
         }
+        // Any other registry would receive the GitHub token as its password.
+        if self.auth == ContainerAuth::GithubToken && !self.is_github_registry() {
+            return Err(Error::invalid(format!(
+                "container {name} can't send the GitHub token to {}, which isn't ghcr.io; set auth = \"variables\" with username-variable and token-variable.",
+                self.registry
+            )));
+        }
         let variables = (&self.username_variable, &self.token_variable);
         match (self.auth, variables) {
             (ContainerAuth::GithubToken, (None, None))
@@ -250,16 +257,30 @@ impl ContainerConfig {
         }
     }
 
-    /// The credentials from the environment, or none when the variables aren't set.
+    /// Whether the registry is GitHub's, with no port or other suffix.
+    fn is_github_registry(&self) -> bool {
+        self.registry.eq_ignore_ascii_case("ghcr.io")
+    }
+
+    /// The credentials from the environment, or none when the variables aren't set, or when
+    /// `auth = "github-token"` names a registry other than `ghcr.io`.
     #[must_use]
     pub fn credentials(&self) -> Option<crate::container::registry::Credentials> {
-        let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        self.credentials_from(|name| std::env::var(name).ok())
+    }
+
+    fn credentials_from(
+        &self,
+        value: impl Fn(&str) -> Option<String>,
+    ) -> Option<crate::container::registry::Credentials> {
+        let read = |name: &str| value(name).filter(|value| !value.is_empty());
         let (user, token) = match (self.auth, &self.username_variable, &self.token_variable) {
             (ContainerAuth::Variables, Some(user), Some(token)) => (read(user), read(token)),
-            _ => (
+            (ContainerAuth::GithubToken, ..) if self.is_github_registry() => (
                 read("GITHUB_ACTOR"),
                 read("GH_TOKEN").or_else(|| read("GITHUB_TOKEN")),
             ),
+            _ => return None,
         };
         Some(crate::container::registry::Credentials::new(user?, token?))
     }
@@ -2279,6 +2300,52 @@ mod tests {
             Some("RCR_TEST_CONTAINER_TOKEN_UNSET"),
         );
         assert!(half.credentials().is_none());
+    }
+
+    #[test]
+    fn the_github_token_goes_only_to_ghcr_io() -> Result {
+        let project = GitProject::cargo_library()?;
+        let head = "publication = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
+        let variables =
+            "auth = \"variables\"\nusername-variable = \"USER\"\ntoken-variable = \"TOKEN\"\n";
+        let load = |registry: &str, auth: &str| {
+            let source = format!(
+                "{head}[[container]]\nregistry = \"{registry}\"\nrepository = \"owner/image\"\nimages = [\"*.tar.gz\"]\n{auth}"
+            );
+            fs::write(project.root().join("rcr.toml"), source)?;
+            Configuration::load(project.root(), None)
+        };
+        let environment = |name: &str| Some(name.to_owned());
+        for registry in ["ghcr.io", "GHCR.io"] {
+            for auth in ["", "auth = \"github-token\"\n"] {
+                let container = load(registry, auth)?.container.remove(0);
+                assert!(container.credentials_from(environment).is_some());
+            }
+        }
+        for registry in [
+            "example.azurecr.io",
+            "docker.io",
+            "ghrc.io",
+            "ghcr.io.example.com",
+            "containers.ghcr.io",
+            "ghcr.io.",
+            "ghcr.io:443",
+            "ghcr.io:5000",
+        ] {
+            for auth in ["", "auth = \"github-token\"\n"] {
+                let error = load(registry, auth).expect_err(registry).to_string();
+                let expected = format!(
+                    "container {registry}/owner/image can't send the GitHub token to {registry}, which isn't ghcr.io; set auth = \"variables\" with username-variable and token-variable."
+                );
+                assert!(error.contains(&expected), "{error}");
+            }
+            let mut container = load(registry, variables)?.container.remove(0);
+            assert!(container.credentials_from(environment).is_some());
+            // A configuration built in code skips validation.
+            container.auth = ContainerAuth::GithubToken;
+            assert!(container.credentials_from(environment).is_none());
+        }
+        Ok(())
     }
 
     #[test]

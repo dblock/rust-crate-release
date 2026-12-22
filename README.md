@@ -102,7 +102,7 @@ Check the run's summary and your crate on crates.io. If a release fails, [check 
 
 For custom before/after release behavior, including editing files, see [Custom Hooks](docs/releases.md#custom-hooks). Use [CLI and Configuration](docs/cli.md) for local commands and overrides, or [Semantic Releases](docs/semantic.md) to choose versions from commit messages. To release patches from a maintenance branch, see [Patch Branches](docs/cli.md#patch-branches).
 
-For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). To publish container images to one or more registries with a release, see [Container Images](docs/cli.md#container-images). SDK users upgrading from an earlier version should read [Upgrading](UPGRADING.md).
+For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). To publish container images to one or more registries with a release, see [Container Images](docs/cli.md#container-images). If you upgrade from an earlier version, with an `rcr.toml` or with the SDK, read [Upgrading](UPGRADING.md).
 
 ## Configuration
 
