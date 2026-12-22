@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#67](https://github.com/dblock/rust-crate-release/pull/67): Start the next development version at the next minor or major version with `next-version = "minor"` or `"major"` in `rcr.toml` - [@dblock](https://github.com/dblock).
+
 ### Changed
 
 - [#69](https://github.com/dblock/rust-crate-release/pull/69): **Breaking:** Allow `auth = "github-token"`, the default of a `[[container]]` table, only for the `ghcr.io` registry, so that no other registry receives the GitHub token. Set `auth = "variables"` for any other registry, as [Upgrading](UPGRADING.md#050-to-060) shows - [@dblock](https://github.com/dblock).

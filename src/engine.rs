@@ -56,10 +56,14 @@ pub trait DevelopmentVersionPolicy: Send + Sync {
     fn next(&self, release: &Release) -> Result<Option<Version>>;
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum NextVersion {
     #[default]
     Patch,
+    /// The next minor version, `1.3.0` after `1.2.4`.
+    Minor,
+    /// The next major version, `2.0.0` after `1.2.4`.
+    Major,
     Disabled,
     Exact(Version),
 }
@@ -78,6 +82,24 @@ impl DevelopmentVersionPolicy for NextVersion {
                     .patch
                     .checked_add(1)
                     .ok_or_else(|| Error::invalid("next version overflows SemVer"))?,
+            ),
+            Self::Minor => Version::new(
+                release.version().major,
+                release
+                    .version()
+                    .minor
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("next version overflows SemVer"))?,
+                0,
+            ),
+            Self::Major => Version::new(
+                release
+                    .version()
+                    .major
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("next version overflows SemVer"))?,
+                0,
+                0,
             ),
         };
         if next <= *release.version() || !next.build.is_empty() {
