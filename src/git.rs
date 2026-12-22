@@ -112,7 +112,24 @@ pub trait ReleaseRepository: Send + Sync {
         let _ = version;
         Ok(commit.to_owned())
     }
+    /// The paths that differ from HEAD and the untracked paths, which a failed release restores.
+    ///
+    /// The default lists none, so that nothing is restored.
+    fn edited_files(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Puts the files of `paths` that HEAD has back as HEAD has them, and unstages the others, which stay.
+    /// Returns the changes that remain in the checkout.
+    ///
+    /// The default restores nothing.
+    fn restore_files(&self, paths: &[String]) -> Result<Vec<String>> {
+        let _ = paths;
+        Ok(Vec::new())
+    }
     /// Fails when a release tagged on the history of the checked-out branch is higher than `version`.
+    ///
+    /// `base` is the manifest version of a channel build. Such a build is compared with stable releases only,
+    /// on the history of the remote branch, and its own base is left to the channel checks.
     fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result;
     fn local_tag(&self, tag: &str) -> Result<Option<String>>;
     fn remote_tag(&self, tag: &str) -> Result<Option<String>>;
@@ -499,7 +516,8 @@ impl Git {
     fn changed_paths(&self) -> Result<Vec<String>> {
         let mut paths = BTreeSet::new();
         for args in [
-            vec!["diff", "--name-only", "-z", "HEAD", "--"],
+            // Both paths of a rename.
+            vec!["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
             vec!["ls-files", "--others", "--exclude-standard", "-z"],
         ] {
             let output = command::run(&self.root, "git", &args)?;
@@ -652,10 +670,52 @@ impl ReleaseRepository for Git {
         })
     }
 
+    fn edited_files(&self) -> Result<Vec<String>> {
+        self.changed_paths()
+    }
+
+    fn restore_files(&self, paths: &[String]) -> Result<Vec<String>> {
+        // In batches, since a command line has a length limit on Windows.
+        for batch in paths.chunks(50) {
+            let run = |before: &[&str]| {
+                let mut args = vec!["--literal-pathspecs"];
+                args.extend_from_slice(before);
+                args.push("--");
+                args.extend(batch.iter().map(String::as_str));
+                self.git(&args)
+            };
+            run(&["reset", "--quiet", "HEAD"])?;
+            let tracked = run(&["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
+            let tracked: Vec<_> = tracked
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .collect();
+            if !tracked.is_empty() {
+                let mut args = vec!["--literal-pathspecs", "checkout", "--quiet", "HEAD", "--"];
+                args.extend(tracked);
+                self.git(&args)?;
+            }
+        }
+        let output = command::run(
+            &self.root,
+            "git",
+            &["status", "--porcelain=v1", "--untracked-files=all"],
+        )?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result {
+        let channel = base.is_some();
         let release = |tag: &str| {
             let found = Version::parse(tag.strip_prefix('v')?).ok()?;
-            (found.build.is_empty() && found > *version && Some(&found) != base).then_some(found)
+            (found.build.is_empty()
+                && found > *version
+                && Some(&found) != base
+                && (!channel || found.pre.is_empty()))
+            .then_some(found)
         };
         // Tags on the remote and tags that only this checkout has.
         let mut higher = Vec::new();
@@ -678,13 +738,22 @@ impl ReleaseRepository for Git {
             return Err(Error::invalid("release requires full Git history"));
         }
         higher.sort();
-        let head = self.git(&["rev-parse", "HEAD"])?;
+        // A channel build may be of an older commit, so it is compared with everything released on the
+        // branch since, which the checkout may not have yet.
+        let history = if channel {
+            self.remote_head()?
+        } else {
+            self.git(&["rev-parse", "HEAD"])?
+        };
+        if channel {
+            self.git(&["fetch", "--no-tags", &self.remote, &history])?;
+        }
         for (found, commit) in higher.into_iter().rev() {
             // A commit that a full clone does not have is not in the history of its branch.
             let present = self
                 .git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
                 .is_ok();
-            if present && self.is_ancestor(&commit, &head)? {
+            if present && self.is_ancestor(&commit, &history)? {
                 return Err(Error::invalid(format!(
                     "version {version} is not higher than v{found}, which is already released on this branch"
                 )));

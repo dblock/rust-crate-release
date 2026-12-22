@@ -86,7 +86,7 @@ rcr prepare --save-inputs .git/rcr/source-inputs.json
 rcr release --inputs .git/rcr/source-inputs.json
 ```
 
-The inputs file records the source commit, date, version, any explicit override, semantic decisions and generated notes, never credentials or progress. Keep it under Git metadata or outside the checkout. rcr rejects a file with other contents or a symbolic link, and `release` rechecks the source, tags and outputs against it. A conflicting `--release-version` fails. A failed check leaves your edits for you to repair. Actions does this for you, and its files cannot be reused by a new run or attempt.
+The inputs file records the source commit, date, version, any explicit override, semantic decisions and generated notes, never credentials or progress. Keep it under Git metadata or outside the checkout. rcr rejects a file with other contents or a symbolic link, and `release` rechecks the source, tags and outputs against it. A conflicting `--release-version` fails. A failure before the release commit [restores the release files](recovery.md). Actions does this for you, and its files cannot be reused by a new run or attempt.
 
 Artifacts and diagnostics are in Git's private metadata directory. `git rev-parse --git-path rcr` prints it, also in linked worktrees.
 
@@ -161,7 +161,7 @@ No changelog is required. With `automatic`, rcr detects Keep a Changelog or Intr
 
 `next-version` accepts `patch`, `minor`, `major`, `disabled` or an exact higher version without build metadata. `minor` and `major` reset the lower parts, so after `1.2.4` or `1.2.0-rc.1` development starts at `1.3.0` or `2.0.0`. A numeric release cannot be lower than the manifest version.
 
-A new version must also be higher than every release tagged on the history of the checked-out branch, including prereleases, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a rerun of a release is allowed. The order also applies to channel builds, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is refused. This needs full Git history.
+A new version must also be higher than every release tagged on the history of the checked-out branch, including prereleases, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a rerun of a release is allowed. A channel build is compared with stable releases only, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is allowed. It is compared with the releases on the history of the remote branch, also those made after the commit it builds. This needs full Git history.
 
 ### Prerelease Versions
 

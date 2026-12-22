@@ -229,6 +229,6 @@ The build keeps `<name>-<version>.crate`, `<name>-<version>.bundle`, `release.js
 
 To finish a partial release, run it again with the same captured inputs and archive. rcr completes what is missing. It does not publish twice, move tags or rewrite the remote. See [Recovery](recovery.md).
 
-If the registry does not show the version in time, the result is `Verification::NotVisible`, and hosting and the next version still happen. Other registry errors fail the release. If validation fails, your edits stay in place. Fix and commit them, then repeat with the same captured inputs.
+If the registry does not show the version in time, the result is `Verification::NotVisible`, and hosting and the next version still happen. Other registry errors fail the release. If validation fails, `release` and `prepare` [restore the release files](recovery.md). Fix the problem and repeat with the same captured inputs, or capture again if you commit a fix.
 
 To verify without publishing, use `ReleaseVerifier::verify(release, archive, publisher)`. It does not need the current manifest or `HEAD`.

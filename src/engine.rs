@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub trait ReleaseClock: Send + Sync {
@@ -689,8 +689,15 @@ impl ReleaseWorkflow {
     }
 
     fn options(&self) -> RunOptions {
-        let mut observers: Vec<Arc<dyn WorkflowObserver>> =
-            vec![Arc::new(Diagnostics(self.components.clone()))];
+        // Restoring comes before the observers that report the failure.
+        let mut observers: Vec<Arc<dyn WorkflowObserver>> = vec![
+            Arc::new(Diagnostics(self.components.clone())),
+            Arc::new(RestoreEdits {
+                repository: self.components.repository.clone(),
+                edits: Mutex::default(),
+                head: Mutex::default(),
+            }),
+        ];
         observers.extend(self.observers.iter().cloned());
         RunOptions {
             metadata: self.components.execution.metadata(),
@@ -736,6 +743,75 @@ fn write_atomic(directory: &Path, name: &str, bytes: &[u8]) -> Result {
         .persist(destination)
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+/// What a failure before the release commit puts back.
+#[derive(Default)]
+enum Edits {
+    /// Nothing: the release has not edited files yet, or has committed them.
+    #[default]
+    None,
+    /// Preparation started on a clean checkout, so every change is one of its edits.
+    Preparing,
+    /// The files that preparation edited.
+    Prepared(Vec<String>),
+}
+
+/// Restores the files of a release that fails before its commit, leaving new files and other changes.
+struct RestoreEdits {
+    repository: Arc<dyn ReleaseRepository>,
+    edits: Mutex<Edits>,
+    /// The commit that preparation started from.
+    head: Mutex<String>,
+}
+
+impl RestoreEdits {
+    fn restore(&self) -> Result {
+        let paths = match std::mem::take(&mut *self.edits.lock().unwrap()) {
+            Edits::None => return Ok(()),
+            Edits::Preparing => self.repository.edited_files()?,
+            Edits::Prepared(paths) => paths,
+        };
+        // A step can fail after the release commit exists, which keeps the files.
+        if paths.is_empty() || self.repository.inspect()?.head != *self.head.lock().unwrap() {
+            return Ok(());
+        }
+        let left = self.repository.restore_files(&paths)?;
+        eprintln!("rcr: restored the release files");
+        if !left.is_empty() {
+            eprintln!(
+                "rcr: left these other changes in the checkout:\n{}",
+                left.join("\n")
+            );
+        }
+        Ok(())
+    }
+}
+
+impl WorkflowObserver for RestoreEdits {
+    fn before(&self, execution: &ExecutionContext) -> Result {
+        if phase(execution) == Phase::Prepare && self.repository.assert_clean().is_ok() {
+            *self.head.lock().unwrap() = self.repository.inspect()?.head;
+            *self.edits.lock().unwrap() = Edits::Preparing;
+        }
+        Ok(())
+    }
+
+    fn after(&self, execution: &ExecutionContext) -> Result {
+        match phase(execution) {
+            Phase::Prepare => {
+                let paths = self.repository.edited_files()?;
+                *self.edits.lock().unwrap() = Edits::Prepared(paths);
+            }
+            Phase::Commit => *self.edits.lock().unwrap() = Edits::None,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn on_failure(&self, _: &ExecutionContext, _: &Error) -> Result {
+        self.restore()
+    }
 }
 
 struct Diagnostics(ReleaseComponents);
