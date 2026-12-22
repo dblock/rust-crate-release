@@ -1,18 +1,18 @@
 # Contributing
 
-Read [Design](DESIGN.md) and [Agent Instructions](AGENTS.md) before making changes.
+Read [Design](DESIGN.md) and [Agent Instructions](AGENTS.md) before you make changes.
 
 ## Setup and Validation
 
-Install [rustup](https://rustup.rs), Git, curl, and tar on your PATH. The toolchain file selects Rust 1.99.1 with rustfmt, Clippy, and LLVM tools; the crate requires Rust 1.99.1 or later. Install the pinned validation tools using the same Rust setup command as CI and release publishing:
+Install [rustup](https://rustup.rs), Git, curl and tar. The toolchain file selects Rust 1.99.1 with rustfmt, Clippy and LLVM tools. Then install the pinned tools that CI and publishing use:
 
 ```sh
 cargo xtask setup
 ```
 
-Setup keeps matching tool versions and downloads actionlint into Cargo's bin directory, which must be on PATH. On Linux x86_64 (including the release runner), rumdl and typos use pinned upstream binaries with SHA-256 verification instead of compiling their dependencies; other platforms install them with Cargo. Tool versions, checksums, and installation commands live in `xtask/src/setup.rs`. For coverage, also install `cargo-llvm-cov` with `cargo install --locked cargo-llvm-cov --version 0.9.1`.
+Setup keeps matching tool versions and puts actionlint in Cargo's bin directory, which must be on `PATH`. On Linux x86_64, rumdl and typos come from pinned binaries with SHA-256 checks. Versions and checksums are in `xtask/src/setup.rs`.
 
-Before every push, run tests and lint from the repository root. Also run package validation for packaging or public-entry changes:
+Before every push, run tests and lint from the repository root. Run the package check too, before you commit a change to packaging or public entry points:
 
 ```sh
 cargo test --locked --workspace
@@ -20,50 +20,85 @@ cargo xtask lint
 cargo xtask package
 ```
 
-Checks must pass for the exact revision, including PR updates; run package validation before committing affected changes. Reuse results until tested content/configuration changes. Use focused tests while debugging, for example `cargo test --locked -p xtask docs::tests`.
+Checks must pass for the exact revision you push. Reuse results until the content or configuration changes. While debugging, run focused tests, such as `cargo test --locked -p xtask docs::tests`.
 
-The repository's Cargo configuration sets `build.warnings = "deny"`, so compiler and Cargo lint warnings fail local and CI commands instead of passing silently. This is a contributor-build policy, not a lint policy imposed on consumers of the published crate. Lint validation enables all workspace features and targets, including the opt-in benchmark target.
+Compiler and Cargo warnings fail builds (`build.warnings = "deny"`). This applies to contributors, not to users of the crate. Lint covers all workspace features and targets, including benchmarks.
 
-The Package command uses `cargo package --locked --allow-dirty` so contributors can validate before committing; this does not authorize releasing a dirty tree. It inspects the archive allowlist, compiles its verified source, runs an isolated Rust consumer, installs the extracted archive's rcr executable, and runs the same real-process fixtures as source tests. Package phases and individual CLI scenarios report elapsed times, with at most four scenarios running concurrently per fixture-suite invocation. Each scenario retains its own temporary projects, remotes, and publication destinations; errors and assertion panics fail the suite after all scenarios finish. Extracted consumers and installed binaries remain temporary; their Cargo builds share `target/archive-consumer/` to reuse compiled dependencies across release/development validation without skipping source compilation or fixture checks. The tool package itself is evicted from that cache before validation because normalized archive timestamps can otherwise reuse an older executable. Temporary consumers are deleted automatically; `.crate` files remain under ignored `target/package/`. No command above publishes or authenticates.
+`cargo xtask package` builds `target/package/rust-crate-release-<version>.crate` with `cargo package --locked --allow-dirty`, so you can check before committing. It does not authorize releasing a dirty tree, and nothing is published or signed in. It checks the file allowlist, compiles the archive, runs a separate library consumer, installs `rcr` from it and runs the same CLI fixtures as the source tests. Up to four scenarios run at once, each with its own projects, remotes and destinations. Builds share `target/archive-consumer/`, from which the package itself is removed first so that an old executable is not reused.
 
 ## Tests
 
-Maintenance tests live alongside code in `xtask/src/`; they cover Markdown paragraph/title policies and YAML-aware workflow display names, including invalid cases, expressions, and unrelated machine fields. Library unit tests live beside their modules in `src/` and rustdoc examples exercise public composition. Do not add trivial API tests or fake release commands to inflate coverage.
+- Unit tests live beside their modules in `src/`. Rustdoc examples exercise public composition.
+- Maintenance tests live in `xtask/src/`, including the Markdown and YAML title policies.
+- Implementation tests belong in `tests/`. They run the real release engine against isolated Git remotes and a simulated registry, shared by the source and installed executables. Cover lifecycle order, edit boundaries, exact uploaded bytes, failed pushes, delayed visibility and recovery after partial success.
+- Optional artifact overrides must behave the same when set, absent or empty.
+- No live publication, credential exchange or registry changes. Don't add trivial tests or fake release commands for coverage.
 
-Implementation tests belong in `tests/` and must exercise the real release engine against isolated Git remotes and a local simulated registry. Share source/installed executable fixtures. Cover lifecycle order, trusted edit boundaries, exact uploaded bytes, failed pushes, delayed visibility, and recovery after partial success. Optional artifact overrides must behave consistently when set, absent, or empty. No live publication, credential exchange, or registry mutation in tests.
+For coverage, install and run:
 
-For local coverage, run `cargo llvm-cov --locked --workspace --lcov --output-path target/lcov.info`. Aim near 100% of project-owned runtime line/branch coverage where supported, including subprocess errors and meaningful edge cases; report gaps rather than hiding them with exclusions or trivial assertions. The Test workflow measures runtime and maintenance code together and submits LCOV to Coveralls. Tests use isolated adapters, not live publication or credential exchange; see [GitHub Actions](docs/actions.md#validation-limits) for service-validation limits.
+```sh
+cargo install --locked cargo-llvm-cov --version 0.9.1
+cargo llvm-cov --locked --workspace --lcov --output-path target/lcov.info
+```
 
-The README coverage badge links to the [master coverage report](https://coveralls.io/github/dblock/rust-crate-release?branch=master); the Coverage job also retains `lcov.info` in its `coverage` artifact. If Coveralls reports that the repository is unclaimed, a repository administrator must sign in with GitHub and select **Claim** in the repository's Coveralls settings to enable commit statuses. Report uploads and the badge work before claiming.
+The Test workflow sends the report to [Coveralls](https://coveralls.io/github/dblock/rust-crate-release?branch=master) and keeps `lcov.info` in its `coverage` artifact. If Coveralls says the repository is unclaimed, an administrator can claim it in its Coveralls settings to enable commit statuses. See [what real releases still have to verify](docs/actions.md#validation-limits).
+
+### Test-Only CLI Options
+
+The CLI fixtures use hidden options that never read production credentials and are not production configuration:
+
+- `--test-registry DIRECTORY` publishes to a directory. It turns off GitHub hosting and configured publish commands, except an explicit `RCR_PUBLISH_COMMAND`. Verification needs the directory to exist.
+- `--test-host DIRECTORY` hosts releases in a directory. GitHub-only fixtures need it without a registry.
+- `--test-artifact-api URL` needs the test registry, or GitHub-only mode with the test host.
+- `--test-github-api URL` is required for simulated GitHub release notes, with `github-repository` configured.
+
+The URL options accept only a loopback IP address and use a fixed dummy token.
 
 ## Benchmarks
 
-Run `cargo xtask bench-tests` for separate library, CLI, release-runner, maintenance, and doctest wall times. It precompiles tests, then runs each suite once in sequence with its normal internal parallelism, saving seconds to `target/benchmarks/test-suites.json`. Timings include Cargo startup and, for doctests, rustdoc compilation; they are observations rather than statistical performance assertions. Run on an otherwise idle machine and repeat to assess variance.
+`cargo xtask bench-tests` times each test suite once and writes `target/benchmarks/test-suites.json`. The times include Cargo startup and, for doctests, compilation. Run it on an idle machine, more than once.
 
-Run `cargo bench --locked -p xtask --features benchmarks --bin operations` for optimized Criterion benchmarks of Markdown parsing, changelog release/next transformations, default and glob-rule semantic analysis, archive opening/verification, and local publication reconciliation. The `benchmarks` feature enables Criterion and its binary benchmark harness; ordinary maintenance commands and workspace tests do not compile them. Documents and commit histories use 10, 100, and 1,000 entries. The archive fixture has a deterministic 256 KiB payload; fixture generation, Cargo packaging, and initial publication are outside the measured loops. Archive and reconciliation operations include filesystem I/O, temporary extraction, and offline `cargo metadata` subprocesses, not just hashing; archive throughput counts compressed bytes. No benchmark contacts a production registry or host.
+Criterion benchmarks cover Markdown parsing, changelog changes, semantic analysis, archive checks and local publication:
 
-Criterion uses 20 samples, a one-second warmup, and a two-second target measurement window per case, extending that window when needed for slow operations. Save a baseline with `cargo bench --locked -p xtask --features benchmarks --bin operations -- --save-baseline before`, then compare a later revision with `-- --baseline before` on the same machine and toolchain. Results live under Cargo's target directory in `criterion/`. Benchmarks belong to the private maintenance package, do not ship in the crate, and are not release-validation gates; compare them separately from debug-profile test timings.
+```sh
+cargo bench --locked -p xtask --features benchmarks --bin operations
+```
+
+Compare revisions on one machine with `-- --save-baseline before` and then `-- --baseline before`. Results are in `target/criterion/`. Benchmarks use 10, 100 and 1,000 entries and a 256 KiB archive, take 20 samples, and never contact a real registry or host. They don't ship in the crate and don't gate releases.
 
 ## Documentation and Tooling
 
-Keep Markdown paragraphs on one source line. Human-readable Markdown headings and YAML workflow/job/step display names use title case; preserve proper names, acronyms, identifiers, and expressions. `cargo xtask lint` enforces these policies with a Markdown parser and a YAML-aware checker, alongside Markdown structure, spelling, Rust, and Actions checks. Review narrow vocabulary exceptions in `.typos.toml`; do not suppress entire documentation trees.
+- Keep Markdown paragraphs on one line. Use title case for headings and YAML workflow, job and step names. `cargo xtask lint` checks both, plus Markdown, spelling, Rust and Actions.
+- Keep vocabulary exceptions in `.typos.toml` narrow.
+- Keep [Design](DESIGN.md) current. It holds only what differs from or adds to the [common design](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md).
+- Breaking changes to released behavior, also in `0.x`, need `UPGRADING.md` with the source and target versions, before and after examples, the steps and the PR, linked from README.
+- Keep the editable SVG and PNG artwork in `assets/`, MIT licensed, at 160 pixels at the top of README, and in the package. See [Artwork](DESIGN.md#artwork).
+- Keep separate Test, Lint and Package workflows and Coveralls. Matrices use explicit `matrix.entry` objects, without `include`, `exclude` or generated combinations.
+- Validation workflows cancel superseded runs. Release workflows never cancel.
+- A matrix toolchain applies to the whole test job, including caches and child Cargo commands. Install rustfmt and Clippy explicitly, because tests run real release validation and a toolchain override skips `rust-toolchain.toml` components.
+- Use current stable dependency and tool versions, keeping the Rust 1.99.1 floor.
 
-Use separate Test, Lint, and Package workflows and retain Coveralls coverage. Matrices use explicit compact `matrix.entry` objects, never `include`/`exclude` or Cartesian axes. Verify current stable versions when selecting/updating dependencies or tools while preserving the supported Rust floor. Keep [Design](DESIGN.md) current rather than retaining obsolete decisions.
+## Changelog
 
-Validation workflows cancel superseded runs for the same workflow/ref; release workflows must remain non-canceling. Matrix toolchain selection applies to the whole test job, including dependency-cache metadata and child Cargo commands, not only its final test step. Install rustfmt and Clippy explicitly: test, coverage, and package fixtures invoke real release validation, and an explicit toolchain override does not install components from `rust-toolchain.toml`.
+Add an entry for each feature, improvement and fix, not for typos. Append it under `## [Unreleased]` in `### Added`, `### Changed` or `### Fixed`, oldest first:
 
-## Pull Requests
+```markdown
+- [#123](https://github.com/dblock/rust-crate-release/pull/123): Description - [@author](https://github.com/author).
+```
 
-For artwork changes, preserve the editable SVG and PNG, licensing, README-first placement, and packaged assets. Follow [Artwork](DESIGN.md#artwork) and inspect full-size and README-scale renders.
+Predict the PR number before you open it, then check it. Release sections are newest first, without a placeholder.
 
-Inspect status, branches, and worktrees first. Work on `<username>/<topic>` branches from `master`, for example `dblock/implementation`; use a separate worktree only for parallel tasks, never to avoid preserving unrelated changes. Prefer one coherent commit per PR; squash task-owned iterations before pushing. Merge with a rebase merge, never a squash or merge commit. No direct development commits/pushes or force-pushes to `master`.
+## Pull Requests and Git
 
-Task-owned topic commits may be amended without asking again. Before rewriting, verify ownership, record the remote tip, reconcile remote changes, and run final local tests/lint. Push only with `--force-with-lease=<branch>:<recorded-sha>`; never rewrite someone else's work or force-push `master`. Include the co-author trailer that your tool specifies in AI-assisted commits, and disclose AI authorship on behalf of @dblock in AI-authored PRs/comments.
+- Branch from `master` as `<username>/<topic>`. Check status, branches and worktrees first, and keep unrelated changes. Use a worktree only for parallel work.
+- Keep one coherent commit per PR.
+- Close issues with closing references in the PR.
+- You may amend your own topic branch. First check that it is yours, record the remote tip, reconcile remote changes and run tests and lint. Push with `--force-with-lease=<branch>:<recorded-sha>`.
+- Never rewrite someone else's work, commit or push directly to `master`, or force-push it.
+- Merge with a rebase merge, never a squash or merge commit.
+- In AI-assisted commits, add the co-author trailer your tool specifies. In AI-written PRs and comments, say so and that it is on behalf of @dblock.
+- After a merge, fetch with pruning, confirm the merge on GitHub, update `master` and remove your clean worktrees and merged branches. Use `git branch -D` only after you confirm the rebase merge and that no work or dependent PR is lost. Never remove dirty worktrees, active PR branches or `master`.
 
-Update affected documentation and add changelog entries for features, improvements, and fixes, not minor typos or the initial scaffold. This repository uses Keep a Changelog: append entries under `## [Unreleased]` in the appropriate `### Added`, `### Changed`, or `### Fixed` category, oldest first within each category. Release sections remain newest first; no contribution placeholder is required. Use `- [#123](https://github.com/dblock/rust-crate-release/pull/123): Description - [@author](https://github.com/author).` Predict the next issue/PR number before opening, then verify/correct it. Use closing issue references in PRs rather than manually closing issues.
+## Authorization
 
-Before bumping versions, check whether the current version is actually published; ask if status is unknown. Unreleased `0.1.0` stays `0.1.0`. See the exact version policy in [Agent Instructions](AGENTS.md). Breaking changes to released behavior, including `0.x`, need migration examples in `UPGRADING.md`, linked from README, identifying source/target versions and the introducing PR.
-
-After a PR merges, fetch with pruning and verify GitHub's merged state, clean checkouts, and any dependent stacked PRs. Switch to `master`, fast-forward, remove only clean task-owned parallel worktrees, then delete merged local topic branches. Use `git branch -D` only after verifying rebase merge and that no unmerged/dependent work will be lost; never remove dirty worktrees, active PR branches, or `master`. Report blocked cleanup rather than discarding work.
-
-Do not merge, publish, create tags/releases, set up credentials/trusted publishing, or change release protections without explicit authorization. Check current repository protections before a separately authorized release; [Releasing](RELEASING.md) explains the required ordinary pushes but does not grant authorization.
+Don't merge, publish, create tags or releases, set up credentials or trusted publishing, or change protections without explicit authorization. Check the repository's protections before an authorized release. [Releasing](RELEASING.md) explains the procedure but does not authorize it.

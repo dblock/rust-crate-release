@@ -2,7 +2,7 @@
 
 ## Compose Steps
 
-Implement `Step<Input>` with an associated output type, then compose it with `Workflow::start().then(...)`. Construction rejects empty or duplicate identifiers; Rust rejects incompatible adjacent types. Workflows are immutable and can be reused; every run gets fresh execution history.
+Implement `Step<Input>` and compose steps with `Workflow::start().then(...)`:
 
 ```rust
 use rust_crate_release::{execution::ExecutionContext, Result, Step, Workflow};
@@ -28,22 +28,16 @@ fn main() -> Result {
 }
 ```
 
-The runner is sequential and does not retry steps. Type compatibility does not prove that custom code preserves release safety; replacing providers or omitting guards transfers responsibility to the caller.
+Step IDs must be unique and not empty. Types that do not fit do not compile. Steps run in order and are never retried. A workflow can run again, with a fresh history. If you replace providers or leave out checks, release safety is up to you.
 
 ## Observe Execution
 
-Pass `RunOptions` with `Arc<dyn WorkflowObserver>` values to `run_with`. Before/after observers receive immutable snapshots with the current step, prior observed history, workflow identifiers, and explicit run metadata. A missing step is unknown, not automatically skipped. `StepRecord` separates operation outcome from conclusion: an after-observer failure can fail a conclusion after a successful operation.
-
-Failure observers are all attempted, even if one fails. Their diagnostic failures are written to stderr without replacing the original operation error. An observer failure stops downstream steps; it never retries a side effect. Snapshots contain no environment dump, credentials, callbacks, or live platform clients.
+Pass `WorkflowObserver` values in `RunOptions` to `run_with`. They get read-only snapshots before and after each step. A missing step is unknown, not skipped. All failure observers run, and their errors do not replace the original one. An observer error stops later steps.
 
 ## Register Typed Hooks
 
-`LifecycleHook<Input, Output>` receives a borrowed input before the operation and a borrowed output afterward, plus execution metadata. Add hook instances with `LifecycleHooks::default().with(hook)`, then `wrap(step)` before composing. Registries are immutable; extending one does not change an earlier registry. Before and after hooks run in registration order, not reverse stack order.
-
-Hook errors stop execution and retain the original error as their source, adding the stage identifier, before/after timing, hook identifier, and registration index. Hooks are trusted Rust code, not a sandbox: borrowed inputs prevent ordinary field mutation but cannot prevent arbitrary filesystem access. Built-in release steps enforce file/index edit boundaries independently of these generic adapters.
+Add hooks with `LifecycleHooks::default().with(hook)`, then `wrap(step)` before composing. Before and after hooks run in the order you added them. A hook error stops the run and names the step, the hook and whether it ran before or after. Hooks are trusted code. See [Custom Hooks](releases.md#custom-hooks) for release hooks.
 
 ## Select an Execution Provider
 
-`LocalExecutionProvider` reports local metadata and summaries to stderr. `GitHubExecutionProvider` captures an explicit allowlist of Actions fields and appends summaries to the configured step-summary file. It requires `workflow_dispatch` on the configured default branch when validated. `execution_provider(default_branch)` detects GitHub only when `GITHUB_ACTIONS=true`; callers can instead supply a provider explicitly.
-
-Execution providers are independent of registry and hosted-release providers. A GitHub execution snapshot does not select or authenticate a registry, and constructing an execution provider does not publish anything.
+`LocalExecutionProvider` writes to stderr. `GitHubExecutionProvider` also writes the step summary, and accepts only a `workflow_dispatch` on the default branch unless a `workflow_run` is explicitly allowed. `execution_provider(default_branch)` picks GitHub when `GITHUB_ACTIONS=true`. Neither selects a registry, signs in or publishes.
