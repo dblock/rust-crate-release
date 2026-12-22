@@ -1,5 +1,32 @@
 # Upgrading
 
+## 0.5.0 to 0.6.0
+
+[#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[container]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerConfig::credentials` for `github-token` with another registry.
+
+Before:
+
+```toml
+[[container]]
+registry = "example.azurecr.io"
+repository = "image"
+images = ["*.tar.gz"]
+```
+
+After:
+
+```toml
+[[container]]
+registry = "example.azurecr.io"
+repository = "image"
+images = ["*.tar.gz"]
+auth = "variables"
+username-variable = "ACR_USERNAME"
+token-variable = "ACR_TOKEN"
+```
+
+Store that registry's login in secrets and set the two variables in the release job's `env`. See [Container Images](docs/cli.md#container-images).
+
 ## 0.3.0 to 0.4.0
 
 [#62](https://github.com/dblock/rust-crate-release/pull/62) adds `keep` to channels. `ReleaseHost` has the new `prerelease_tags` and `remove_prerelease` methods. Their defaults fail, so custom hosts work as before and only need them for `keep`. `ChannelConfig` has a `keep` field; struct literals add `keep: None`.
