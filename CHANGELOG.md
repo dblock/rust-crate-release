@@ -12,6 +12,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - [#69](https://github.com/dblock/rust-crate-release/pull/69): **Breaking:** Allow `auth = "github-token"`, the default of a `[[container]]` table, only for the `ghcr.io` registry, so that no other registry receives the GitHub token. Set `auth = "variables"` for any other registry, as [Upgrading](UPGRADING.md#050-to-060) shows - [@dblock](https://github.com/dblock).
+- [#71](https://github.com/dblock/rust-crate-release/pull/71): Give the README the same layout as the other Releases as Code libraries and link to them, and point agents to the conventions they share - [@dblock](https://github.com/dblock).
 
 ## [0.5.0] - 2026-12-21
 
