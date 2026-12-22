@@ -1,10 +1,6 @@
-# Semantic Release Analysis
+# Semantic Releases
 
-## Use Commit Messages to Choose Versions
-
-This is optional. The standard workflow publishes the version in `Cargo.toml`; semantic mode chooses it from [Conventional Commits](https://www.conventionalcommits.org/) and generates release notes.
-
-Add to `rcr.toml`, then use the same release workflow:
+Semantic releases choose the version from [Conventional Commits](https://www.conventionalcommits.org/) and write release notes. Without this setting, rcr releases the version in `Cargo.toml`. Add to `rcr.toml`:
 
 ```toml
 workflow = "semantic"
@@ -12,35 +8,30 @@ workflow = "semantic"
 
 | Commit | Version Change |
 | --- | --- |
-| `fix: correct widget serialization` | Patch |
-| `feat: add widget export` | Minor |
-| `feat!: change the widget format` | Major, including from `0.x` |
-| Only documentation or other unrecognized changes | No eligible release; the workflow stops before editing files. |
+| `fix: correct widget serialization` | Patch. |
+| `feat: add widget export` | Minor. |
+| `feat!: change the widget format` | Major, including from `0.x`. |
+| Only documentation or other unrecognized changes | No release. rcr stops before editing files. |
 
-rcr compares commits with the highest reachable stable `vX.Y.Z` tag. With no previous release tag, the first eligible version is `1.0.0`, regardless of the manifest version. Record the previous published version with its correct Git tag before adopting semantic mode for an existing crate.
+- rcr reads the commits since the highest stable `vX.Y.Z` tag.
+- **Without such a tag, the first version is `1.0.0`**, whatever the manifest says. For a published crate, tag the previous version first.
+- Releases run only from the default branch. [`branches`](cli.md#patch-branches) is rejected.
+- There is no next development version. Set `next-version` to `patch`, `minor` or `major` to have one.
+- You can give a stable version yourself. It must be higher than the previous release.
+- Notes go in the changelog. Set `changelog-format = "disabled"` to leave the file alone; see [Changelogs](changelogs.md).
 
-Semantic releases run only from the default branch. The [`branches`](cli.md#patch-branches) setting is rejected in semantic mode.
+## Commit Rules
 
-Semantic mode creates notes automatically and does not prepare a next development version by default. You can still set `next-version` to `patch`, `minor` or `major`, or use an explicit stable version override. The reference below explains customization and validation.
+`fix`, `perf` and reverts are patches, `feat` is minor, and `!` or a `BREAKING CHANGE:` or `BREAKING-CHANGE:` footer is major. A commit and its revert cancel out, and a revert of a revert restores it. An ambiguous reverted SHA fails.
 
 ## Rust API
 
-`SemanticRelease` composes separate `CommitAnalyzer`, `SemanticVersionPolicy`, and `SemanticNotes` services. Its `analyze(source_sha, manifest_version, input_override, history)` method consumes immutable supplied history and returns an owned `SemanticDecision`; it neither discovers Git history nor edits files. Git adapters implement `SemanticHistory`, rejecting shallow history and selecting the highest numeric reachable stable `vX.Y.Z` tag, not the lexicographically greatest or nearest tag.
+`SemanticRelease` combines a `CommitAnalyzer`, a `SemanticVersionPolicy` and `SemanticNotes`. You can replace each one.
 
-## Conventional Commits
+`ConventionalCommits::new(rules)` overrides the defaults for commits that match a rule. A rule selects by type, scope, subject, breaking or revert. Strings match the whole value, case-sensitive, with `*`, `?`, `[abc]`, `[a-z]`, `[!a-z]` or `[^a-z]`, and backslash escapes. Braces are literal. The highest matching release wins, `release: None` suppresses a change, and a rule cannot restore a cancelled commit.
 
-`ConventionalCommits` recognizes `type(scope): subject` with optional scopes and `!`, full multiline bodies, and `BREAKING CHANGE:` or `BREAKING-CHANGE:` trailers. Features select minor; fixes, performance changes, and uncancelled reverts select patch; breaking changes select major even from `0.x`. Other commits alone do not release. Original/revert pairs cancel, reverts of reverts restore the original effect, and ambiguous abbreviated reverted SHAs fail.
+`SemanticVersionSelector` accepts another stable first version. It rejects prereleases, build metadata and overflow.
 
-`ConventionalCommits::new(rules)` replaces defaults for commits matching any rule. Optional type, scope, subject, breaking, and revert selectors are combined; string selectors support `*`, `?`, character classes (`[abc]`), ranges (`[a-z]`), negation (`[!a-z]` or `[^a-z]`), and backslash escaping (`r"\[API\]"` matches literal brackets in a Rust string). Matching is case-sensitive and covers the whole value; wildcards retain their existing Unicode, newline, slash, and leading-dot behavior. Braces are literal, not alternatives; malformed classes or a trailing escape do not match. Matching rules select their highest release type, while `release: None` suppresses a change. Cancelled commits cannot be restored by a rule.
+`analyze(source_sha, manifest_version, input_override, history)` returns a `SemanticDecision` and edits nothing. When there is nothing to release, call `require_release()` and fail instead of reporting success. `check` and `validate_prepared` verify a saved decision without analyzing again.
 
-## Version Selection
-
-`SemanticVersionSelector` defaults to a first eligible release of `1.0.0`, independent of the manifest version. Its constructor accepts another stable first version. Subsequent versions increment the selected component and reset lower components. An explicit stable override may replace the classification but must exceed the prior release. Prereleases, build metadata, and numeric overflow fail.
-
-Without eligible commits or an override, analysis returns a non-releasable decision; workflow callers must call `require_release()` and fail before edits rather than report a successful skip. Next-development policy belongs to the workflow and is off by default for semantic releases.
-
-## Captured Decisions and Notes
-
-`SemanticDecision` binds the source SHA, original manifest version and override, previous tag/version, full commit messages, classification, selected release version, and captured generated notes. Accessors are immutable; serialization and validated deserialization support invocation-local transport. `check` verifies original inputs, and `validate_prepared` verifies prepared identity and notes without reanalysis against a new release tag or advanced manifest. This is not a cache or authority to recover another invocation from downloaded artifacts.
-
-`GeneratedReleaseNotes` produces deterministic Markdown groups for breaking changes, features, bug fixes, performance improvements, and other changes. It escapes Markdown text, includes short SHAs, preserves history order within groups, removes duplicate subjects per scope, and omits cancelled pairs. An explicit release with no remaining changes receives a short fallback note. Custom analyzers and notes generators are independent; all selected decisions still require meaningful notes. Pass captured notes to `GeneratedChangelog` during preparation and retain those same notes in release artifacts.
+`GeneratedReleaseNotes` groups breaking changes, features, fixes, performance and other changes, with short SHAs. Pass the notes to `GeneratedChangelog`.

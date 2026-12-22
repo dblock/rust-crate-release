@@ -1,36 +1,36 @@
-# Release Providers
+# Git, History, Test and Container Providers
 
 ## Git Repositories
 
-Construct `Git::new(root, default_branch, remote)` and use it through `ReleaseRepository`. The directory must be the canonical Git root; the configured remote is a name, not a URL or arbitrary command option. `inspect` captures the current default-branch head/tree, remote head, and source timestamp; callers separately enforce clean state and the expected concurrency relationship.
+`Git::new(root, default_branch, remote)` implements `ReleaseRepository`. `root` must be the repository root, and `remote` is a remote name, not a URL.
 
-Canonical paths use `dunce` to retain normal Windows drive/UNC syntax where safe. Rust's verbatim `\\?\` paths are valid filesystem inputs but can break Git's bundle locking and Cargo's Git-backed package discovery; filesystem identity and containment checks remain canonical.
-
-Trusted preparation starts from a clean checkout. `stage_changes` enumerates changed and untracked paths, stages literal names rather than glob-expanded pathspecs, and returns the index tree. After validation, `assert_prepared(tree)` rejects index, tracked, or untracked changes. `commit` uses only that exact tree and reuses an existing matching HEAD rather than making an empty duplicate. If a remote descendant already contains precisely the staged tree, a compare-and-swap fast-forward adopts that matching commit without rewriting source or creating equivalent divergent history.
-
-`ensure_tag` reuses matching local tags and rejects conflicts without moving them. `ensure_tag_with_message` creates an annotated tag with an exact message the same way, and `tag_message` reads an annotated tag's message without its signature. Their defaults create a lightweight tag and read no message, so with a custom repository provider a run on an existing tag generates its notes again, as before. `preserve_bundle` writes an immutable recovery bundle containing the matching release tag. The default artifact directory is inside Git's private metadata (`git rev-parse --git-path rcr`), so retained diagnostics do not dirty consumer projects or require modifying their ignore files.
-
-`push_release` checks current remote refs, atomically pushes the release branch/tag, then reads them back. A remote descendant already containing the release is preserved rather than rewound; conflicting tags or divergent concurrent history fail. `push_development` likewise reuses matching/descendant output and refuses divergent updates. Only `move_floating_tags` force-pushes, and only the opt-in [floating tags](cli.md#floating-tags): it leases each on the value it read, never moves one backwards, and reads them back. `check_floating_tags` rejects a tag that it cannot move before publication, and `verify_floating_tags` checks them again during final verification. No method resets, discards user edits, or authorizes retrying a registry upload.
+- Commits contain exactly the staged and validated tree. Any later change fails `assert_prepared`.
+- Local tags that match are reused. Conflicting tags fail and are never moved.
+- `ensure_tag_with_message` creates an annotated tag, and `tag_message` reads it without its signature. A custom provider that keeps the default methods creates lightweight tags, so reruns generate notes again.
+- `preserve_bundle` writes a recovery bundle. Recovery files go in `git rev-parse --git-path rcr`, so your checkout stays clean.
+- Pushes send the branch and tag atomically and read them back. A remote that already contains the release is kept, and diverged history fails.
+- Only [floating tags](cli.md#floating-tags) are force-pushed, with a lease, and never backwards. A tag that rcr cannot move fails before publication.
+- Nothing resets your checkout or discards edits.
 
 ## Semantic History
 
-`GitHistory::new(git)` implements `SemanticHistory`. It rejects shallow repositories, selects the highest numerically reachable stable `v<version>` tag, and returns full commit messages after that baseline in chronological history order. Prerelease/build-metadata tags and noncanonical tag formats do not select a baseline. Discovery binds to an explicit complete source object ID rather than whichever HEAD exists later.
+`GitHistory::new(git)` implements `SemanticHistory`. It returns the commit messages since the highest stable `vX.Y.Z` tag reachable from a given commit. Other tags are ignored. Shallow clones fail.
 
 ## Isolated Consumers
 
-`testing::GitProject::new(files)` creates a disposable real working repository and bare `origin`, with a committed default branch. `cargo_library()` supplies a small dependency-free Cargo project with matching manifest/lockfile and changelog. Fixtures disable signing, inherited hooks, and automatic newline conversion through local configuration; they do not change global Git settings.
+For a full release test, use [`ReleaseFixture`](releases.md#test-a-consumer-release). Its parts are in the `testing` module:
 
-`copy_project(source, destination)` recursively includes hidden files but skips Git metadata and its platform aliases, without following symbolic links. `copy_project_selected` accepts `CopySelection::Glob` with portable forward-slash patterns or `CopySelection::Paths` containing exact relative files. Globs include hidden files; arrays retain literal bracket/star semantics, and duplicate selections are deduplicated. Selected files must remain inside their canonical source root. Copying refuses overlapping roots, metadata selections, links, and overwriting existing destination files.
+- `GitProject::new(files)` creates a temporary repository with a bare `origin`. `cargo_library()` supplies a small Cargo project.
+- `copy_project` copies a directory, and `copy_project_selected` copies a `CopySelection::Glob` or `CopySelection::Paths`. Git metadata is skipped, links are refused and existing files are never overwritten.
+- `LocalRegistry` and `DirectoryReleaseHost` keep uploads in a directory and count changes.
 
-`LocalRegistry` implements the real publisher interface by retaining validated archives in a local directory, refusing version/checksum conflicts, and reusing identical bytes. `DirectoryReleaseHost` retains captured metadata and the exact archive under the release tag; matching output is reused and differing owned metadata/assets are replaced. Both expose mutation counts for behavioral assertions and are selected only by explicit injection.
-
-The helpers are framework-independent and do not sandbox trusted callbacks or replace production publication with a simulation implicitly. Release tests must inject explicit local registry/hosting adapters; no fixture helper authorizes network publication or credential setup.
+They do not change your global Git settings, sandbox untrusted code or publish anything.
 
 ## Container Images
 
-The `container` module publishes a container image to a repository of any registry that speaks the OCI distribution protocol, such as `ghcr.io`, Docker Hub, or an Azure container registry. A release uses it for the `[[container]]` tables of [`rcr.toml`](cli.md#container-images). Use the module directly to publish from your own code.
+The `container` module publishes images to any OCI registry, such as `ghcr.io`, Docker Hub or an Azure container registry. Releases use it for [`[[container]]` tables](cli.md#container-images).
 
-Read each platform's image file, then publish them together as one index:
+Give one image file per platform, and publish them as one index:
 
 ```rust,no_run
 use rust_crate_release::container::{self, archive, registry::{Credentials, HttpRegistry}};
@@ -51,12 +51,10 @@ fn main() -> rust_crate_release::Result {
 }
 ```
 
-`archive::read` takes the file that `docker save` or `podman save --format docker-archive` writes, compressed or not, and the OCI layout that newer Docker writes. It checks every layer against the digests in the image configuration, so the registry gets the image the file describes. It refuses a file that lists more than one image, a layer compressed with zstd, and a file that holds more than 2 GiB. Each file is one platform, taken from its configuration, and two files for the same platform are an error.
+`archive::read` reads a `docker save` or `podman save --format docker-archive` file, compressed or not, or an OCI layout from newer Docker. It checks each layer against its digest. It refuses a file with several images, zstd layers or more than 2 GiB, and two files for one platform.
 
-`HttpRegistry` takes the registry host, the repository, and optional credentials. It logs in the way `docker login` does, with the token or Basic challenge the registry answers with, and sends the credentials only to the registry and the token realm it names. It refuses an upload location on another origin and never retries a request. To publish to several registries, call `publish` once for each, with its own `HttpRegistry`. A failure in one leaves the others as they were.
+`HttpRegistry::new(host, repository, credentials)` logs in like `docker login`, and sends credentials only to the registry and the token server it names. It never retries. Call `publish` once per registry. A failure in one leaves the others unchanged.
 
-A stable version takes three tags: itself, `major.minor`, and `latest`. `major.minor` and `latest` stay where they are when the repository already holds a higher version, so publishing an older release never moves them backwards. A version with a suffix, such as `1.2.3-rc.1`, takes no tag and publishes nothing. `publish` never replaces the tag of a version that holds another index. It checks again after the uploads, so a release that landed meanwhile keeps its tags.
+A stable version gets three tags: `X.Y.Z`, `X.Y` and `latest`. `X.Y` and `latest` never move back to an older release. A version with a suffix, such as `1.2.3-rc.1`, publishes nothing. A version tag that holds another image is never replaced.
 
-`publish` writes only what the registry lacks, in an order that leaves the registry consistent at every step: blobs, then each platform's manifest, then the index, then the tags. It reads every tag back before it returns. If a run fails partway, run it again. The `Published` it returns marks each tag `Pushed` or `Reused`.
-
-To test code that publishes, implement the `Registry` trait over a directory or memory. The module's own tests use a loopback server that serves the token challenge, uploads, and tag pages.
+If publishing fails partway, run it again. It writes only what is missing, tags last, and marks each tag `Pushed` or `Reused`. Implement the `Registry` trait to test your own code.

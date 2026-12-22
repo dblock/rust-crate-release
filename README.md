@@ -19,7 +19,7 @@ See also [npm-package-release](https://github.com/dblock/npm-package-release), [
 
 ## Installation
 
-Releasing from GitHub Actions needs a Cargo project on GitHub and nothing installed locally; the workflow installs `rcr` for you. To run `rcr` on your machine, install it with Rust 1.99.1 or later:
+Releasing from GitHub Actions needs only a Cargo project on GitHub, because the workflow installs `rcr`. To run `rcr` on your machine, install it with Rust 1.99.1 or later:
 
 ```sh
 cargo install --locked rust-crate-release --version 0.5.0
@@ -27,9 +27,9 @@ cargo install --locked rust-crate-release --version 0.5.0
 
 ## Usage
 
-No `rcr.toml` or changelog is required. Set up the workflow and trusted publisher once; after that, run the workflow when you are ready to release.
+No `rcr.toml` or changelog is required. Set up the workflow and trusted publisher once, then run the workflow to release.
 
-For a GitHub Release without crates.io publication, set `publication = ["github"]` in `rcr.toml` and skip the first-publication and trusted-publisher steps below. Private packages are supported; no crate is built, and product assets are optional. See [GitHub-Only Releases](docs/cli.md#github-only-releases) and [SDK Migration](UPGRADING.md).
+To release on GitHub without crates.io, also for a private package, set `publication = ["github"]` in `rcr.toml` and skip step 2 and the crates.io publisher in step 3. See [GitHub-Only Releases](docs/cli.md#github-only-releases).
 
 ### 1. Add the Release Workflow
 
@@ -53,22 +53,22 @@ jobs:
       tool-ref: v0.5.0
 ```
 
-Commit this file and `Cargo.lock` to your default branch, even for a library. The workflow installs rcr and Rust for you.
+Commit this file and `Cargo.lock` to your default branch, even for a library.
 
 ### 2. First-Time Release
 
-**Skip this step if your crate is already on crates.io.** crates.io accepts a trusted publisher only for an existing crate, so reserve the name first. With `rcr` 0.6.0 or later, create a short-lived [API token](https://crates.io/settings/tokens/new) with the `publish-new`, `yank` and `trusted-publishing` scopes, save it in `~/.config/crates-io/token`, and run from your project root:
+**Skip this step if your crate is already on crates.io.** crates.io trusts a publisher only for an existing crate, so reserve the name first. With `rcr` 0.6.0 or later, create a short-lived [API token](https://crates.io/settings/tokens/new) with the `publish-new`, `yank` and `trusted-publishing` scopes, save it in `~/.config/crates-io/token`, and run from your project root:
 
 ```sh
 rcr bootstrap --dry-run
 rcr bootstrap
 ```
 
-**This publishes an empty `0.0.0` placeholder** under your crate's name, yanks it, and does step 3's crates.io part. Your first workflow release then publishes the version in `Cargo.toml`, such as `0.1.0`. Revoke the token afterward. See [First-Time Publication](docs/actions.md#publish-a-new-crate-once) for details, and for publishing the first version with Cargo instead.
+**This publishes an empty `0.0.0` placeholder** under your crate's name, yanks it and does step 3's crates.io part. Revoke the token afterward. Your first workflow release publishes the version in `Cargo.toml`. See [First-Time Publication](docs/actions.md#publish-a-new-crate-once) for details, including publishing the first version with Cargo.
 
 ### 3. Enable Trusted Publishing
 
-In your GitHub repository's **Settings > Environments**, create `release` and allow deployments from your default branch. Unless you ran `rcr bootstrap`, on crates.io, open your crate's **Settings > Trusted Publishing**, click **Add**, select **GitHub**, and enter:
+In your GitHub repository's **Settings > Environments**, create `release` and allow deployments from your default branch. Unless you ran `rcr bootstrap`, on crates.io open your crate's **Settings > Trusted Publishing**, click **Add**, select **GitHub**, and enter:
 
 | Field | Value |
 | --- | --- |
@@ -77,15 +77,13 @@ In your GitHub repository's **Settings > Environments**, create `release` and al
 | Workflow filename | `release.yml` |
 | Environment name (optional) | `release` |
 
-Click **Add** to save. Enter `release` even though crates.io labels the environment optional. No Cargo-token secret or extra authentication action is needed.
+Click **Add** to save. Enter `release` even though crates.io labels the environment optional. No Cargo token secret or authentication action is needed.
 
-The workflow must be allowed to push commits to your default branch and create `vX.Y.Z` tags. **A rule requiring pull requests blocks these pushes**, even with `contents: write`. Review [branch-protection requirements](docs/actions.md#configure-github) before releasing; publication can succeed before a blocked push fails.
+The workflow pushes commits to your default branch and creates `vX.Y.Z` tags. **A rule requiring pull requests blocks these pushes**, even with `contents: write`, and a crate can be published before a blocked push fails. Check [branch rules](docs/actions.md#configure-github) before releasing.
 
 ### 4. Update Changelog
 
-**Skip this step if you do not keep a changelog.** By default, rcr detects Keep a Changelog or Intridea format in `CHANGELOG.md`. If the file is absent, it skips file updates and uses `Release X.Y.Z.` as numeric release notes. No configuration is needed.
-
-Add meaningful release notes to the `[Unreleased]` section of `CHANGELOG.md` before each release:
+**Skip this step if you do not keep a changelog.** The notes are then `Release X.Y.Z.`. Otherwise, add release notes to `CHANGELOG.md` before each release:
 
 ```markdown
 # Changelog
@@ -97,27 +95,23 @@ Add meaningful release notes to the `[Unreleased]` section of `CHANGELOG.md` bef
 - Add widget serialization.
 ```
 
-rcr detects this Keep a Changelog format, gives the notes a version and date, then creates a fresh `[Unreleased]` section for your next changes. Unknown or mixed formats stop with configuration guidance before release edits. To generate GitHub's PR-based release notes without a changelog file, set `changelog-format = "github-release-notes"` in `rcr.toml`. This option requires GitHub authentication during preparation. Other formats and generated notes are covered in [Changelogs](docs/changelogs.md).
+rcr detects Keep a Changelog or Intridea format, dates the notes and starts a new section. For other options, including GitHub's generated release notes, see [Changelogs](docs/changelogs.md).
 
 ### 5. Make a Release
 
-Merge your changes onto the default branch, including release notes if changelog updates are enabled. On GitHub, select **Actions > Release > Run workflow**, choose the default branch, and click **Run workflow**.
-
-Alternatively, dispatch with the GitHub CLI, replacing the repository and branch with yours:
+Merge your changes and release notes to the default branch. Then choose **Actions > Release > Run workflow** on GitHub, or run:
 
 ```sh
 gh workflow run release.yml --repo acme/widget --ref main
 ```
 
-**This publishes the version in `Cargo.toml`.** For example, with `0.1.1` in the manifest, rcr publishes `0.1.1`, pushes tag `v0.1.1`, creates a GitHub Release, then commits and pushes `0.1.2` for development. To make a minor or major release instead, change the manifest version and refresh `Cargo.lock` before running the workflow.
+**This publishes the version in `Cargo.toml`.** With `0.1.1` there, rcr publishes `0.1.1`, pushes tag `v0.1.1`, creates a GitHub Release, then commits `0.1.2`. For a minor or major release, change the version and refresh `Cargo.lock` first.
 
-Check the run's summary and your crate on crates.io. If a release fails, [check what completed before retrying](docs/recovery.md); a failed workflow may already have published the version.
+If a release fails, [check what completed before retrying](docs/recovery.md), because the version may already be published.
 
 ## Configuration
 
-`rcr.toml` is optional. rcr discovers your default branch and GitHub repository automatically.
-
-Create `rcr.toml` only to override defaults. For example, to publish to crates.io without a GitHub Release, and skip next-development preparation:
+`rcr.toml` is optional. For example, to publish to crates.io without a GitHub Release or a next development version:
 
 ```toml
 publication = ["crates-io"]
@@ -128,9 +122,12 @@ See [CLI and Configuration](docs/cli.md#configuration) for all settings, includi
 
 ## Extending the Workflow
 
-For custom before/after release behavior, including editing files, see [Custom Hooks](docs/releases.md#custom-hooks). Use [CLI and Configuration](docs/cli.md) for local commands and overrides, or [Semantic Releases](docs/semantic.md) to choose versions from commit messages. To release patches from a maintenance branch, see [Patch Branches](docs/cli.md#patch-branches).
-
-For private Cargo products distributed as installers or archives rather than registry crates, see [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases). To publish container images to one or more registries with a release, see [Container Images](docs/cli.md#container-images).
+- [Custom Hooks](docs/releases.md#custom-hooks) run your code before or after release steps.
+- [Semantic Releases](docs/semantic.md) choose versions from commit messages.
+- [Patch Branches](docs/cli.md#patch-branches) release from maintenance branches.
+- [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases) ship installers or archives.
+- [Container Images](docs/cli.md#container-images) publish to registries with a release.
+- [Pre-Release Channels](docs/cli.md#pre-release-channels) publish a build of every commit.
 
 ## Documentation
 
@@ -140,11 +137,11 @@ For private Cargo products distributed as installers or archives rather than reg
 - [Changelog Editing](docs/changelogs.md) and [Semantic Release Analysis](docs/semantic.md): changelog formats and versioning.
 - [Cargo Packages and Registries](docs/cargo.md) and [GitHub Release Hosting](docs/hosting.md): what is published and where.
 - [Diagnostics and Recovery](docs/recovery.md): checking and retrying a failed release.
-- [Upgrading](UPGRADING.md): migration steps between versions, including from the SDK.
+- [Upgrading](UPGRADING.md): migration steps between versions.
 
 ## Contributing
 
-See [Contributing](CONTRIBUTING.md), [Design](DESIGN.md), [Releasing](RELEASING.md), [Upgrading](UPGRADING.md), [Agent Instructions](AGENTS.md), and the [Changelog](CHANGELOG.md).
+See [Contributing](CONTRIBUTING.md), [Design](DESIGN.md), [Releasing](RELEASING.md), [Upgrading](UPGRADING.md), [Agent Instructions](AGENTS.md) and the [Changelog](CHANGELOG.md).
 
 ## License
 
