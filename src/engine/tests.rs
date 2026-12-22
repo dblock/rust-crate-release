@@ -1250,6 +1250,41 @@ fn next_patch_version_after_a_prerelease_is_the_next_prerelease() -> Result {
 }
 
 #[test]
+fn next_minor_and_major_versions_reset_the_lower_parts() -> Result {
+    let next = |policy: NextVersion, version: &str| -> Result<Option<Version>> {
+        let version = Version::parse(version)?;
+        policy.next(&Release::new(
+            "widget",
+            version.clone(),
+            version,
+            "a".repeat(40),
+            "2026/11/11",
+        )?)
+    };
+    for (released, minor, major) in [
+        ("1.2.4", "1.3.0", "2.0.0"),
+        ("0.1.0", "0.2.0", "1.0.0"),
+        ("1.2.0-rc.1", "1.3.0", "2.0.0"),
+    ] {
+        assert_eq!(
+            next(NextVersion::Minor, released)?,
+            Some(Version::parse(minor)?),
+            "minor after {released}"
+        );
+        assert_eq!(
+            next(NextVersion::Major, released)?,
+            Some(Version::parse(major)?),
+            "major after {released}"
+        );
+    }
+    let minor = format!("1.{}.0", u64::MAX);
+    assert!(next(NextVersion::Minor, &minor).is_err());
+    let major = format!("{}.0.0", u64::MAX);
+    assert!(next(NextVersion::Major, &major).is_err());
+    Ok(())
+}
+
+#[test]
 fn indexed_waits_for_the_registry_listing_without_downloading() -> Result {
     let project = GitProject::cargo_library()?;
     let artifact = CargoPackage::new(project.root())?.build(

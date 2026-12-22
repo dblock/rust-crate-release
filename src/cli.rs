@@ -1133,12 +1133,12 @@ impl Configuration {
     fn next(&self) -> Result<NextVersion> {
         Ok(match self.next_version.as_deref() {
             Some("patch") => NextVersion::Patch,
+            Some("minor") => NextVersion::Minor,
+            Some("major") => NextVersion::Major,
             Some("disabled") => NextVersion::Disabled,
-            Some(version) => {
-                NextVersion::Exact(Version::parse(version).map_err(|_| {
-                    Error::invalid("next-version must be patch, disabled, or SemVer")
-                })?)
-            }
+            Some(version) => NextVersion::Exact(Version::parse(version).map_err(|_| {
+                Error::invalid("next-version must be patch, minor, major, disabled, or SemVer")
+            })?),
             None if matches!(self.workflow, Mode::Semantic) => NextVersion::Disabled,
             None => NextVersion::Patch,
         })
@@ -2549,6 +2549,34 @@ mod tests {
         }
         fs::write(root.join("rcr.toml"), "branches = [\"1-2-stable\"]\n")?;
         assert_eq!(Configuration::load(root, None)?.branches, ["1-2-stable"]);
+        Ok(())
+    }
+
+    #[test]
+    fn next_version_names_the_part_to_increase() -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        for (value, expected) in [
+            ("patch", NextVersion::Patch),
+            ("minor", NextVersion::Minor),
+            ("major", NextVersion::Major),
+            ("disabled", NextVersion::Disabled),
+        ] {
+            fs::write(
+                root.join("rcr.toml"),
+                format!("next-version = \"{value}\"\n"),
+            )?;
+            let next = Configuration::load(root, None)?.next()?;
+            assert_eq!(next, expected, "{value}");
+        }
+        fs::write(root.join("rcr.toml"), "next-version = \"huge\"\n")?;
+        let error = Configuration::load(root, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("patch, minor, major, disabled, or SemVer"),
+            "{error}"
+        );
         Ok(())
     }
 

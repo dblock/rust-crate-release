@@ -61,6 +61,7 @@ No changelog is required. Numeric releases automatically detect a supported hand
 | `publication = ["crates-io", "github"]` | The default: publish the crate to crates.io and create a GitHub Release. |
 | `publication = ["github"]` | Create a GitHub-only source release without building or publishing a Cargo archive. |
 | `publication = ["crates-io"]` | Skip GitHub Release creation; still publish to crates.io and push the Git tag. |
+| `next-version = "minor"` | Start the next development version at the next minor version, `1.3.0` after `1.2.4`. `"major"` starts it at the next major version, `2.0.0`. |
 | `next-version = "disabled"` | Leave the manifest at the released version. Select the next version yourself before releasing again. |
 | `changelog-format = "automatic"` | Detect Keep a Changelog or Intridea, or skip a missing file; this is the numeric default. |
 | `changelog-format = "keep-a-changelog"` | Require a specific handwritten format; `"intridea"` is also supported. |
@@ -106,7 +107,7 @@ These are numeric defaults; branch and repository discovery need no TOML entries
 
 Numeric changelog updates default to `automatic`. Set `keep-a-changelog` or `intridea` to require one format explicitly. Automatic detection uses the configured `changelog` path and rejects empty, unknown, or mixed-format files. Optional `placeholder` and `sections` configure Keep a Changelog templates, including when detected automatically; Intridea accepts a placeholder, defaults to `- Your contribution here.`, and does not accept sections. Templates require an existing file in automatic mode. Semantic mode uses `workflow = "semantic"`, defaults to generated notes and disabled next development, and treats `automatic` as `generated`. Either mode accepts `changelog-format = "disabled"` to avoid all changelog file access while retaining numeric fallback or captured semantic release notes. Numeric mode also accepts `changelog-format = "github-release-notes"`, which captures GitHub's generated notes and never touches the changelog file. Generated, GitHub release notes, and disabled changelogs reject handwritten template settings.
 
-`next-version` accepts `patch`, `disabled`, or an exact increasing SemVer without build metadata. Numeric releases cannot decrease the original manifest version. A release version may be a [prerelease](#prerelease-versions), but never has build metadata. Verification bounds are 1–60 attempts and 0–60 seconds between absence-only retries.
+`next-version` accepts `patch`, `minor`, `major`, `disabled`, or an exact increasing SemVer without build metadata. `minor` and `major` reset the lower parts, so a release of `1.2.4` or of the prerelease `1.2.0-rc.1` starts development at `1.3.0` or `2.0.0`. Numeric releases cannot decrease the original manifest version. A release version may be a [prerelease](#prerelease-versions), but never has build metadata. Verification bounds are 1–60 attempts and 0–60 seconds between absence-only retries.
 
 ### Prerelease Versions
 
@@ -116,7 +117,7 @@ A numeric release can publish a SemVer prerelease, such as `1.2.0-rc.1`. Set it 
 - The tag is `v1.2.0-rc.1`. The GitHub Release is marked as a prerelease and never as the latest release, even on the default branch.
 - The changelog gets a release heading for the prerelease, such as `## [1.2.0-rc.1] - 2026-11-11`, and the `[Unreleased]` or `Next` section continues after it.
 - [GitHub release notes](changelogs.md#github-release-notes) start from the highest stable tag, so the notes of `1.2.0-rc.2` and of the final `1.2.0` also list the changes of `1.2.0-rc.1`.
-- With `next-version = "patch"`, the next development version is the next prerelease: `1.2.0-rc.1` becomes `1.2.0-rc.2`, and a prerelease that doesn't end in a number gains one, so `1.2.0-beta` becomes `1.2.0-beta.1`.
+- With `next-version = "patch"`, the next development version is the next prerelease: `1.2.0-rc.1` becomes `1.2.0-rc.2`, and a prerelease that doesn't end in a number gains one, so `1.2.0-beta` becomes `1.2.0-beta.1`. With `minor` or `major`, it is the next minor or major version instead.
 
 To release the final version, set the manifest version to `1.2.0`, refresh `Cargo.lock`, and release as usual; or pass `1.2.0` as the explicit version. Semantic workflows release only stable versions and reject a prerelease manifest version or override. Build metadata, such as `1.2.0+build.1`, is rejected in every workflow.
 

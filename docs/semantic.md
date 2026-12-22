@@ -21,7 +21,7 @@ rcr compares commits with the highest reachable stable `vX.Y.Z` tag. With no pre
 
 Semantic releases run only from the default branch. The [`branches`](cli.md#patch-branches) setting is rejected in semantic mode.
 
-Semantic mode creates notes automatically and does not prepare a next development version by default. You can still set `next-version = "patch"` or use an explicit stable version override. The reference below explains customization and validation.
+Semantic mode creates notes automatically and does not prepare a next development version by default. You can still set `next-version` to `patch`, `minor` or `major`, or use an explicit stable version override. The reference below explains customization and validation.
 
 ## Rust API
 
