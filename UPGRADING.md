@@ -2,6 +2,52 @@
 
 ## 0.5.0 to 0.6.0
 
+[#76](https://github.com/dblock/rust-crate-release/pull/76) renames public names to the ones [the Releases as Code libraries share](https://github.com/dblock/releases-as-code/blob/master/design/names.md). Releases do the same things. The old names are gone, and rcr rejects the old `rcr.toml` keys as unknown fields.
+
+| Before | After |
+| --- | --- |
+| `publication`, also in `[channels.<name>]` | `destinations` |
+| `[[container]]` | `[[containers]]` |
+| `success` | `success-command` |
+| `failure` | `failure-command` |
+| `Publication`, `publication_list` | `Destination`, `destination_list` |
+| `ContainerConfig` | `ContainerTarget` |
+| `ChannelConfig` | `Channel` |
+| `Configuration::publication`, `ChannelConfig::publication` | `destinations` |
+| `Configuration::container` | `containers` |
+| `success` and `failure` of `Configuration` and `CommandCallbacks` | `success_command` and `failure_command` |
+| `WorkflowObserver::success`, `WorkflowObserver::failure` | `on_success`, `on_failure` |
+| `GitHubPullRequestNotes` | `GitHubReleaseNotes` |
+| `testing::LocalRegistry` | `testing::SimulatedRegistry` |
+| `testing::DirectoryReleaseHost` | `testing::SimulatedReleaseHost` |
+| `testing::ReleaseFixture` | `testing::ReleaseTestProject` |
+
+Before:
+
+```toml
+publication = ["github", "container"]
+success = ["cargo", "run", "--locked", "--example", "notify", "--"]
+
+[[container]]
+registry = "ghcr.io"
+repository = "owner/image"
+images = ["*.tar.gz"]
+```
+
+After:
+
+```toml
+destinations = ["github", "container"]
+success-command = ["cargo", "run", "--locked", "--example", "notify", "--"]
+
+[[containers]]
+registry = "ghcr.io"
+repository = "owner/image"
+images = ["*.tar.gz"]
+```
+
+Rename the keys in the same commit that moves your workflow's `uses` and `tool-ref` to 0.6.0, because 0.5.0 rejects the new keys. rcr no longer names a replacement for `github-release` or a `publication` string from 0.3.0. See [0.3.0 to 0.4.0](#030-to-040).
+
 [#67](https://github.com/dblock/rust-crate-release/pull/67) adds `next-version = "minor"` and `"major"`. `NextVersion` has the new `Minor` and `Major` variants, so exhaustive matches add them, and it implements `PartialEq` and `Eq`.
 
 [#68](https://github.com/dblock/rust-crate-release/pull/68) adds `rcr trust`. `Command` has the new `Trust` variant, so exhaustive matches add it, and `Cli` has the hidden `test_crates_api` field, so struct literals add `test_crates_api: None`.
@@ -36,7 +82,7 @@ Command::Reserve(args) => reserve(args),
 Command::Bootstrap(args) => bootstrap(args),
 ```
 
-[#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[container]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerConfig::credentials` for `github-token` with another registry.
+[#69](https://github.com/dblock/rust-crate-release/pull/69) limits `auth = "github-token"`, which is also the default, to the `ghcr.io` registry. rcr rejects any other `registry` with it, including `ghcr.io` with a port, so that no other registry receives the GitHub token. Releases to `ghcr.io`, and `[[containers]]` tables with `auth = "variables"`, don't change. SDK callers get no credentials from `ContainerTarget::credentials` for `github-token` with another registry.
 
 Before:
 
@@ -50,7 +96,7 @@ images = ["*.tar.gz"]
 After:
 
 ```toml
-[[container]]
+[[containers]]
 registry = "example.azurecr.io"
 repository = "image"
 images = ["*.tar.gz"]

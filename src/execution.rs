@@ -154,16 +154,16 @@ pub fn external_steps(source: Option<&str>) -> Result<Vec<StepRecord>> {
 /// Trusted direct-argv callbacks receive only the credential-free execution snapshot.
 pub struct CommandCallbacks {
     pub root: PathBuf,
-    pub success: Option<Vec<String>>,
-    pub failure: Option<Vec<String>>,
+    pub success_command: Option<Vec<String>>,
+    pub failure_command: Option<Vec<String>>,
 }
 
 impl CommandCallbacks {
     pub fn notify(&self, success: bool, execution: &ExecutionContext) -> Result {
         let command = if success {
-            &self.success
+            &self.success_command
         } else {
-            &self.failure
+            &self.failure_command
         };
         let Some(command) = command else {
             return Ok(());
@@ -190,10 +190,10 @@ impl CommandCallbacks {
 }
 
 impl crate::WorkflowObserver for CommandCallbacks {
-    fn success(&self, execution: &ExecutionContext) -> Result {
+    fn on_success(&self, execution: &ExecutionContext) -> Result {
         self.notify(true, execution)
     }
-    fn failure(&self, execution: &ExecutionContext, _: &Error) -> Result {
+    fn on_failure(&self, execution: &ExecutionContext, _: &Error) -> Result {
         self.notify(false, execution)
     }
 }

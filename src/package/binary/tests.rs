@@ -1,7 +1,7 @@
 use super::*;
 use crate::execution::LocalExecutionProvider;
 use crate::registry::{CratesIoPublisher, PackagePublisher};
-use crate::testing::LocalRegistry;
+use crate::testing::SimulatedRegistry;
 
 fn inventory(directory: &Path) -> PathBuf {
     let bytes = b"actual retained installer bytes";
@@ -25,7 +25,7 @@ fn binary_inventories_never_cross_the_cargo_publication_boundary() {
     let path = inventory(directory.path());
     let artifact = Artifact::open_assets(&path).unwrap();
     assert!(Artifact::open(&path).is_err());
-    let registry = LocalRegistry::new(directory.path().join("registry")).unwrap();
+    let registry = SimulatedRegistry::new(directory.path().join("registry")).unwrap();
     assert!(
         registry
             .publish(&artifact, &LocalExecutionProvider)

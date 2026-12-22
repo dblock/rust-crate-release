@@ -14,7 +14,7 @@ The workflow runs formatting, tests and Clippy before publishing. Use [`setup-co
 
 ## GitHub-Only Releases
 
-To skip crates.io, set `publication = ["github"]`, as in [GitHub-Only Releases](cli.md#github-only-releases), and skip the crates.io setup below. Everything else here applies, and you can omit `id-token: write` unless you set [`attestations`](#attest-build-provenance).
+To skip crates.io, set `destinations = ["github"]`, as in [GitHub-Only Releases](cli.md#github-only-releases), and skip the crates.io setup below. Everything else here applies, and you can omit `id-token: write` unless you set [`attestations`](#attest-build-provenance).
 
 ## Publish a New Crate Once
 
@@ -435,7 +435,7 @@ jobs:
 `rcr.toml` downloads both artifacts and builds the Linux binary:
 
 ```toml
-publication = ["github"]
+destinations = ["github"]
 package-command = ["bash", "-c", "cargo build --locked --release && cp target/release/widget target/release-assets/widget-x86_64-unknown-linux-gnu"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
 assets = ["target/release-assets/*"]
@@ -505,7 +505,7 @@ The first push creates the package. Link it to the repository and set its visibi
 
 ## Terminal Callbacks
 
-Set `success-command` and `failure-command` inputs as JSON argv, such as `["cargo","run","--locked","--example","notify","--"]`, or `success` and `failure` in `rcr.toml`. Local `rcr release` runs them too. Preparation alone and dry runs do not. The workflow's last step reports failures from any step once.
+Set `success-command` and `failure-command` as inputs in JSON argv, such as `["cargo","run","--locked","--example","notify","--"]`, or as keys in `rcr.toml`. Local `rcr release` runs them too. Preparation alone and dry runs do not. The workflow's last step reports failures from any step once.
 
 Callbacks get `RCR_STATUS` and `RCR_EXECUTION_CONTEXT`, a JSON snapshot of the run, ref, SHA, job, workflow, event and each external step's `outcome` and `conclusion`. Step outputs and other environment variables are not included. Do not use it to skip verification.
 

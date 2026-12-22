@@ -41,7 +41,7 @@ fn release_project() -> Result {
 }
 ```
 
-Publication needs credentials and remote write access. In tests, inject `testing::LocalRegistry` and `testing::DirectoryReleaseHost` instead.
+Publication needs credentials and remote write access. In tests, inject `testing::SimulatedRegistry` and `testing::SimulatedReleaseHost` instead.
 
 The defaults are numeric releases, automatic changelog detection, UTC dates, `cargo fmt`, `test` and Clippy validation, a next patch version, local execution and preservation, bounded registry verification and no hosted release. Replace any provider in `workflow.components`: package, registry, repository, changelog, clock, validator, next-version policy, hosting, execution, artifact preservation, verification and diagnostics. For the changelog, use `AutomaticChangelog` (default), `KeepAChangelog`, `IntrideaChangelog` or `NoChangelog`. `semantic(history)` switches to [semantic releases](semantic.md) without a next version. Change components before you build or run the workflow.
 
@@ -177,17 +177,17 @@ If an `authenticate` after hook fails, the short-lived token is revoked and noth
 
 ## Test a Consumer Release
 
-`testing::ReleaseFixture` runs a real release against a temporary Git remote, a local registry and a local release host.
+`testing::ReleaseTestProject` runs a real release against a temporary Git remote, a local registry and a local release host.
 
 ```no_run
 use std::path::{Path, PathBuf};
-use rust_crate_release::{Result, testing::{CopySelection, GitProject, ReleaseFixture}};
+use rust_crate_release::{Result, testing::{CopySelection, GitProject, ReleaseTestProject}};
 
 fn check_release() -> Result {
     let files = ["Cargo.toml", "Cargo.lock", "src/lib.rs", "rcr.toml", "CHANGELOG.md"]
         .map(PathBuf::from).to_vec();
     let project = GitProject::from_project(Path::new("."), &CopySelection::Paths(files))?;
-    let mut fixture = ReleaseFixture::new(project)?;
+    let mut fixture = ReleaseTestProject::new(project)?;
     fixture.configure_workflow(|workflow| {
         // Register the same project-owned hooks used by the production runner.
         let _ = workflow;

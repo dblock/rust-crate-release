@@ -20,12 +20,12 @@ pub enum CopySelection {
 }
 
 #[derive(Clone, Debug)]
-pub struct DirectoryReleaseHost {
+pub struct SimulatedReleaseHost {
     root: PathBuf,
     publications: Arc<AtomicUsize>,
 }
 
-impl DirectoryReleaseHost {
+impl SimulatedReleaseHost {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
@@ -47,7 +47,7 @@ fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result {
     Ok(())
 }
 
-impl ReleaseHost for DirectoryReleaseHost {
+impl ReleaseHost for SimulatedReleaseHost {
     fn prerelease_tags(&self) -> Result<Vec<String>> {
         let mut tags = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -275,12 +275,12 @@ fn source_host_metadata(release: &Release, commit: &str, notes: &str) -> Result<
 
 /// An explicit local publication adapter, never selected by production detection.
 #[derive(Clone, Debug)]
-pub struct LocalRegistry {
+pub struct SimulatedRegistry {
     root: PathBuf,
     publications: Arc<AtomicUsize>,
 }
 
-impl LocalRegistry {
+impl SimulatedRegistry {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
@@ -307,7 +307,7 @@ impl LocalRegistry {
     }
 }
 
-impl PackagePublisher for LocalRegistry {
+impl PackagePublisher for SimulatedRegistry {
     fn lookup(&self, name: &str, version: &Version) -> Result<Option<PublishedCrate>> {
         let path = self.archive_path(name, version)?;
         if !path.exists() {
@@ -480,14 +480,14 @@ impl GitProject {
 type ConfigureFixture = dyn Fn(&mut crate::engine::ReleaseWorkflow) -> Result + Send + Sync;
 
 /// A configured production CLI/engine with real disposable Git and local destinations.
-pub struct ReleaseFixture {
+pub struct ReleaseTestProject {
     pub project: GitProject,
-    pub registry: Arc<LocalRegistry>,
-    pub host: Arc<DirectoryReleaseHost>,
+    pub registry: Arc<SimulatedRegistry>,
+    pub host: Arc<SimulatedReleaseHost>,
     configure: Arc<ConfigureFixture>,
 }
 
-impl ReleaseFixture {
+impl ReleaseTestProject {
     pub fn new(project: GitProject) -> Result<Self> {
         let config = crate::cli::Configuration::load(project.root(), None)?;
         if config.remote != "origin" {
@@ -521,10 +521,10 @@ impl ReleaseFixture {
             )?;
         }
         Ok(Self {
-            registry: Arc::new(LocalRegistry::new(
+            registry: Arc::new(SimulatedRegistry::new(
                 project.temporary_directory().join("registry"),
             )?),
-            host: Arc::new(DirectoryReleaseHost::new(
+            host: Arc::new(SimulatedReleaseHost::new(
                 project.temporary_directory().join("host"),
             )?),
             project,
@@ -841,7 +841,7 @@ mod tests {
         let project = GitProject::cargo_library()?;
         let package = CargoPackage::new(project.root())?;
         let first = package.build(&project.temporary_directory().join("first"), 1_700_000_000)?;
-        let registry = LocalRegistry::new(project.temporary_directory().join("registry"))?;
+        let registry = SimulatedRegistry::new(project.temporary_directory().join("registry"))?;
         assert!(registry.lookup(first.name(), first.version())?.is_none());
         assert_eq!(
             registry.publish(&first, &LocalExecutionProvider)?,
@@ -876,7 +876,7 @@ mod tests {
             "a".repeat(40),
             "2026/11/12",
         )?;
-        let host = DirectoryReleaseHost::new(project.temporary_directory().join("hosting"))?;
+        let host = SimulatedReleaseHost::new(project.temporary_directory().join("hosting"))?;
         host.publish(&release, release.source_commit(), "- Initial.", &first)?;
         host.publish(&release, release.source_commit(), "- Initial.", &first)?;
         assert_eq!(host.publication_count(), 1);
@@ -896,9 +896,9 @@ mod tests {
             first.checksum()
         );
         let empty_registry =
-            LocalRegistry::new(project.temporary_directory().join("empty-registry"))?;
+            SimulatedRegistry::new(project.temporary_directory().join("empty-registry"))?;
         let empty_host =
-            DirectoryReleaseHost::new(project.temporary_directory().join("empty-hosting"))?;
+            SimulatedReleaseHost::new(project.temporary_directory().join("empty-hosting"))?;
         fs::write(first.path(), b"changed retained archive")?;
         for registry in [&registry, &empty_registry] {
             assert!(registry.publish(&first, &LocalExecutionProvider).is_err());

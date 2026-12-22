@@ -632,8 +632,8 @@ fn notify(cli: &Cli) -> Result<Value> {
     };
     CommandCallbacks {
         root,
-        success: command("RCR_SUCCESS_COMMAND", config.success)?,
-        failure: command("RCR_FAILURE_COMMAND", config.failure)?,
+        success_command: command("RCR_SUCCESS_COMMAND", config.success_command)?,
+        failure_command: command("RCR_FAILURE_COMMAND", config.failure_command)?,
     }
     .notify(success, &execution)?;
     Ok(json!({"operation":"actions-notify","success":success}))

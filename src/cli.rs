@@ -13,11 +13,11 @@ use crate::engine::{
 use crate::execution::{ExecutionContext, execution_provider};
 use crate::git::{Git, GitHistory, ReleaseRepository};
 use crate::hooks::LifecycleHook;
-use crate::hosting::{GitHubPullRequestNotes, GitHubReleaseHost};
+use crate::hosting::{GitHubReleaseHost, GitHubReleaseNotes};
 use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject};
 use crate::registry::{CratesIoPublisher, PackagePublisher};
 use crate::store::DirectoryReleaseStore;
-use crate::testing::LocalRegistry;
+use crate::testing::SimulatedRegistry;
 use crate::{Error, Result};
 use clap::{Args, Parser, Subcommand};
 use semver::Version;
@@ -229,17 +229,17 @@ impl std::fmt::Display for VersionRequest {
 /// One `[channels.<name>]` table of rcr.toml.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct ChannelConfig {
+pub struct Channel {
     /// Where builds go; GitHub prereleases by default.
-    pub publication: Vec<Publication>,
+    pub destinations: Vec<Destination>,
     /// How many of the newest builds keep their GitHub prerelease and tag; all of them when absent.
     pub keep: Option<u64>,
 }
 
-impl Default for ChannelConfig {
+impl Default for Channel {
     fn default() -> Self {
         Self {
-            publication: vec![Publication::Github],
+            destinations: vec![Destination::Github],
             keep: None,
         }
     }
@@ -272,22 +272,22 @@ pub enum Mode {
     Semantic,
 }
 
-/// A destination of a release, listed in `publication`.
+/// A destination of a release, listed in `destinations`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Publication {
+pub enum Destination {
     /// The crate archive on crates.io, or the registry `publish-command` uploads to.
     CratesIo,
     /// A GitHub Release of the tag.
     Github,
-    /// The container images among the release's files, in each `[[container]]` repository.
+    /// The container images among the release's files, in each `[[containers]]` repository.
     Container,
 }
 
 /// One repository of one registry that a release publishes container images to.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-pub struct ContainerConfig {
+pub struct ContainerTarget {
     /// The registry host, such as `ghcr.io`.
     pub registry: String,
     /// The repository in that registry, such as `owner/image`.
@@ -303,7 +303,7 @@ pub struct ContainerConfig {
     pub token_variable: Option<String>,
 }
 
-/// How a `[[container]]` repository logs in.
+/// How a `[[containers]]` repository logs in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContainerAuth {
@@ -314,7 +314,7 @@ pub enum ContainerAuth {
     Variables,
 }
 
-impl ContainerConfig {
+impl ContainerTarget {
     /// The `registry/repository` name that messages use.
     #[must_use]
     pub fn name(&self) -> String {
@@ -386,7 +386,7 @@ impl ContainerConfig {
     }
 }
 
-impl Publication {
+impl Destination {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CratesIo => "crates-io",
@@ -396,43 +396,13 @@ impl Publication {
     }
 }
 
-/// Spells a publication list the way `rcr.toml` does, such as `["crates-io", "github"]`.
-pub fn publication_list(publication: &[Publication]) -> String {
-    let names: Vec<_> = publication
+/// Spells a destination list the way `rcr.toml` does, such as `["crates-io", "github"]`.
+pub fn destination_list(destinations: &[Destination]) -> String {
+    let names: Vec<_> = destinations
         .iter()
         .map(|destination| format!("{:?}", destination.as_str()))
         .collect();
     format!("[{}]", names.join(", "))
-}
-
-/// Rejects configuration keys and values that earlier releases accepted, naming their replacement.
-fn check_replaced_keys(table: &toml::Table) -> Result {
-    if let Some(value) = table.get("publication").and_then(toml::Value::as_str) {
-        let replacement = match value {
-            "registry" => Some("publication = [\"crates-io\", \"github\"]"),
-            "github" => Some("publication = [\"github\"]"),
-            _ => None,
-        };
-        return Err(Error::invalid(match replacement {
-            Some(replacement) => format!(
-                "publication is a list of destinations now; replace publication = {value:?} with {replacement}"
-            ),
-            None => format!(
-                "publication is a list of destinations, such as [\"crates-io\", \"github\"], not {value:?}"
-            ),
-        }));
-    }
-    if let Some(value) = table.get("github-release") {
-        let replacement = if value.as_bool() == Some(false) {
-            "replace github-release = false with publication = [\"crates-io\"]"
-        } else {
-            "remove it; publication = [\"crates-io\", \"github\"] is the default"
-        };
-        return Err(Error::invalid(format!(
-            "github-release is replaced by the publication list; {replacement}"
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -450,12 +420,12 @@ pub enum ChangelogFormat {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Configuration {
     /// Where a release goes: `crates-io`, `github`, or both, the default.
-    pub publication: Vec<Publication>,
+    pub destinations: Vec<Destination>,
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
-    /// The repositories that container images are published to, with `publication = [..., "container"]`.
-    pub container: Vec<ContainerConfig>,
+    /// The repositories that container images are published to, with `destinations = [..., "container"]`.
+    pub containers: Vec<ContainerTarget>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
     pub generated_files: Vec<String>,
     /// Other workspace members released with the manifest package, under its version and tag.
@@ -469,8 +439,8 @@ pub struct Configuration {
     pub prepare_command: Option<Vec<String>>,
     pub publish_command: Option<Vec<String>>,
     pub bump_command: Option<Vec<String>>,
-    pub success: Option<Vec<String>>,
-    pub failure: Option<Vec<String>>,
+    pub success_command: Option<Vec<String>>,
+    pub failure_command: Option<Vec<String>>,
     pub runner: Option<Vec<String>>,
     pub workflow: Mode,
     pub manifest: PathBuf,
@@ -493,17 +463,17 @@ pub struct Configuration {
     /// Tags moved to each stable release, such as `["major", "minor"]` for `v1` and `v1.2`.
     pub floating_tags: Option<Vec<crate::git::FloatingTag>>,
     /// Prerelease channels that `version = "<name>"` builds on, such as `[channels.next]`.
-    pub channels: std::collections::BTreeMap<String, ChannelConfig>,
+    pub channels: std::collections::BTreeMap<String, Channel>,
 }
 
 impl Default for Configuration {
     fn default() -> Self {
         Self {
-            publication: vec![Publication::CratesIo, Publication::Github],
+            destinations: vec![Destination::CratesIo, Destination::Github],
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
-            container: Vec::new(),
+            containers: Vec::new(),
             generated_files: Vec::new(),
             crates: Vec::new(),
             version_references: Vec::new(),
@@ -512,8 +482,8 @@ impl Default for Configuration {
             prepare_command: None,
             publish_command: None,
             bump_command: None,
-            success: None,
-            failure: None,
+            success_command: None,
+            failure_command: None,
             runner: None,
             workflow: Mode::Numeric,
             manifest: "Cargo.toml".into(),
@@ -583,14 +553,14 @@ impl Configuration {
 
     /// Whether the release goes to GitHub only, with no crate archive on crates.io.
     pub fn github_only(&self) -> bool {
-        !self.publication.contains(&Publication::CratesIo)
+        !self.destinations.contains(&Destination::CratesIo)
     }
 
     fn validate_containers(&self) -> Result {
-        let publishes = self.publication.contains(&Publication::Container);
-        if publishes != !self.container.is_empty() {
+        let publishes = self.destinations.contains(&Destination::Container);
+        if publishes != !self.containers.is_empty() {
             return Err(Error::invalid(
-                "publication lists \"container\" exactly when rcr.toml has [[container]] tables",
+                "destinations lists \"container\" exactly when rcr.toml has [[containers]] tables",
             ));
         }
         if !publishes {
@@ -598,11 +568,11 @@ impl Configuration {
         }
         if !self.github_release() || self.assets.is_empty() {
             return Err(Error::invalid(
-                "publishing container images needs publication to list \"github\" and assets to select the image files",
+                "publishing container images needs destinations to list \"github\" and assets to select the image files",
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
-        for container in &self.container {
+        for container in &self.containers {
             container.validate()?;
             if !seen.insert((
                 container.registry.to_ascii_lowercase(),
@@ -619,7 +589,7 @@ impl Configuration {
 
     /// Whether the release creates a GitHub Release.
     pub fn github_release(&self) -> bool {
-        self.publication.contains(&Publication::Github)
+        self.destinations.contains(&Destination::Github)
     }
 
     fn hosting_repository(
@@ -633,7 +603,7 @@ impl Configuration {
         self.github_repository_of(root, values)
     }
 
-    /// The GitHub repository from configuration, Actions, or the remote, even without `github` in `publication`.
+    /// The GitHub repository from configuration, Actions, or the remote, even without `github` in `destinations`.
     fn github_repository_of(
         &self,
         root: &Path,
@@ -664,7 +634,6 @@ impl Configuration {
                 let invalid = |error: toml::de::Error| {
                     Error::invalid(format!("invalid rcr configuration: {}", error.message()))
                 };
-                check_replaced_keys(&toml::from_str(&source).map_err(invalid)?)?;
                 toml::from_str(&source).map_err(invalid)?
             }
             Err(error) if explicit.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
@@ -672,13 +641,13 @@ impl Configuration {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut destinations = config.publication.clone();
+        let mut destinations = config.destinations.clone();
         destinations.sort();
         destinations.dedup();
-        if destinations.is_empty() || destinations.len() != config.publication.len() {
+        if destinations.is_empty() || destinations.len() != config.destinations.len() {
             return Err(Error::invalid(format!(
-                "publication lists each destination once, such as [\"crates-io\", \"github\"], not {}",
-                publication_list(&config.publication)
+                "destinations lists each destination once, such as [\"crates-io\", \"github\"], not {}",
+                destination_list(&config.destinations)
             )));
         }
         config.validate_containers()?;
@@ -695,7 +664,7 @@ impl Configuration {
         }
         if config.github_only() && config.publish_command.is_some() {
             return Err(Error::invalid(
-                "publication = [\"github\"] publishes no crate archive, so it forbids publish-command",
+                "destinations = [\"github\"] publishes no crate archive, so it forbids publish-command",
             ));
         }
         if config.github_only() && !config.generated_files.is_empty() {
@@ -728,8 +697,8 @@ impl Configuration {
             return Err(Error::invalid("runner requires nonempty program argv"));
         }
         for argv in [
-            &config.success,
-            &config.failure,
+            &config.success_command,
+            &config.failure_command,
             &config.prepare_command,
             &config.publish_command,
             &config.bump_command,
@@ -811,15 +780,15 @@ impl Configuration {
                 )));
             }
             config.check_channel(&channel_name)?;
-            let mut destinations = channel.publication.clone();
+            let mut destinations = channel.destinations.clone();
             destinations.sort();
             destinations.dedup();
-            if destinations.len() != channel.publication.len()
-                || !destinations.contains(&Publication::Github)
+            if destinations.len() != channel.destinations.len()
+                || !destinations.contains(&Destination::Github)
             {
                 return Err(Error::invalid(format!(
-                    "channel {name:?} publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not {}",
-                    publication_list(&channel.publication)
+                    "channel {name:?} publishes GitHub prereleases: destinations = [\"github\"], the default, or [\"crates-io\", \"github\"], not {}",
+                    destination_list(&channel.destinations)
                 )));
             }
             if channel.keep == Some(0) {
@@ -827,14 +796,14 @@ impl Configuration {
                     "channel {name:?} needs keep = 1 or more, the number of newest builds to keep; leave keep out to keep every build"
                 )));
             }
-            if channel.keep.is_some() && channel.publication.contains(&Publication::CratesIo) {
+            if channel.keep.is_some() && channel.destinations.contains(&Destination::CratesIo) {
                 return Err(Error::invalid(format!(
                     "channel {name:?} publishes to crates.io, whose versions point at their build tags, so it keeps every build; remove keep"
                 )));
             }
-            if channel.publication.contains(&Publication::CratesIo) && config.github_only() {
+            if channel.destinations.contains(&Destination::CratesIo) && config.github_only() {
                 return Err(Error::invalid(format!(
-                    "channel {name:?} publishes to crates.io, which needs crates-io in publication"
+                    "channel {name:?} publishes to crates.io, which needs crates-io in destinations"
                 )));
             }
         }
@@ -1153,7 +1122,7 @@ impl Configuration {
     pub(crate) fn channel_publishes_crates(&self, channel: &PrereleaseChannel) -> bool {
         self.channels
             .get(channel.name())
-            .is_some_and(|declared| declared.publication.contains(&Publication::CratesIo))
+            .is_some_and(|declared| declared.destinations.contains(&Destination::CratesIo))
     }
 
     /// A declared channel by name; an undeclared name lists the declared ones.
@@ -1356,7 +1325,7 @@ fn publisher(
                 "verification requires an existing test registry",
             ));
         }
-        return Ok(Arc::new(LocalRegistry::new(path)?));
+        return Ok(Arc::new(SimulatedRegistry::new(path)?));
     }
     Ok(Arc::new(CratesIoPublisher::new()?))
 }
@@ -2009,7 +1978,7 @@ fn verify(
                 &commit,
                 "2000/01/01",
             )?;
-            crate::testing::DirectoryReleaseHost::new(directory)?.verify(
+            crate::testing::SimulatedReleaseHost::new(directory)?.verify(
                 &release,
                 &commit,
                 metadata["notes"]
@@ -2225,7 +2194,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         }
         if !config.download.is_empty() {
             return Err(Error::invalid(
-                "download requires publication = [\"github\"] and nonempty assets",
+                "download requires destinations = [\"github\"] and nonempty assets",
             ));
         }
         if config.github_only() {
@@ -2236,7 +2205,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         } else {
             if !config.assets.is_empty() {
                 return Err(Error::invalid(
-                    "binary asset configuration requires publication = [\"github\"]",
+                    "binary asset configuration requires destinations = [\"github\"]",
                 ));
             }
             let package = CargoPackage::from_manifest(root.join(&config.manifest))?
@@ -2293,7 +2262,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         } else {
             GitHubReleaseHost::new(name)?
         };
-        workflow = workflow.release_notes(Arc::new(GitHubPullRequestNotes::new(
+        workflow = workflow.release_notes(Arc::new(GitHubReleaseNotes::new(
             Arc::new(GitHistory::new((*repository).clone())),
             github,
         )));
@@ -2381,17 +2350,17 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         ));
     }
     if let Some(path) = cli.test_host {
-        workflow.components.host = Some(Arc::new(crate::testing::DirectoryReleaseHost::new(
+        workflow.components.host = Some(Arc::new(crate::testing::SimulatedReleaseHost::new(
             root.join(path),
         )?));
     }
-    if !config.container.is_empty() {
+    if !config.containers.is_empty() {
         let inner =
             workflow.components.host.take().ok_or_else(|| {
                 Error::invalid("container publication needs a GitHub release host")
             })?;
         let mut targets = Vec::new();
-        for container in &config.container {
+        for container in &config.containers {
             let registry = crate::container::registry::HttpRegistry::new(
                 &container.registry,
                 &container.repository,
@@ -2453,8 +2422,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             .observers
             .push(Arc::new(crate::execution::CommandCallbacks {
                 root: root.clone(),
-                success: config.success,
-                failure: config.failure,
+                success_command: config.success_command,
+                failure_command: config.failure_command,
             }));
     }
     configure(&mut workflow)?;
@@ -2716,37 +2685,41 @@ mod tests {
             fs::write(project.root().join("rcr.toml"), source)?;
             Configuration::load(project.root(), None)
         };
-        let head = "publication = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
-        let ghcr = "[[container]]\nregistry = \"ghcr.io\"\nrepository = \"owner/image\"\nimages = [\"*-amd64.tar.gz\", \"*-arm64.tar.gz\"]\n";
-        let acr = "[[container]]\nregistry = \"example.azurecr.io\"\nrepository = \"image\"\nimages = [\"*.tar.gz\"]\nauth = \"variables\"\nusername-variable = \"ACR_USER\"\ntoken-variable = \"ACR_TOKEN\"\n";
+        let head = "destinations = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
+        let ghcr = "[[containers]]\nregistry = \"ghcr.io\"\nrepository = \"owner/image\"\nimages = [\"*-amd64.tar.gz\", \"*-arm64.tar.gz\"]\n";
+        let acr = "[[containers]]\nregistry = \"example.azurecr.io\"\nrepository = \"image\"\nimages = [\"*.tar.gz\"]\nauth = \"variables\"\nusername-variable = \"ACR_USER\"\ntoken-variable = \"ACR_TOKEN\"\n";
         let config = load(&format!("{head}{ghcr}{acr}"))?;
         assert_eq!(
-            config.publication,
-            [Publication::Github, Publication::Container]
+            config.destinations,
+            [Destination::Github, Destination::Container]
         );
-        let names: Vec<String> = config.container.iter().map(ContainerConfig::name).collect();
+        let names: Vec<String> = config
+            .containers
+            .iter()
+            .map(ContainerTarget::name)
+            .collect();
         assert_eq!(names, ["ghcr.io/owner/image", "example.azurecr.io/image"]);
-        assert_eq!(config.container[0].auth, ContainerAuth::GithubToken);
-        assert_eq!(config.container[1].auth, ContainerAuth::Variables);
-        assert_eq!(config.container[0].images.len(), 2);
+        assert_eq!(config.containers[0].auth, ContainerAuth::GithubToken);
+        assert_eq!(config.containers[1].auth, ContainerAuth::Variables);
+        assert_eq!(config.containers[0].images.len(), 2);
         for (source, message) in [
             (
                 head.to_owned(),
-                "exactly when rcr.toml has [[container]] tables",
+                "exactly when rcr.toml has [[containers]] tables",
             ),
             (
-                format!("publication = [\"github\"]\n{ghcr}"),
-                "exactly when rcr.toml has [[container]] tables",
+                format!("destinations = [\"github\"]\n{ghcr}"),
+                "exactly when rcr.toml has [[containers]] tables",
             ),
             (
                 format!(
-                    "publication = [\"crates-io\", \"container\"]\nassets = [\"dist/*\"]\n{ghcr}"
+                    "destinations = [\"crates-io\", \"container\"]\nassets = [\"dist/*\"]\n{ghcr}"
                 ),
-                "needs publication to list",
+                "needs destinations to list",
             ),
             (
-                format!("publication = [\"github\", \"container\"]\n{ghcr}"),
-                "needs publication to list",
+                format!("destinations = [\"github\", \"container\"]\n{ghcr}"),
+                "needs destinations to list",
             ),
             (
                 format!("{head}{ghcr}{ghcr}"),
@@ -2799,7 +2772,7 @@ mod tests {
 
     #[test]
     fn container_credentials_come_from_the_named_variables_only_when_both_are_set() {
-        let container = |auth, user: Option<&str>, token: Option<&str>| ContainerConfig {
+        let container = |auth, user: Option<&str>, token: Option<&str>| ContainerTarget {
             registry: "example.com".to_owned(),
             repository: "image".to_owned(),
             images: vec!["*".to_owned()],
@@ -2827,12 +2800,12 @@ mod tests {
     #[test]
     fn the_github_token_goes_only_to_ghcr_io() -> Result {
         let project = GitProject::cargo_library()?;
-        let head = "publication = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
+        let head = "destinations = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n";
         let variables =
             "auth = \"variables\"\nusername-variable = \"USER\"\ntoken-variable = \"TOKEN\"\n";
         let load = |registry: &str, auth: &str| {
             let source = format!(
-                "{head}[[container]]\nregistry = \"{registry}\"\nrepository = \"owner/image\"\nimages = [\"*.tar.gz\"]\n{auth}"
+                "{head}[[containers]]\nregistry = \"{registry}\"\nrepository = \"owner/image\"\nimages = [\"*.tar.gz\"]\n{auth}"
             );
             fs::write(project.root().join("rcr.toml"), source)?;
             Configuration::load(project.root(), None)
@@ -2840,7 +2813,7 @@ mod tests {
         let environment = |name: &str| Some(name.to_owned());
         for registry in ["ghcr.io", "GHCR.io"] {
             for auth in ["", "auth = \"github-token\"\n"] {
-                let container = load(registry, auth)?.container.remove(0);
+                let container = load(registry, auth)?.containers.remove(0);
                 assert!(container.credentials_from(environment).is_some());
             }
         }
@@ -2861,7 +2834,7 @@ mod tests {
                 );
                 assert!(error.contains(&expected), "{error}");
             }
-            let mut container = load(registry, variables)?.container.remove(0);
+            let mut container = load(registry, variables)?.containers.remove(0);
             assert!(container.credentials_from(environment).is_some());
             // A configuration built in code skips validation.
             container.auth = ContainerAuth::GithubToken;
@@ -2871,7 +2844,7 @@ mod tests {
     }
 
     #[test]
-    fn publication_lists_the_destinations_of_a_release() -> Result {
+    fn destinations_list_where_a_release_goes() -> Result {
         let project = GitProject::cargo_library()?;
         let load = |source: &str| {
             fs::write(project.root().join("rcr.toml"), source)?;
@@ -2879,51 +2852,48 @@ mod tests {
         };
         let default = load("")?;
         assert_eq!(
-            default.publication,
-            [Publication::CratesIo, Publication::Github]
+            default.destinations,
+            [Destination::CratesIo, Destination::Github]
         );
         assert!(!default.github_only() && default.github_release());
-        let both = load("publication = [\"github\", \"crates-io\"]\n")?;
+        let both = load("destinations = [\"github\", \"crates-io\"]\n")?;
         assert!(!both.github_only() && both.github_release());
-        let github = load("publication = [\"github\"]\n")?;
+        let github = load("destinations = [\"github\"]\n")?;
         assert!(github.github_only() && github.github_release());
-        let crates_io = load("publication = [\"crates-io\"]\n")?;
+        let crates_io = load("destinations = [\"crates-io\"]\n")?;
         assert!(!crates_io.github_only() && !crates_io.github_release());
         assert_eq!(
-            publication_list(&default.publication),
+            destination_list(&default.destinations),
             "[\"crates-io\", \"github\"]"
         );
         for (source, message) in [
             (
-                "publication = \"github\"\n",
-                "publication is a list of destinations now; replace publication = \"github\" with publication = [\"github\"]",
+                "destinations = []\n",
+                "destinations lists each destination once, such as [\"crates-io\", \"github\"], not []",
             ),
             (
-                "publication = \"registry\"\n",
-                "publication is a list of destinations now; replace publication = \"registry\" with publication = [\"crates-io\", \"github\"]",
-            ),
-            (
-                "publication = \"gitlab\"\n",
-                "publication is a list of destinations, such as [\"crates-io\", \"github\"], not \"gitlab\"",
-            ),
-            (
-                "github-release = false\n",
-                "github-release is replaced by the publication list; replace github-release = false with publication = [\"crates-io\"]",
-            ),
-            (
-                "github-release = true\n",
-                "github-release is replaced by the publication list; remove it; publication = [\"crates-io\", \"github\"] is the default",
-            ),
-            (
-                "publication = []\n",
-                "publication lists each destination once, such as [\"crates-io\", \"github\"], not []",
-            ),
-            (
-                "publication = [\"crates-io\", \"crates-io\"]\n",
-                "publication lists each destination once, such as [\"crates-io\", \"github\"], not [\"crates-io\", \"crates-io\"]",
+                "destinations = [\"crates-io\", \"crates-io\"]\n",
+                "destinations lists each destination once, such as [\"crates-io\", \"github\"], not [\"crates-io\", \"crates-io\"]",
             ),
         ] {
             assert_eq!(load(source).unwrap_err().to_string(), message, "{source}");
+        }
+        for (source, key) in [
+            ("publication = [\"github\"]\n", "publication"),
+            ("github-release = false\n", "github-release"),
+            ("success = [\"notify\"]\n", "success"),
+            ("failure = [\"notify\"]\n", "failure"),
+            ("[[container]]\n", "container"),
+            (
+                "[channels.next]\npublication = [\"github\"]\n",
+                "publication",
+            ),
+        ] {
+            let message = load(source).unwrap_err().to_string();
+            assert!(
+                message.contains(&format!("unknown field `{key}`")),
+                "{message}"
+            );
         }
         Ok(())
     }
@@ -2932,17 +2902,17 @@ mod tests {
     fn downloads_require_binary_github_releases_and_replace_the_package_command() -> Result {
         let project = GitProject::cargo_library()?;
         let root = project.root().to_str().unwrap();
-        let github = "publication = [\"github\"]\ngithub-repository = \"owner/repo\"\n";
+        let github = "destinations = [\"github\"]\ngithub-repository = \"owner/repo\"\n";
         let check = "artifact-check-command = [\"true\"]\nassets = [\"target/in/*\"]\n";
         let artifact = "[[download]]\nartifact = \"binary-*\"\ninto = \"target/in\"\n";
         for (config, message) in [
             (
                 artifact.to_owned(),
-                "download requires publication = [\"github\"]",
+                "download requires destinations = [\"github\"]",
             ),
             (
                 format!("{github}{artifact}"),
-                "download requires publication = [\"github\"]",
+                "download requires destinations = [\"github\"]",
             ),
             (
                 format!("{github}{check}"),
@@ -3018,7 +2988,7 @@ mod tests {
             config.hosting_repository(root, &|key| values.get(key).cloned())?,
             Some("override/project".into())
         );
-        config.publication = vec![Publication::CratesIo];
+        config.destinations = vec![Destination::CratesIo];
         assert_eq!(config.hosting_repository(root, &|_| None)?, None);
         Ok(())
     }
@@ -3057,7 +3027,7 @@ mod tests {
                 "crates needs the numeric workflow",
             ),
             (
-                "publication = [\"github\"]\ncrates = [\"core\"]\n",
+                "destinations = [\"github\"]\ncrates = [\"core\"]\n",
                 "crates.io publication",
             ),
             (
@@ -3109,7 +3079,7 @@ mod tests {
         let root = project.root();
         let git = Git::new(root, "master", "origin")?;
         let host =
-            crate::testing::DirectoryReleaseHost::new(project.temporary_directory().join("host"))?;
+            crate::testing::SimulatedReleaseHost::new(project.temporary_directory().join("host"))?;
         let tags = ["v0.1.0-next.1", "v0.1.0-next.2", "v0.1.0-next.3", "v0.1.0"];
         for tag in tags {
             crate::command::run(root, "git", &["tag", tag])?;
@@ -3189,7 +3159,7 @@ mod tests {
             ("[channels.next]\nkeep = \"all\"\n", "invalid type"),
             ("[channels.next]\nretain = 2\n", "unknown field"),
             (
-                "[channels.next]\npublication = [\"crates-io\", \"github\"]\nkeep = 3\n",
+                "[channels.next]\ndestinations = [\"crates-io\", \"github\"]\nkeep = 3\n",
                 "channel \"next\" publishes to crates.io, whose versions point at their build tags, so it keeps every build; remove keep",
             ),
             (
@@ -3197,20 +3167,20 @@ mod tests {
                 "channel \"next\" needs keep = 1 or more, the number of newest builds to keep; leave keep out to keep every build",
             ),
             (
-                "[channels.next]\npublication = [\"crates-io\"]\n",
-                "channel \"next\" publishes GitHub prereleases: publication = [\"github\"], the default, or [\"crates-io\", \"github\"], not [\"crates-io\"]",
+                "[channels.next]\ndestinations = [\"crates-io\"]\n",
+                "channel \"next\" publishes GitHub prereleases: destinations = [\"github\"], the default, or [\"crates-io\", \"github\"], not [\"crates-io\"]",
             ),
-            ("[channels.next]\npublication = []\n", "not []"),
+            ("[channels.next]\ndestinations = []\n", "not []"),
             (
-                "[channels.next]\npublication = [\"github\", \"github\"]\n",
+                "[channels.next]\ndestinations = [\"github\", \"github\"]\n",
                 "not [\"github\", \"github\"]",
             ),
             (
-                "publication = [\"github\"]\n[channels.next]\npublication = [\"crates-io\", \"github\"]\n",
-                "channel \"next\" publishes to crates.io, which needs crates-io in publication",
+                "destinations = [\"github\"]\n[channels.next]\ndestinations = [\"crates-io\", \"github\"]\n",
+                "channel \"next\" publishes to crates.io, which needs crates-io in destinations",
             ),
             (
-                "[channels.next]\npublication = [\"registry\"]\n",
+                "[channels.next]\ndestinations = [\"registry\"]\n",
                 "unknown variant",
             ),
             (
@@ -3242,18 +3212,18 @@ mod tests {
         // An empty declaration is a GitHub-only channel.
         fs::write(
             root.join("rcr.toml"),
-            "[channels.next]\n[channels.nightly]\npublication = [\"github\"]\n",
+            "[channels.next]\n[channels.nightly]\ndestinations = [\"github\"]\n",
         )?;
         let config = Configuration::load(root, None)?;
-        assert_eq!(config.channels["next"], ChannelConfig::default());
+        assert_eq!(config.channels["next"], Channel::default());
         assert_eq!(config.channels["next"].keep, None);
         let next = PrereleaseChannel::new("next")?;
         assert!(!config.channel_publishes_crates(&next));
         // A channel may also publish its builds to crates.io, in either order.
-        for publication in ["[\"crates-io\", \"github\"]", "[\"github\", \"crates-io\"]"] {
+        for destinations in ["[\"crates-io\", \"github\"]", "[\"github\", \"crates-io\"]"] {
             fs::write(
                 root.join("rcr.toml"),
-                format!("[channels.next]\npublication = {publication}\n"),
+                format!("[channels.next]\ndestinations = {destinations}\n"),
             )?;
             assert!(Configuration::load(root, None)?.channel_publishes_crates(&next));
         }
@@ -3264,7 +3234,7 @@ mod tests {
         );
         fs::write(
             root.join("rcr.toml"),
-            "[channels.next]\n[channels.nightly]\npublication = [\"github\"]\n",
+            "[channels.next]\n[channels.nightly]\ndestinations = [\"github\"]\n",
         )?;
         let config = Configuration::load(root, None)?;
         assert_eq!(config.resolve(None)?, (None, None));

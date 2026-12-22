@@ -14,7 +14,7 @@ fn consumer_facade_uses_production_configuration_and_isolates_both_destinations(
         engine::{Analyzed, Edited, Hosted, NextEdited},
         execution::ExecutionContext,
         hooks::LifecycleHook,
-        testing::{CopySelection, GitProject, ReleaseFixture},
+        testing::{CopySelection, GitProject, ReleaseTestProject},
     };
     use std::{
         fs,
@@ -60,7 +60,7 @@ fn consumer_facade_uses_production_configuration_and_isolates_both_destinations(
             ),
         )
     };
-    let mut fixture = ReleaseFixture::new(copied()?)?;
+    let mut fixture = ReleaseTestProject::new(copied()?)?;
     let version = fixture.project.root().join("VERSION");
     fixture.configure_workflow(move |workflow| {
         workflow.hooks.prepare = workflow.hooks.prepare.with(VersionFile(version.clone()));
@@ -82,7 +82,7 @@ fn consumer_facade_uses_production_configuration_and_isolates_both_destinations(
             .remote_file("--help", Path::new("Cargo.toml"))
             .is_err()
     );
-    let subprocess = ReleaseFixture::new(copied()?)?;
+    let subprocess = ReleaseTestProject::new(copied()?)?;
     let output = subprocess.process(Path::new(env!("CARGO_BIN_EXE_rcr")), &[], &["release"])?;
     assert_eq!(output["verification"]["status"], "verified");
     assert!(

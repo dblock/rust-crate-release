@@ -18,17 +18,17 @@
 
 ## Isolated Consumers
 
-For a full release test, use [`ReleaseFixture`](releases.md#test-a-consumer-release). Its parts are in the `testing` module:
+For a full release test, use [`ReleaseTestProject`](releases.md#test-a-consumer-release). Its parts are in the `testing` module:
 
 - `GitProject::new(files)` creates a temporary repository with a bare `origin`. `cargo_library()` supplies a small Cargo project.
 - `copy_project` copies a directory, and `copy_project_selected` copies a `CopySelection::Glob` or `CopySelection::Paths`. Git metadata is skipped, links are refused and existing files are never overwritten.
-- `LocalRegistry` and `DirectoryReleaseHost` keep uploads in a directory and count changes.
+- `SimulatedRegistry` and `SimulatedReleaseHost` keep uploads in a directory and count changes.
 
 They do not change your global Git settings, sandbox untrusted code or publish anything.
 
 ## Container Images
 
-The `container` module publishes images to any OCI registry, such as `ghcr.io`, Docker Hub or an Azure container registry. Releases use it for [`[[container]]` tables](cli.md#container-images).
+The `container` module publishes images to any OCI registry, such as `ghcr.io`, Docker Hub or an Azure container registry. Releases use it for [`[[containers]]` tables](cli.md#container-images).
 
 Give one image file per platform, and publish them as one index:
 

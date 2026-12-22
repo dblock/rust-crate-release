@@ -8,7 +8,7 @@ use rust_crate_release::{
     package::{Artifact, CargoPackage, PackageProject},
     registry::PackagePublisher,
     semantic::{CommitAnalyzer, ConventionalCommits, ReleaseRule, ReleaseType, SemanticCommit},
-    testing::{DirectoryReleaseHost, GitProject, LocalRegistry},
+    testing::{GitProject, SimulatedRegistry, SimulatedReleaseHost},
 };
 use std::{fmt::Write, fs, hint::black_box, time::Duration};
 
@@ -136,8 +136,8 @@ fn archives(criterion: &mut Criterion) {
         "2026/11/12",
     )
     .unwrap();
-    let host = DirectoryReleaseHost::new(project.temporary_directory().join("hosting")).unwrap();
-    let registry = LocalRegistry::new(project.temporary_directory().join("registry")).unwrap();
+    let host = SimulatedReleaseHost::new(project.temporary_directory().join("hosting")).unwrap();
+    let registry = SimulatedRegistry::new(project.temporary_directory().join("registry")).unwrap();
     host.publish(&release, release.source_commit(), "- Benchmark.", &artifact)
         .unwrap();
     registry

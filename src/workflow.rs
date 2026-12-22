@@ -15,7 +15,7 @@ pub trait Step<Input>: Send + Sync {
 }
 
 pub trait WorkflowObserver: Send + Sync {
-    fn success(&self, _execution: &ExecutionContext) -> Result {
+    fn on_success(&self, _execution: &ExecutionContext) -> Result {
         Ok(())
     }
     fn before(&self, _execution: &ExecutionContext) -> Result {
@@ -24,7 +24,7 @@ pub trait WorkflowObserver: Send + Sync {
     fn after(&self, _execution: &ExecutionContext) -> Result {
         Ok(())
     }
-    fn failure(&self, _execution: &ExecutionContext, _error: &Error) -> Result {
+    fn on_failure(&self, _execution: &ExecutionContext, _error: &Error) -> Result {
         Ok(())
     }
 }
@@ -152,13 +152,13 @@ impl<I: 'static, O: 'static> Workflow<I, O> {
         };
         let result = (self.runner)(input, &mut invocation).and_then(|output| {
             for observer in &invocation.observers {
-                observer.success(&invocation.execution)?;
+                observer.on_success(&invocation.execution)?;
             }
             Ok(output)
         });
         if let Err(error) = &result {
             for observer in &invocation.observers {
-                if let Err(report_error) = observer.failure(&invocation.execution, error) {
+                if let Err(report_error) = observer.on_failure(&invocation.execution, error) {
                     eprintln!("failure observer failed: {report_error}");
                 }
             }
@@ -207,11 +207,11 @@ mod tests {
     fn terminal_success_runs_once_and_callback_failures_keep_the_original_error() -> Result {
         struct Terminal(Arc<Mutex<Vec<&'static str>>>);
         impl WorkflowObserver for Terminal {
-            fn success(&self, _: &ExecutionContext) -> Result {
+            fn on_success(&self, _: &ExecutionContext) -> Result {
                 self.0.lock().unwrap().push("success");
                 Err(Error::invalid("terminal success failed"))
             }
-            fn failure(&self, _: &ExecutionContext, _: &Error) -> Result {
+            fn on_failure(&self, _: &ExecutionContext, _: &Error) -> Result {
                 self.0.lock().unwrap().push("failure");
                 Err(Error::invalid("secondary reporting failure"))
             }
@@ -261,7 +261,7 @@ mod tests {
                 Ok(())
             }
         }
-        fn failure(&self, execution: &ExecutionContext, _: &Error) -> Result {
+        fn on_failure(&self, execution: &ExecutionContext, _: &Error) -> Result {
             self.events.lock().unwrap().push(execution.clone());
             if self.fail_report {
                 Err(Error::invalid("reporter"))

@@ -67,7 +67,7 @@ An advanced alternative to Actions.
 1. Start with a clean, up-to-date checkout of the default branch with full history.
 2. Commit the version and `Cargo.lock`, with release notes if you keep a handwritten changelog.
 3. Configure your Git identity and push access, and check that branch and tag rules allow release pushes.
-4. Supply a crates.io token as `CARGO_REGISTRY_TOKEN`. rcr does not read what `cargo login` saved. For a GitHub remote, also run `gh auth login`, or set `publication = ["crates-io"]` to skip GitHub Releases.
+4. Supply a crates.io token as `CARGO_REGISTRY_TOKEN`. rcr does not read what `cargo login` saved. For a GitHub remote, also run `gh auth login`, or set `destinations = ["crates-io"]` to skip GitHub Releases.
 
 ```sh
 rcr release
@@ -100,7 +100,7 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 
 | Setting | Use It To |
 | --- | --- |
-| `publication` | Choose the destinations: `crates-io`, `github` and `container`. The default is `["crates-io", "github"]`. `["github"]` makes a [GitHub-only release](#github-only-releases), and `["crates-io"]` skips the GitHub Release. |
+| `destinations` | Choose the destinations: `crates-io`, `github` and `container`. The default is `["crates-io", "github"]`. `["github"]` makes a [GitHub-only release](#github-only-releases), and `["crates-io"]` skips the GitHub Release. |
 | `manifest` | Release another package, such as `"crates/widget/Cargo.toml"`. It needs an explicit version. |
 | `crates` | Release [several crates](#several-crates-per-release) together. |
 | `next-version` | Choose the next development version: `patch` (default), `minor`, `major`, `disabled` or a higher exact version. |
@@ -118,21 +118,21 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `generated-files` | Allow generated files in the [crate archive](#archive-contents). |
 | `assets`, `package-command`, `artifact-check-command` | Attach your own [binaries](#github-only-binary-releases) to a GitHub-only release. |
 | `[[download]]` | [Download files](#download-files-built-elsewhere) built elsewhere. |
-| `[[container]]` | Publish [container images](#container-images). |
-| `prepare-command`, `bump-command`, `publish-command`, `success`, `failure` | Run [project commands](actions.md#customize-release-phases). |
+| `[[containers]]` | Publish [container images](#container-images). |
+| `prepare-command`, `bump-command`, `publish-command`, `success-command`, `failure-command` | Run [project commands](actions.md#customize-release-phases). |
 | `validation` | Replace the checks run before publication. |
 | `runner` | Use a [project runner](#project-runners). |
 | `timezone` | Set the time zone of the release date, `UTC` by default. |
 | `artifact-directory` | Choose where artifacts are kept. A directory in the source tree must be Git-ignored. `--artifact-directory` overrides it. |
 | `verification-attempts`, `verification-delay-seconds` | Retry while the registry does not show the version: 1 to 60 attempts, 0 to 60 seconds apart. |
 
-The order of `publication` does not matter. An empty list or a repeated destination fails.
+The order of `destinations` does not matter. An empty list or a repeated destination fails.
 
 ### Default Settings
 
 ```toml
 workflow = "numeric"
-publication = ["crates-io", "github"]
+destinations = ["crates-io", "github"]
 manifest = "Cargo.toml"
 remote = "origin"
 timezone = "UTC"
@@ -182,11 +182,11 @@ A channel publishes a build of every tested commit, such as `0.2.0-next.14`, wit
 [channels.next]
 ```
 
-A name has lowercase letters, digits and hyphens, starts with a letter, and is not a version word such as `patch`. A channel publishes GitHub prereleases. To publish each build to crates.io too, list both destinations. A channel with only `["crates-io"]` fails, and publishing to crates.io needs `crates-io` in the release `publication` too.
+A name has lowercase letters, digits and hyphens, starts with a letter, and is not a version word such as `patch`. A channel publishes GitHub prereleases. To publish each build to crates.io too, list both destinations. A channel with only `["crates-io"]` fails, and publishing to crates.io needs `crates-io` in the release `destinations` too.
 
 ```toml
 [channels.next]
-publication = ["crates-io", "github"]
+destinations = ["crates-io", "github"]
 ```
 
 crates.io versions are permanent, and nothing removes them. Prefer a GitHub-only channel unless consumers need the crate from crates.io.
@@ -244,13 +244,13 @@ The crates share one version, one `vX.Y.Z` tag and one GitHub Release, named aft
 - Run a stopped release again to continue. A crate already published with the same bytes is reused. Different bytes stop the release.
 - The GitHub Release attaches only the `manifest` archive. Every crate is verified, and [attested](actions.md#attest-build-provenance) if you ask. To check one later, run `rcr verify` with its name and archive.
 
-`crates` needs the numeric workflow and crates.io publication. It does not work with `publication = ["github"]`, `publish-command` or an archive override. A crate that depends on another crate of the release skips the isolated consumer check, because that dependency is not in a registry yet.
+`crates` needs the numeric workflow and crates.io publication. It does not work with `destinations = ["github"]`, `publish-command` or an archive override. A crate that depends on another crate of the release skips the isolated consumer check, because that dependency is not in a registry yet.
 
 ### Repository Discovery
 
 The default branch is never assumed to be the current one. `default-branch` overrides discovery. Actions uses `RCR_DEFAULT_BRANCH` from the caller, then `repository.default_branch` of `GITHUB_EVENT_PATH`. Otherwise rcr asks the remote for its HEAD, and if that fails, set `default-branch`.
 
-The GitHub repository comes from `GITHUB_REPOSITORY` in github.com Actions, otherwise from the remote URL (HTTPS, SSH or Git). Other remotes get no GitHub Release. `github-repository` overrides discovery, and `publication = ["crates-io"]` disables GitHub Releases even with it set. rcr authenticates with `GH_TOKEN`, `GITHUB_TOKEN` or `gh`. It never configures crates.io publishers or repository protections during a release.
+The GitHub repository comes from `GITHUB_REPOSITORY` in github.com Actions, otherwise from the remote URL (HTTPS, SSH or Git). Other remotes get no GitHub Release. `github-repository` overrides discovery, and `destinations = ["crates-io"]` disables GitHub Releases even with it set. rcr authenticates with `GH_TOKEN`, `GITHUB_TOKEN` or `gh`. It never configures crates.io publishers or repository protections during a release.
 
 ### Patch Branches
 
@@ -272,7 +272,7 @@ Floating tags let users follow a release line, such as `owner/action@v1`. They a
 floating-tags = ["major", "minor"]
 ```
 
-`major` is `vX` and `minor` is `vX.Y`. After the release tag and GitHub Release exist, rcr moves them to the release commit. It works with every `publication` and with semantic releases.
+`major` is `vX` and `minor` is `vX.Y`. After the release tag and GitHub Release exist, rcr moves them to the release commit. It works with any `destinations` list and with semantic releases.
 
 - Prereleases and channel builds move no floating tag.
 - A tag never moves backward. A patch of an older line, such as `1.0.1` after `1.1.0`, moves `v1.0` and leaves `v1`.
@@ -318,7 +318,7 @@ See [Cargo Packages](cargo.md#archive-contents) for details.
 Release a version without crates.io:
 
 ```toml
-publication = ["github"]
+destinations = ["github"]
 manifest = "crates/widget/Cargo.toml"
 ```
 
@@ -335,7 +335,7 @@ On failure, check the remote commits, tags and GitHub Releases, then retry with 
 Add your own packaging, checking and assets:
 
 ```toml
-publication = ["github"]
+destinations = ["github"]
 manifest = "crates/widget/Cargo.toml"
 package-command = ["cargo", "xtask", "package"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
@@ -355,7 +355,7 @@ The check command must test the retained files, not rebuild them or use the orig
 
 It runs before tagging and again when assets are reused. Commands must not change sources, and a changed checked file is detected. `--archive` is not supported.
 
-Published assets are never replaced, and uploads are never retried automatically. After an uncertain upload, check GitHub before you retry. To check a release later, keep the inventory beside its assets and run, with `publication = ["github"]` and `github-repository` set:
+Published assets are never replaced, and uploads are never retried automatically. After an uncertain upload, check GitHub before you retry. To check a release later, keep the inventory beside its assets and run, with `destinations = ["github"]` and `github-repository` set:
 
 ```sh
 rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json
@@ -363,19 +363,19 @@ rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.ass
 
 ### Container Images
 
-A GitHub release can publish container images. Add `container` to `publication`, select the image files with `assets`, and describe each repository:
+A GitHub release can publish container images. Add `container` to `destinations`, select the image files with `assets`, and describe each repository:
 
 ```toml
-publication = ["github", "container"]
+destinations = ["github", "container"]
 package-command = ["cargo", "xtask", "package"]
 assets = ["target/package/*"]
 
-[[container]]
+[[containers]]
 registry = "ghcr.io"
 repository = "owner/widget"
 images = ["*-linux-amd64.tar.gz", "*-linux-arm64.tar.gz"]
 
-[[container]]
+[[containers]]
 registry = "widget.azurecr.io"
 repository = "widget"
 images = ["*-linux-amd64.tar.gz", "*-linux-arm64.tar.gz"]
@@ -400,7 +400,7 @@ Images are published after the GitHub Release and read back. Repositories are in
 A binary release can include files built by other jobs, from earlier releases or from the web. rcr downloads them after the release commit, before `package-command`:
 
 ```toml
-publication = ["github"]
+destinations = ["github"]
 artifact-check-command = ["cargo", "xtask", "artifact-check", "--package-dir", "{artifact-directory}"]
 assets = ["target/release-assets/*"]
 
