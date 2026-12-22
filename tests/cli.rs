@@ -1,10 +1,31 @@
 #[path = "support/cli.rs"]
 mod fixture;
 
-#[test]
-fn source_executable_uses_the_shared_release_fixtures() -> Result<(), Box<dyn std::error::Error>> {
-    fixture::check(std::path::Path::new(env!("CARGO_BIN_EXE_rcr")))
+const SHARDS: usize = 6;
+
+macro_rules! shards {
+    ($($index:literal $source:ident $runner:ident),*) => {$(
+        #[test]
+        fn $source() -> Result<(), Box<dyn std::error::Error>> {
+            fixture::check_shard(std::path::Path::new(env!("CARGO_BIN_EXE_rcr")), $index, SHARDS)
+        }
+
+        #[test]
+        fn $runner() -> Result<(), Box<dyn std::error::Error>> {
+            let (_project, binary) = project_runner($index)?;
+            fixture::check_shard(&binary, $index, SHARDS)
+        }
+    )*};
 }
+
+shards!(
+    0 source_executable_shard_1 project_runner_shard_1,
+    1 source_executable_shard_2 project_runner_shard_2,
+    2 source_executable_shard_3 project_runner_shard_3,
+    3 source_executable_shard_4 project_runner_shard_4,
+    4 source_executable_shard_5 project_runner_shard_5,
+    5 source_executable_shard_6 project_runner_shard_6
+);
 
 #[test]
 fn consumer_facade_uses_production_configuration_and_isolates_both_destinations()
@@ -94,10 +115,10 @@ fn consumer_facade_uses_production_configuration_and_isolates_both_destinations(
     Ok(())
 }
 
-#[test]
-fn configured_project_runner_keeps_hooks_through_cli_and_actions()
--> Result<(), Box<dyn std::error::Error>> {
-    use rust_crate_release::testing::GitProject;
+/// Builds a runner with its own package name, so that concurrent tests can share the target.
+fn project_runner(
+    number: usize,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
     use std::{fs, path::Path, process::Command};
 
     let project = tempfile::tempdir()?;
@@ -106,7 +127,7 @@ fn configured_project_runner_keeps_hooks_through_cli_and_actions()
     fs::write(
         project.path().join("Cargo.toml"),
         format!(
-            "[package]\nname = \"project-release-runner\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nrust-crate-release = {{ path = {:?} }}\n",
+            "[package]\nname = \"project-release-runner-{number}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nrust-crate-release = {{ path = {:?} }}\n",
             sdk
         ),
     )?;
@@ -143,9 +164,19 @@ fn main() -> std::process::ExitCode {
         String::from_utf8_lossy(&build.stderr)
     );
     let binary = target.join("debug").join(format!(
-        "project-release-runner{}",
+        "project-release-runner-{number}{}",
         std::env::consts::EXE_SUFFIX
     ));
+    Ok((project, binary))
+}
+
+#[test]
+fn configured_project_runner_keeps_hooks_through_cli_and_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rust_crate_release::testing::GitProject;
+    use std::{fs, path::Path, process::Command};
+
+    let (_project, binary) = project_runner(SHARDS)?;
     let fixture_project = GitProject::cargo_library()?;
     fs::write(
         fixture_project.root().join("rcr.toml"),
@@ -190,5 +221,5 @@ fn main() -> std::process::ExitCode {
             .as_str()
             .is_some_and(|path| Path::new(path).is_file())
     );
-    fixture::check(&binary)
+    Ok(())
 }

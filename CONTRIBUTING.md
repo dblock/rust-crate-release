@@ -38,7 +38,8 @@ For coverage, install and run:
 
 ```sh
 cargo install --locked cargo-llvm-cov --version 0.9.1
-cargo llvm-cov --locked --workspace --lcov --output-path target/lcov.info
+cargo install --locked cargo-nextest --version 0.9.154
+cargo llvm-cov nextest --locked --workspace --lcov --output-path target/lcov.info
 ```
 
 The Test workflow sends the report to [Coveralls](https://coveralls.io/github/dblock/rust-crate-release?branch=master) and keeps `lcov.info` in its `coverage` artifact. If Coveralls says the repository is unclaimed, an administrator can claim it in its Coveralls settings to enable commit statuses. See [what real releases still have to verify](docs/actions.md#validation-limits).
@@ -53,6 +54,8 @@ The CLI fixtures use hidden options that never read production credentials and a
 - `--test-github-api URL` is required for simulated GitHub release notes, with `github-repository` configured.
 
 The URL options accept only a loopback IP address and use a fixed dummy token.
+
+CI runs the tests with [cargo-nextest](https://nexte.st), split across several Windows jobs with `--partition`, and the doctests once per platform with `cargo test --doc`. `cargo test --locked --workspace` runs both locally. The CLI fixtures are split into shards in `tests/cli.rs`, so that the runner can schedule them.
 
 ## Benchmarks
 

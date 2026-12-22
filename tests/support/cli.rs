@@ -70,8 +70,21 @@ fn commit(root: &Path) -> Result {
 }
 
 /// Shared by the source executable and the binary installed from the actual archive.
+#[allow(dead_code)]
 pub fn check(binary: &Path) -> Result {
-    type Check = fn(&Path) -> Result;
+    run_scenarios(&scenarios(), 4, |check| check(binary))
+}
+
+/// Runs every `count`th scenario from `index` in order, so that a test runner can schedule shards.
+#[allow(dead_code)]
+pub fn check_shard(binary: &Path, index: usize, count: usize) -> Result {
+    let shard: Vec<_> = scenarios().into_iter().skip(index).step_by(count).collect();
+    run_scenarios(&shard, 1, |check| check(binary))
+}
+
+type Check = fn(&Path) -> Result;
+
+fn scenarios() -> Vec<(&'static str, Check)> {
     let checks: Vec<(&str, Check)> = vec![
         ("Archive Override (Provided)", |binary| {
             check_archive_override(binary, "provided")
@@ -118,13 +131,12 @@ pub fn check(binary: &Path) -> Result {
         ("Prerelease Channel Build", check_channel),
     ];
     #[cfg(unix)]
-    {
-        let mut checks = checks;
-        checks.push(("Notification Hooks", check_notifications));
-        run_scenarios(&checks, |check| check(binary))
-    }
-    #[cfg(not(unix))]
-    run_scenarios(&checks, |check| check(binary))
+    let checks = [
+        checks,
+        vec![("Notification Hooks", check_notifications as Check)],
+    ]
+    .concat();
+    checks
 }
 
 fn binary_project() -> Result<GitProject> {
@@ -894,18 +906,18 @@ fn check_binary(binary: &Path) -> Result {
 
 fn run_scenarios<T: Sync + RefUnwindSafe>(
     scenarios: &[(&str, T)],
+    workers: usize,
     check: impl Fn(&T) -> Result + Sync + RefUnwindSafe,
 ) -> Result {
-    const MAX_WORKERS: usize = 4;
     let pending = Mutex::new(scenarios.iter());
     let failures = Mutex::new(Vec::new());
     let started = Instant::now();
     eprintln!(
-        "Running {} CLI fixture scenarios with up to {MAX_WORKERS} workers",
+        "Running {} CLI fixture scenarios with up to {workers} workers",
         scenarios.len()
     );
     std::thread::scope(|scope| {
-        for _ in 0..MAX_WORKERS.min(scenarios.len()) {
+        for _ in 0..workers.min(scenarios.len()) {
             scope.spawn(|| {
                 loop {
                     let Some((name, input)) = pending.lock().unwrap().next() else {
@@ -2742,7 +2754,7 @@ mod tests {
         let releases = Mutex::new(releases);
         std::thread::scope(|scope| -> Result {
             let worker = scope.spawn(|| {
-                run_scenarios(&scenarios, |input| {
+                run_scenarios(&scenarios, 4, |input| {
                     let running = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(running, Ordering::SeqCst);
                     started.send(())?;
@@ -2785,7 +2797,7 @@ mod tests {
             ("fifth", 4),
         ];
         let visited = Mutex::new(Vec::new());
-        let error = run_scenarios(&scenarios, |input| {
+        let error = run_scenarios(&scenarios, 4, |input| {
             visited.lock().unwrap().push(*input);
             match input {
                 0 => Err("expected fixture failure".into()),

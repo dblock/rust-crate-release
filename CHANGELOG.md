@@ -18,6 +18,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#75](https://github.com/dblock/rust-crate-release/pull/75): Simplify the documentation around user tasks and link the common Releases as Code design instead of repeating it - [@dblock](https://github.com/dblock).
 - [#76](https://github.com/dblock/rust-crate-release/pull/76): **Breaking:** Rename public names to the ones the Releases as Code libraries share, such as `destinations`, `[[containers]]`, `success-command` and `failure-command` in `rcr.toml`. The old names are gone. [Upgrading](UPGRADING.md#050-to-060) lists them all - [@dblock](https://github.com/dblock).
 - [#77](https://github.com/dblock/rust-crate-release/pull/77): **Breaking:** Rename the `runner` input to `runner-command`. Queue releases per repository and keep release artifacts for 30 days - [@dblock](https://github.com/dblock).
+- [#80](https://github.com/dblock/rust-crate-release/pull/80): Shorten CI by running the tests with cargo-nextest, splitting the CLI fixtures into shards and dividing the Windows tests between jobs - [@dblock](https://github.com/dblock).
 
 ### Fixed
 
