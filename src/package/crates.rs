@@ -90,8 +90,14 @@ impl PackageProject for CrateSet {
         self.shared_version()
     }
 
-    fn retain_sbom(&self, archive: &Path, provided: Option<&Path>) -> Result {
-        self.primary.retain_sbom(archive, provided)
+    fn retain_sbom(
+        &self,
+        archive: &Path,
+        provided: Option<&Path>,
+        source_date_epoch: i64,
+    ) -> Result {
+        self.primary
+            .retain_sbom_of(|| self.names(), archive, provided, source_date_epoch)
     }
 
     fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {

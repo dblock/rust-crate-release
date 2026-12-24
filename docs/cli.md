@@ -117,7 +117,7 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `[[version-references]]`, `[[release-references]]` | Update [versions in other files](#version-and-release-references). |
 | `generated-files` | Allow generated files in the [crate archive](#archive-contents). |
 | `assets`, `package-command`, `artifact-check-command` | Attach your own [binaries](#github-only-binary-releases) to a GitHub-only release. |
-| `sbom` | Publish the [SBOM](#sbom) that your project builds. |
+| `sbom` | Publish an [SBOM](#sbom) that rcr generates or your project builds. |
 | `[[download]]` | [Download files](#download-files-built-elsewhere) built elsewhere. |
 | `[[containers]]` | Publish [container images](#container-images). |
 | `prepare-command`, `bump-command`, `publish-command`, `success-command`, `failure-command` | Run [project commands](actions.md#customize-release-phases). |
@@ -366,7 +366,22 @@ rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.ass
 
 ### SBOM
 
-Publish a software bill of materials (SBOM) of the release. Your project builds it, and rcr does not generate one. For a crate, build it in `prepare-command`, at a Git-ignored path. For a [binary release](#github-only-binary-releases), build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
+Publish a software bill of materials (SBOM) of the release. For a crate, one line is enough:
+
+```toml
+sbom = { generate = "cyclonedx" }
+```
+
+rcr then lists the crate and its dependencies with [`cargo-cyclonedx`](https://github.com/CycloneDX/cyclonedx-rust-cargo), which is built in, and attaches `sbom.cdx.json` to the GitHub Release. You install nothing, and your checkout does not change.
+
+- The versions come from `Cargo.lock`, which must be up to date. The list covers all platforms and the default features, and it has the build dependencies but not the ones used only by tests. With version 1 of Cargo's [resolver](https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions), the default before edition 2021, optional dependencies that tests enable are listed too.
+- People who install the crate may get other versions, because Cargo does not use your lockfile for them unless they pass `--locked`.
+- [Crates released together](#several-crates-per-release) share one SBOM, which starts from the crate of `manifest`.
+- The same commit gives the same SBOM. Its time is the time of the commit that the release starts from.
+- User names and passwords in dependency URLs are left out.
+- It describes only crates, so rcr refuses to generate one for [binary assets](#github-only-binary-releases) or [container images](#container-images).
+
+To publish an SBOM that your project builds, set its path instead. For a crate, build it in `prepare-command`, at a Git-ignored path. For a binary release, build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
 
 ```toml
 sbom = "target/release.spdx.json"
@@ -378,7 +393,7 @@ A release has one SBOM, which describes everything it publishes. If you publish 
 
 The SBOM is attached to the GitHub Release under its file name, so `destinations` must list `github`, with `crates-io` or `assets`. For a binary release it is listed in the inventory. If an `assets` pattern selects it too, it is attached once.
 
-An attached SBOM is never replaced, so a rerun that builds other bytes fails. Make the build reproducible: use a fixed serial number or document namespace, and the time in `SOURCE_DATE_EPOCH` instead of the current time. With `--archive`, rcr takes the SBOM from the directory of that archive.
+An attached SBOM is never replaced, so a rerun that builds other bytes fails. If your project builds it, make the build reproducible: use a fixed serial number or document namespace, and the time in `SOURCE_DATE_EPOCH` instead of the current time. With `--archive`, rcr takes the SBOM from the directory of that archive.
 
 To sign it for each published file and image, see [Attest an SBOM](actions.md#attest-an-sbom).
 

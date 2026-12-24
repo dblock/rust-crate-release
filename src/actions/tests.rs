@@ -437,7 +437,9 @@ fn sbom_attestations_need_the_configuration_key() {
     assert!(require_sbom(&[Attestation::BuildProvenance], &config).is_ok());
     let error = require_sbom(&[Attestation::Sbom], &config).unwrap_err();
     assert!(error.to_string().contains("has no sbom key"), "{error}");
-    config.sbom = Some("target/release.spdx.json".into());
+    config.sbom = Some(crate::package::SbomSource::Path(
+        "target/release.spdx.json".into(),
+    ));
     assert!(require_sbom(&[Attestation::Sbom], &config).is_ok());
 }
 

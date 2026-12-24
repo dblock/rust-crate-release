@@ -1621,9 +1621,11 @@ impl Step<Committed> for BuildStep {
             // An archive that is already retained or provided was packaged with its SBOM. An advanced checkout
             // would build the SBOM of the next version.
             if !path.exists() && (data.capture.archive.is_some() || !data.development) {
-                components
-                    .package
-                    .retain_sbom(&path, data.capture.archive.as_deref())?;
+                components.package.retain_sbom(
+                    &path,
+                    data.capture.archive.as_deref(),
+                    data.source_date_epoch,
+                )?;
             }
             let artifact = if let Some(override_path) = &data.capture.archive {
                 let provided = components.package.open_artifact(override_path)?;

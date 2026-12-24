@@ -127,6 +127,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Unknown Changelogs", check_unknown_changelog),
         ("Crate SBOM", check_crate_sbom),
         ("Crate SBOM Actions", check_crate_sbom_actions),
+        ("Generated SBOM", check_generated_sbom),
         ("GitHub-Only Lifecycle", check_github),
         ("GitHub-Only Actions", check_github_actions),
         ("GitHub-Only Binary Workspace", check_binary),
@@ -2637,6 +2638,111 @@ fn check_crate_sbom(binary: &Path) -> Result {
         next
     );
     assert_eq!(fs::read_to_string(&hosted)?, DOCUMENT);
+    Ok(())
+}
+
+/// One configuration line publishes an SBOM of the released crates, with the version of each release.
+fn check_generated_sbom(binary: &Path) -> Result {
+    const INPUTS: &str = ".git/rcr/source-inputs.json";
+    let fixture = GitProject::new(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"core\", \"widget\"]\nresolver = \"3\"\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"set-fixture-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Isolated release fixture core\"\n",
+        ),
+        ("core/src/lib.rs", "pub fn answer() -> u8 {\n    42\n}\n"),
+        (
+            "widget/Cargo.toml",
+            "[package]\nname = \"set-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\ndescription = \"Isolated release fixture\"\n\n[dependencies]\nset-fixture-core = { path = \"../core\", version = \"0.1.0\" }\n",
+        ),
+        (
+            "widget/src/lib.rs",
+            "pub fn answer() -> u8 {\n    set_fixture_core::answer()\n}\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"set-fixture\"\nversion = \"0.1.0\"\ndependencies = [\n \"set-fixture-core\",\n]\n\n[[package]]\nname = \"set-fixture-core\"\nversion = \"0.1.0\"\n",
+        ),
+        (".gitignore", "/target/\n"),
+        (
+            "CHANGELOG.md",
+            "# Changelog\n\n## [Unreleased]\n\n- Initial crates.\n",
+        ),
+        (
+            "rcr.toml",
+            "manifest = \"widget/Cargo.toml\"\ncrates = [\"set-fixture-core\"]\ngithub-repository = \"fixture/project\"\nverification-delay-seconds = 0\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\nsbom = { generate = \"cyclonedx\" }\n",
+        ),
+    ])?;
+    let root = fixture.root();
+    let hosting = fixture.temporary_directory().join("hosting");
+    let run = |arguments: &[&str]| {
+        process(binary, root)
+            .arg("--test-registry")
+            .arg(fixture.temporary_directory().join("registry"))
+            .arg("--test-host")
+            .arg(&hosting)
+            .args(arguments)
+            .output()
+    };
+    let document = |path: &Path| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    let source_time = String::from_utf8(
+        Command::new("git")
+            .args([
+                "log",
+                "-1",
+                "--date=format-local:%Y-%m-%dT%H:%M:%SZ",
+                "--format=%cd",
+            ])
+            .env("TZ", "UTC")
+            .current_dir(root)
+            .output()?
+            .stdout,
+    )?;
+
+    let prepared = success(run(&["prepare", "--save-inputs", INPUTS])?)?;
+    let retained = Path::new(prepared["sbom"].as_str().unwrap()).to_owned();
+    assert_eq!(retained.file_name().unwrap(), "sbom.cdx.json");
+    assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
+    let first = document(&retained)?;
+    assert_eq!(
+        first["metadata"]["component"]["purl"],
+        "pkg:cargo/set-fixture@0.1.0"
+    );
+    assert_eq!(
+        first["components"][0]["purl"],
+        "pkg:cargo/set-fixture-core@0.1.0"
+    );
+    assert_eq!(
+        first["metadata"]["timestamp"].as_str(),
+        Some(source_time.trim())
+    );
+    let bytes = fs::read(&retained)?;
+    success(run(&["release", "--inputs", INPUTS])?)?;
+    assert_eq!(fs::read(hosting.join("v0.1.0/sbom.cdx.json"))?, bytes);
+
+    // The next release describes its own version.
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        changelog.replacen(
+            "## [Unreleased]\n",
+            "## [Unreleased]\n\n- Second fixture.\n",
+            1,
+        ),
+    )?;
+    git_text(
+        root,
+        &["commit", "--all", "-m", "Describe the next release"],
+    )?;
+    git_text(root, &["push", "origin", "master"])?;
+    success(run(&["release"])?)?;
+    let second = document(&hosting.join("v0.1.1/sbom.cdx.json"))?;
+    assert_eq!(second["metadata"]["component"]["version"], "0.1.1");
+    assert_eq!(second["components"][0]["version"], "0.1.1");
+    assert_ne!(second["serialNumber"], first["serialNumber"]);
     Ok(())
 }
 

@@ -1,11 +1,54 @@
-//! The software bill of materials that a project builds and a release publishes.
+//! The software bill of materials that a release publishes.
 
 use super::*;
+use serde::Deserialize;
+
+pub(super) mod cyclonedx;
+
+/// The asset name of an SBOM that rcr generates. A release has one, so it needs no crate name.
+const GENERATED: &str = "sbom.cdx.json";
 
 /// The largest SBOM that `actions/attest` accepts.
 const LIMIT: u64 = 16 * 1024 * 1024;
 
 const RECORD: &str = ".sbom.sha256";
+
+/// Where the SBOM of a release comes from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "sbom must be a path, such as \"target/release.spdx.json\", or { generate = \"cyclonedx\" }"
+)]
+pub enum SbomSource {
+    /// A file that the project builds before packaging.
+    Path(PathBuf),
+    /// A document that rcr generates from the crate's dependencies.
+    Generate(GeneratedSbom),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedSbom {
+    pub generate: SbomFormat,
+}
+
+/// The format of a generated SBOM.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum SbomFormat {
+    Cyclonedx,
+}
+
+impl SbomSource {
+    /// The name of the SBOM as a release asset.
+    pub(crate) fn filename(&self) -> Result<&str> {
+        match self {
+            Self::Path(path) => filename(path),
+            Self::Generate(_) => Ok(GENERATED),
+        }
+    }
+}
 
 /// The retained SBOM of a release.
 #[derive(Clone, Debug)]
@@ -174,7 +217,26 @@ fn record(archive: &Path) -> PathBuf {
 ///
 /// It replaces the SBOM of another release or of a failed build.
 pub(super) fn retain(source: &Path, archive: &Path) -> Result {
-    let sbom = Sbom::open(source)?;
+    retain_document(&Sbom::open(source)?, archive)
+}
+
+/// Generates the SBOM of the crates `names` next to `archive`, as [`retain`] does for a file.
+pub(super) fn retain_generated(
+    manifest: &Path,
+    names: &[String],
+    archive: &Path,
+    source_date_epoch: i64,
+) -> Result {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join(GENERATED);
+    fs::write(
+        &path,
+        cyclonedx::generate(manifest, names, source_date_epoch)?,
+    )?;
+    retain_document(&Sbom::open(&path)?, archive)
+}
+
+fn retain_document(sbom: &Sbom, archive: &Path) -> Result {
     let directory = archive
         .parent()
         .ok_or_else(|| Error::invalid("invalid artifact path"))?;
