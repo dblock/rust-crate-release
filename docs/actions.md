@@ -511,7 +511,7 @@ Leave out `--signer-workflow` if your own workflow runs the composite action, be
 
 If either attestation fails, nothing is published. A channel build that publishes no files signs no SBOM.
 
-To check later, run `rcr verify` with `--attestations build-provenance,sbom`, or check one file with `gh`. By default `gh` looks for provenance, so name the type of the SBOM, which is `https://spdx.dev/Document/v2.3` for SPDX 2.3 and `https://cyclonedx.org/bom` for CycloneDX:
+To check later, run `rcr verify` with `--attestations build-provenance,sbom`, which also checks that the signed SBOM is the one of the release. Or check one file with `gh`, which does not compare them. By default `gh` looks for provenance, so name the type of the SBOM, which is `https://spdx.dev/Document/v2.3` for SPDX 2.3 and `https://cyclonedx.org/bom` for CycloneDX:
 
 ```sh
 gh attestation verify FILE --repo OWNER/REPO --predicate-type https://spdx.dev/Document/v2.3 \

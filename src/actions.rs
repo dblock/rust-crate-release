@@ -565,20 +565,23 @@ pub(crate) struct PublishedImage {
     pub registry: Box<dyn Registry>,
 }
 
+/// Runs `gh attestation verify <file>` in production, with `--repo`, [`attestation_signer`] and the predicate type of an
+/// SBOM. For an SBOM it returns the attestations as JSON.
+pub(crate) type CheckAttestation<'a> = dyn Fn(&Path, Option<&str>) -> Result<Vec<u8>> + 'a;
+
 /// Checks the attestations of each of `kinds` for every file and container image the release published.
 ///
 /// An image is the one its registry holds at the version's tag, which must be the retained one. An index is a small
 /// JSON file whose SHA-256 is the image's digest, so its attestation is found as for a file, without a registry login
 /// for `gh`.
 ///
-/// `check` runs `gh attestation verify <file>` in production, with `--repo`, [`attestation_signer`] and the predicate
-/// type of an SBOM. The contents of the attested SBOM are not compared with the release's.
+/// For an SBOM, one of the attestations that `check` returns must hold the release's SBOM.
 pub(crate) fn verify_attestations(
     artifact: &Artifact,
     images: &[PublishedImage],
     kinds: &[Attestation],
     repository: &str,
-    check: &dyn Fn(&Path, Option<&str>) -> Result,
+    check: &CheckAttestation<'_>,
 ) -> Result<Value> {
     let directory = artifact
         .path()
@@ -587,20 +590,31 @@ pub(crate) fn verify_attestations(
     let kinds: BTreeSet<_> = kinds.iter().copied().collect();
     let check = |name: &str, file: &Path| -> Result {
         for kind in &kinds {
-            let (label, predicate_type) = match kind {
+            let (label, sbom) = match kind {
                 Attestation::BuildProvenance => ("build provenance", None),
                 Attestation::Sbom => {
                     let sbom = artifact
                         .sbom()
                         .ok_or_else(|| Error::invalid("the release has no SBOM"))?;
-                    ("SBOM", Some(sbom.predicate_type()))
+                    ("SBOM", Some(sbom))
                 }
             };
-            check(file, predicate_type).map_err(|error| {
-                error.context(format!(
-                    "{name} has no valid {label} attestation from {repository}"
-                ))
-            })?;
+            let verified =
+                check(file, sbom.map(|sbom| sbom.predicate_type())).map_err(|error| {
+                    error.context(format!(
+                        "{name} has no valid {label} attestation from {repository}"
+                    ))
+                })?;
+            if let Some(sbom) = sbom
+                && !sbom
+                    .is_attested_by(&verified)
+                    .map_err(|error| error.context(name))?
+            {
+                return Err(Error::invalid(format!(
+                    "no SBOM signed for {name} matches {}, the SBOM of this release",
+                    sbom.filename()
+                )));
+            }
         }
         Ok(())
     };

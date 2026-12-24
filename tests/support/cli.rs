@@ -799,17 +799,18 @@ fn check_container_images(binary: &Path) -> Result {
 
     #[cfg(unix)]
     {
-        let (path, log) = fake_gh(&fixture)?;
-        let verify = |unattested: &str| {
+        let (path, log) = fake_gh(&fixture, Some(&directory.join("product.spdx.json")))?;
+        let verify = |unattested: &str, other_sbom: &str| {
             action()
                 .env("PATH", &path)
                 .env("RCR_FIXTURE_UNATTESTED", unattested)
+                .env("RCR_FIXTURE_OTHER_SBOM", other_sbom)
                 .args(["verify", "--name", "product", "--release-version", "0.1.0"])
                 .args(["--attestations", "build-provenance,sbom", "--archive"])
                 .arg(&archive)
                 .output()
         };
-        let verified = success(verify("")?)?;
+        let verified = success(verify("", "")?)?;
         assert_eq!(
             verified["attestations"]["subjects"]
                 .as_array()
@@ -822,7 +823,9 @@ fn check_container_images(binary: &Path) -> Result {
         let image = calls.lines().filter(|call| call.contains("/0.json "));
         assert_eq!(
             image
-                .map(|call| call.ends_with("--predicate-type https://spdx.dev/Document/v2.3"))
+                .map(|call| call.ends_with(
+                    "--predicate-type https://spdx.dev/Document/v2.3 --limit 1000 --format json"
+                ))
                 .collect::<Vec<_>>(),
             [false, true]
         );
@@ -831,15 +834,22 @@ fn check_container_images(binary: &Path) -> Result {
             String::from_utf8_lossy(&output.stderr).into_owned()
         };
         // `gh` gets the image's index as a file, whose digest is the image's.
-        let error = failure(verify("/0.json")?);
+        let error = failure(verify("/0.json", "")?);
         assert!(
             error.contains(
                 "registry.example/fixture/widget has no valid build provenance attestation from fixture/project"
             ),
             "{error}"
         );
+        let error = failure(verify("", "/0.json")?);
+        assert!(
+            error.contains(
+                "no SBOM signed for registry.example/fixture/widget matches product.spdx.json"
+            ),
+            "{error}"
+        );
         registry.replace("fixture/widget/0.1.0", b"{}");
-        let error = failure(verify("")?);
+        let error = failure(verify("", "")?);
         assert!(
             error.contains("registry.example/fixture/widget:0.1.0 holds sha256:"),
             "{error}"
@@ -850,9 +860,12 @@ fn check_container_images(binary: &Path) -> Result {
 
 /// A `gh` that logs its arguments, and fails for a file whose path ends with `RCR_FIXTURE_UNATTESTED`.
 ///
+/// It prints `sbom` as the signed SBOM of every file, except one whose path ends with `RCR_FIXTURE_OTHER_SBOM`.
+/// Like the real one, it prints colors when the environment forces them.
+///
 /// Returns the `PATH` that finds it and its log.
 #[cfg(unix)]
-fn fake_gh(fixture: &GitProject) -> Result<(String, std::path::PathBuf)> {
+fn fake_gh(fixture: &GitProject, sbom: Option<&Path>) -> Result<(String, std::path::PathBuf)> {
     use std::os::unix::fs::PermissionsExt;
 
     let bin = fixture.temporary_directory().join("fake-gh");
@@ -862,8 +875,18 @@ fn fake_gh(fixture: &GitProject) -> Result<(String, std::path::PathBuf)> {
     fs::write(
         &gh,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$3\" in *\"$RCR_FIXTURE_UNATTESTED\") [ -n \"$RCR_FIXTURE_UNATTESTED\" ] && exit 1;; esac\nexit 0\n",
-            log.display()
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+matches() {{ [ -n "$2" ] && case "$1" in *"$2") true;; *) false;; esac; }}
+matches "$3" "$RCR_FIXTURE_UNATTESTED" && exit 1
+[ -z "$CLICOLOR_FORCE$GH_FORCE_TTY" ] || printf '\033[1;37m'
+case "$*" in *' --format json') ;; *) exit 0;; esac
+printf '[{{"verificationResult":{{"statement":{{"predicate":'
+if matches "$3" "$RCR_FIXTURE_OTHER_SBOM"; then printf '{{}}'; else cat '{}'; fi
+printf '}}}}}}]\n'
+"#,
+            log.display(),
+            sbom.unwrap_or(Path::new("/dev/null")).display()
         ),
     )?;
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
@@ -882,12 +905,19 @@ fn check_attestation_verification(
     repository: &str,
     sbom: Option<&str>,
 ) -> Result {
-    let (path, log) = fake_gh(fixture)?;
+    let directory = fs::canonicalize(archive.parent().unwrap())?;
+    let document = files
+        .iter()
+        .find(|name| name.ends_with(".spdx.json") || name.ends_with(".cdx.json"))
+        .map(|name| directory.join(name));
+    let (path, log) = fake_gh(fixture, document.as_deref())?;
     let run = || {
         let mut command = verify();
         command
             .env("PATH", &path)
             .env_remove("RCR_FIXTURE_UNATTESTED")
+            .env("CLICOLOR_FORCE", "1")
+            .env("GH_FORCE_TTY", "1")
             .arg("--archive")
             .arg(archive)
             .args(["--attestations", "build-provenance"]);
@@ -906,7 +936,6 @@ fn check_attestation_verification(
     let verified = success(run().output()?)?;
     assert_eq!(verified["verification"]["status"], "verified");
     assert_eq!(verified["attestations"]["repository"], repository);
-    let directory = fs::canonicalize(archive.parent().unwrap())?;
     let signer = format!(
         r"(?i)^https://github\.com/({}/|dblock/rust-crate-release/\.github/workflows/release\.yml@(refs/.*|[0-9a-f]+)$)",
         regex::escape(repository)
@@ -919,7 +948,9 @@ fn check_attestation_verification(
                 directory.join(name).display()
             );
             match sbom {
-                Some(sbom) => format!("{call}\n{call} --predicate-type {sbom}\n"),
+                Some(sbom) => {
+                    format!("{call}\n{call} --predicate-type {sbom} --limit 1000 --format json\n")
+                }
                 None => format!("{call}\n"),
             }
         })
@@ -931,6 +962,14 @@ fn check_attestation_verification(
         "{} has no valid build provenance attestation from {repository}",
         files[0]
     )));
+    if sbom.is_some() {
+        let failed = run().env("RCR_FIXTURE_OTHER_SBOM", &files[0]).output()?;
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr)
+                .contains(&format!("no SBOM signed for {} matches ", files[0]))
+        );
+    }
     Ok(())
 }
 

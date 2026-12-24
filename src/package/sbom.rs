@@ -91,6 +91,21 @@ impl Sbom {
         &self.checksum
     }
 
+    /// Whether one of the attestations that `gh attestation verify --format json` accepted holds this document.
+    ///
+    /// One is enough. A release that failed and ran again can leave another SBOM signed for the same file.
+    pub(crate) fn is_attested_by(&self, verified: &[u8]) -> Result<bool> {
+        let document: Value = serde_json::from_slice(&self.validated_bytes()?)?;
+        let verified: Vec<Value> = serde_json::from_slice(verified)
+            .map_err(|error| Error::from(error).context("reading the attestations from gh"))?;
+        Ok(verified.iter().any(|attestation| {
+            same(
+                &attestation["verificationResult"]["statement"]["predicate"],
+                &document,
+            )
+        }))
+    }
+
     /// Refuses the SBOM of another release that was retained in the same directory.
     pub(super) fn assert_retained_with(&self, archive: &Path) -> Result {
         match fs::read_to_string(record(archive)) {
@@ -204,6 +219,29 @@ fn predicate_type(bytes: &[u8]) -> Result<String> {
         return Ok("https://cyclonedx.org/bom".into());
     }
     Err(invalid())
+}
+
+/// Compares JSON values, with numbers by value, because signing rewrites `10.0` as `10`.
+///
+/// This needs the `float_roundtrip` feature of `serde_json`. Without it, two spellings of a long number can differ.
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, left)| right.get(key).is_some_and(|right| same(left, right)))
+        }
+        _ => left == right,
+    }
 }
 
 /// The file that records which SBOM was retained with `archive`, since an SBOM's name has no version.
