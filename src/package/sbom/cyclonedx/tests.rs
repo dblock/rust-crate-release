@@ -344,6 +344,34 @@ fn credentials_in_source_urls_are_removed() -> TestResult {
             "pkg:cargo/lib@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fexample.com%2Forg%2Flib%40abc",
         ),
         ("pkg:cargo/lib@1.0.0", "pkg:cargo/lib@1.0.0"),
+        (
+            "git+https://example.com/lib?token=s3cret#lib@1.0.0",
+            "git+https://example.com/lib#lib@1.0.0",
+        ),
+        (
+            "git+https://example.com/lib?token=s3cret&x=1?branch=main#lib@1.0.0",
+            "git+https://example.com/lib?branch=main#lib@1.0.0",
+        ),
+        (
+            "git+https://example.com/lib#part?token=s3cret#lib@1.0.0",
+            "git+https://example.com/lib#part#lib@1.0.0",
+        ),
+        (
+            "sparse+https://example.com/index/?token=s3cret#lib@1.0.0",
+            "sparse+https://example.com/index/#lib@1.0.0",
+        ),
+        (
+            "pkg:cargo/lib@1.0.0?repository_url=https://example.com/index?token=s3cret&x=1#src",
+            "pkg:cargo/lib@1.0.0?repository_url=https://example.com/index&x=1#src",
+        ),
+        (
+            "pkg:cargo/lib@1.0.0?repository_url=https:%2F%2Fexample.com%2Findex%3Ftoken=s3cret",
+            "pkg:cargo/lib@1.0.0?repository_url=https:%2F%2Fexample.com%2Findex",
+        ),
+        (
+            "https://example.com/?page=lib",
+            "https://example.com/?page=lib",
+        ),
     ] {
         assert_eq!(without_credentials(url), expected);
     }
@@ -351,7 +379,7 @@ fn credentials_in_source_urls_are_removed() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let root = dunce::canonicalize(temporary.path())?;
     let manifest = workspace(&root)?;
-    let registry = "https://s3cret@example.com/index";
+    let registry = "https://s3cret@example.com/index?token=s3cret";
     let replace = |path: &str, from: &str, to: &str| -> Result {
         let path = root.join(path);
         let source = fs::read_to_string(&path)?;
@@ -390,11 +418,35 @@ fn credentials_in_source_urls_are_removed() -> TestResult {
 }
 
 #[test]
+fn references_still_match_without_the_query_of_a_git_url() {
+    let id = "git+https://example.com/lib?token=s3cret?branch=main#lib@1.0.0";
+    let mut document = json!({
+        "components": [{
+            "bom-ref": id,
+            "externalReferences": [{"type": "website", "url": "https://example.com/?page=lib"}],
+        }],
+        "dependencies": [{"ref": "app", "dependsOn": [id]}, {"ref": id}],
+    });
+    remove_credentials(&mut document);
+    let id = "git+https://example.com/lib?branch=main#lib@1.0.0";
+    assert_eq!(
+        document,
+        json!({
+            "components": [{
+                "bom-ref": id,
+                "externalReferences": [{"type": "website", "url": "https://example.com/?page=lib"}],
+            }],
+            "dependencies": [{"ref": "app", "dependsOn": [id]}, {"ref": id}],
+        })
+    );
+}
+
+#[test]
 fn cargo_errors_leave_out_credentials() -> TestResult {
     for (text, expected) in [
         (
             "unable to update https://me:s3cret@example.com/a?b=c#d\n  `ssh://git@example.com/x` and http://t0ken@host",
-            "unable to update https://example.com/a?b=c#d\n  `ssh://example.com/x` and http://host",
+            "unable to update https://example.com/a#d\n  `ssh://example.com/x` and http://host",
         ),
         (
             "see https://example.com/@scope",
@@ -402,10 +454,57 @@ fn cargo_errors_leave_out_credentials() -> TestResult {
         ),
         ("write to me@example.com", "write to me@example.com"),
         ("http://me:s3(r)'et@host/x", "http://host/x"),
+        (
+            "invalid url `https://me:s3/cr@et@host/x`: invalid port number",
+            "invalid url `https://host/x`: invalid port number",
+        ),
+        ("https://me:s3?cr#et@host/x", "https://host/x"),
+        ("https://me:12/s3cret@host/x", "https://host/x"),
+        (
+            "https://host:8443/index#lib@1.0.0",
+            "https://host:8443/index#lib@1.0.0",
+        ),
+        ("http://[::1]/@scope", "http://[::1]/@scope"),
+        ("http://[::1]:80/index#lib@1", "http://[::1]:80/index#lib@1"),
+        ("http://me:s3]/cret@host/x", "http://host/x"),
+        ("http://me/#s3cret@host/x", "http://host/x"),
+        (
+            "sparse+https://host/#lib@1.0.0",
+            "sparse+https://host/#lib@1.0.0",
+        ),
+        (
+            "unable to update https://host/lib#part?token=s3cret",
+            "unable to update https://host/lib#part",
+        ),
+        ("http://me:12/#s3cret@host/x", "http://host/x"),
+        ("http://me:12/?s3#cret@host/x", "http://host/x"),
+        (
+            "http://host/lib?next=https://a/b&token=s3cret",
+            "http://host/lib",
+        ),
+        (
+            "https://host/https://me:s3cret@b/x",
+            "https://host/https://b/x",
+        ),
+        (
+            "lib v1.0.0 (https://host/lib?token=s3cret) and 'http://host/x?token=y/': failed",
+            "lib v1.0.0 (https://host/lib) and 'http://host/x': failed",
+        ),
+        (
+            "\u{1b}[1mhttps://host/lib?token=s3cret\u{1b}[0m",
+            "\u{1b}[1mhttps://host/lib\u{1b}[0m",
+        ),
+        (
+            "Updating `https://host/lib?token=s3cret?branch=main#0123`",
+            "Updating `https://host/lib?branch=main#0123`",
+        ),
         ("", ""),
     ] {
         assert_eq!(without_url_credentials(text), expected);
     }
+    // The errors of a compiler can have very many URLs.
+    let many = "see <https://host/x>\n".repeat(50_000);
+    assert_eq!(without_url_credentials(&many), many);
     let temporary = tempfile::tempdir()?;
     let root = dunce::canonicalize(temporary.path())?;
     let manifest = workspace(&root)?;
@@ -428,6 +527,14 @@ fn cargo_errors_leave_out_credentials() -> TestResult {
         error.contains("http://127.0.0.1:9/missing-repository"),
         "{error}"
     );
+    assert!(!error.contains("cret"), "{error}");
+    // Cargo reads the start of this password as a port and prints the whole URL.
+    let source = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, source.replace("s3(cret", "s3/cret"))?;
+    let error = generate(&manifest, &names(&["widget"]), 1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("127.0.0.1:9/missing-repository"), "{error}");
     assert!(!error.contains("cret"), "{error}");
     Ok(())
 }

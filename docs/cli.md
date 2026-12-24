@@ -378,7 +378,7 @@ rcr then lists the crate and its dependencies with [`cargo-cyclonedx`](https://g
 - People who install the crate may get other versions, because Cargo does not use your lockfile for them unless they pass `--locked`.
 - [Crates released together](#several-crates-per-release) share one SBOM, which starts from the crate of `manifest`.
 - The same commit gives the same SBOM. Its time is the time of the commit that the release starts from.
-- User names and passwords in dependency URLs are left out.
+- User names, passwords and queries in the Git and registry URLs of dependencies are left out, because they can have a password or token. A branch, tag or revision stays. The links that a crate has in its own `Cargo.toml`, such as `homepage`, do not change.
 - It describes only crates, so rcr refuses to generate one for [binary assets](#github-only-binary-releases) or [container images](#container-images).
 
 To publish an SBOM that your project builds, set its path instead. For a crate, build it in `prepare-command`, at a Git-ignored path. For a binary release, build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
