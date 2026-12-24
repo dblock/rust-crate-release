@@ -48,7 +48,7 @@ inputs:
     description: Stop after preparation and preservation, without pushing or publishing
     default: 'false'
   attestations:
-    description: Attestations of every published file and container image before publication, separated by spaces or commas; build-provenance needs attestations and id-token write
+    description: Attestations of every published file and container image before publication, separated by spaces or commas; build-provenance and sbom need attestations and id-token write
     default: ''
 outputs:
   name:
@@ -86,14 +86,19 @@ runs:
       run: |
         read -ra kinds <<< "$(tr ',\n' '  ' <<< "$RCR_ATTESTATIONS")"
         build_provenance=false
+        sbom=false
         for kind in "${kinds[@]}"; do
-          if [[ "$kind" != build-provenance ]]; then
-            echo "attestations accepts build-provenance, not $kind." >&2
-            exit 1
-          fi
-          build_provenance=true
+          case "$kind" in
+            build-provenance) build_provenance=true ;;
+            sbom) sbom=true ;;
+            *)
+              echo "attestations accepts build-provenance and sbom, not $kind." >&2
+              exit 1
+              ;;
+          esac
         done
         echo "build-provenance=$build_provenance" >> "$GITHUB_OUTPUT"
+        echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
     - name: Set Up Rust
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
@@ -117,6 +122,7 @@ runs:
         RCR_ROOT: ${{ inputs.root }}
         RCR_CONFIG: ${{ inputs.config }}
         RCR_VERSION: ${{ inputs.version }}
+        RCR_ATTESTATIONS: ${{ inputs.attestations }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
       run: '"$RUNNER_TEMP/rcr-tool/bin/rcr" --root "$RCR_ROOT" actions guard'
@@ -176,6 +182,13 @@ runs:
       uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
       with:
         subject-checksums: ${{ steps.prepare.outputs.attestation-subjects }}
+    - name: Attest SBOM
+      id: attest-sbom
+      if: steps.attestations.outputs.sbom == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-subjects != ''
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-checksums: ${{ steps.prepare.outputs.attestation-subjects }}
+        sbom-path: ${{ steps.prepare.outputs.sbom }}
     - name: Verify Preservation and Run Release
       id: release
       if: inputs.dry-run != 'true'
@@ -194,6 +207,8 @@ runs:
         RCR_ATTESTATIONS: ${{ inputs.attestations }}
         RCR_ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
         RCR_ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        RCR_SBOM_ATTESTATION_ID: ${{ steps.attest-sbom.outputs.attestation-id }}
+        RCR_SBOM_ATTESTATION_URL: ${{ steps.attest-sbom.outputs.attestation-url }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         GITHUB_TOKEN: ${{ github.token }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}

@@ -210,6 +210,22 @@ impl ReleaseHost for SimulatedReleaseHost {
                 return Err(Error::invalid("local hosted outputs must be regular files"));
             }
         }
+        if let Some(sbom) = artifact.sbom() {
+            let bytes = fs::read(sbom.path())?;
+            let path = directory.join(sbom.filename());
+            match fs::read(&path) {
+                Ok(existing) if existing != bytes => {
+                    return Err(Error::invalid(
+                        "local hosted SBOM conflicts; refusing to overwrite",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    atomic_write(&directory, &path, &bytes)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let metadata = serde_json::to_vec_pretty(&serde_json::json!({
             "tag": release.tag(),
             "commit": commit,

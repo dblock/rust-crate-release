@@ -30,7 +30,7 @@ A successful command prints one JSON object to stdout. Progress and errors go to
 
 ### Verify Options
 
-`rcr verify` needs `--name`, `--release-version` and `--archive`. It compares them with the registry and the downloaded bytes. It needs no Git repository or manifest, writes nothing and does not authenticate to publish. With `--attestations build-provenance`, it also checks the [build provenance attestation](actions.md#attest-build-provenance) of the archive, or of every binary asset and the inventory beside it, and fails on the first file without one. It checks the [container images](#container-images) of a stable version too. The version tag in each registry must hold the image of the archive's files, and that image needs an attestation. It reads `[[containers]]` from the current `rcr.toml` and logs in to a registry as a release does, so check an older release with the `rcr.toml` it was made with. If the image has another digest, try the rcr version that made the release, because rcr compresses plain layers itself. A release made before 0.7.0 fails if it published images, because they were not attested.
+`rcr verify` needs `--name`, `--release-version` and `--archive`. It compares them with the registry and the downloaded bytes. It needs no Git repository or manifest, writes nothing and does not authenticate to publish. With `--attestations build-provenance`, it also checks the [build provenance attestation](actions.md#attest-build-provenance) of the archive, or of every binary asset and the inventory beside it, and fails on the first file without one. `--attestations sbom` checks the [SBOM attestation](actions.md#attest-an-sbom) instead, and `--attestations build-provenance,sbom` checks both. The check for `sbom` needs the [`sbom`](#sbom) key and the SBOM beside the archive, and covers the SBOM file too. For a crate, `build-provenance` alone does not check the SBOM file. `verify` does not compare the contents of the attestation with the SBOM. It checks the [container images](#container-images) of a stable version too. The version tag in each registry must hold the image of the archive's files, and that image needs an attestation. It reads `[[containers]]` from the current `rcr.toml` and logs in to a registry as a release does, so check an older release with the `rcr.toml` it was made with. If the image has another digest, try the rcr version that made the release, because rcr compresses plain layers itself. A release made before 0.7.0 fails if it published images, because they were not attested.
 
 ## New Crate Setup
 
@@ -117,6 +117,7 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `[[version-references]]`, `[[release-references]]` | Update [versions in other files](#version-and-release-references). |
 | `generated-files` | Allow generated files in the [crate archive](#archive-contents). |
 | `assets`, `package-command`, `artifact-check-command` | Attach your own [binaries](#github-only-binary-releases) to a GitHub-only release. |
+| `sbom` | Publish the [SBOM](#sbom) that your project builds. |
 | `[[download]]` | [Download files](#download-files-built-elsewhere) built elsewhere. |
 | `[[containers]]` | Publish [container images](#container-images). |
 | `prepare-command`, `bump-command`, `publish-command`, `success-command`, `failure-command` | Run [project commands](actions.md#customize-release-phases). |
@@ -345,7 +346,7 @@ assets = ["target/package/installer.tar.gz", "target/package/SHA256SUMS"]
 validation = [["cargo", "test", "--locked", "--workspace"]]
 ```
 
-The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every build and package command gets it, set to the committer time of the source commit, also in a rerun. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
+The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every preparation, build and package command gets it, set to the committer time of the source commit, also in a rerun. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
 
 The check command must test the retained files, not rebuild them or use the originals:
 
@@ -362,6 +363,24 @@ Published assets are never replaced, and uploads are never retried automatically
 ```sh
 rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.assets.json
 ```
+
+### SBOM
+
+Publish a software bill of materials (SBOM) of the release. Your project builds it, and rcr does not generate one. For a crate, build it in `prepare-command`, at a Git-ignored path. For a [binary release](#github-only-binary-releases), build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
+
+```toml
+sbom = "target/release.spdx.json"
+```
+
+The path is relative to the project root. The file is SPDX 2 JSON, or CycloneDX JSON with a `serialNumber`, of at most 16 MiB. A missing, larger or invalid file stops the release before anything is published, also in a dry run. A channel build that publishes no files needs no SBOM and attaches none.
+
+A release has one SBOM, which describes everything it publishes. If you publish [container images](#container-images), include the packages of their operating system. rcr cannot tell when they are missing.
+
+The SBOM is attached to the GitHub Release under its file name, so `destinations` must list `github`, with `crates-io` or `assets`. For a binary release it is listed in the inventory. If an `assets` pattern selects it too, it is attached once.
+
+An attached SBOM is never replaced, so a rerun that builds other bytes fails. Make the build reproducible: use a fixed serial number or document namespace, and the time in `SOURCE_DATE_EPOCH` instead of the current time. With `--archive`, rcr takes the SBOM from the directory of that archive.
+
+To sign it for each published file and image, see [Attest an SBOM](actions.md#attest-an-sbom).
 
 ### Container Images
 

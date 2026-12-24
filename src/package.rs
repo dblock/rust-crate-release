@@ -15,8 +15,10 @@ use toml_edit::{DocumentMut, Item, value};
 
 mod binary;
 mod crates;
+pub(crate) mod sbom;
 pub use binary::BinaryPackage;
 pub use crates::{CrateSet, publication_order};
+pub use sbom::Sbom;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageMetadata {
@@ -49,6 +51,16 @@ pub trait PackageProject: Send + Sync {
     fn open_artifact(&self, path: &Path) -> Result<Artifact> {
         Artifact::open(path)
     }
+    /// Copies the SBOM, if the project has one, next to `archive`, which is about to be written.
+    ///
+    /// The SBOM of a `provided` archive is the one beside it, not the one in the project.
+    fn retain_sbom(&self, _archive: &Path, _provided: Option<&Path>) -> Result {
+        Ok(())
+    }
+    /// Adds the SBOM retained next to `artifact`, if the project has one.
+    fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
+        Ok(artifact)
+    }
     /// The retained archives of the other crates released with this one, from `build`.
     fn companions(&self, _directory: &Path, _version: &Version) -> Result<Vec<Artifact>> {
         Ok(Vec::new())
@@ -64,6 +76,7 @@ pub struct Artifact {
     checksum: String,
     upload_metadata: Value,
     binary: Option<binary::AssetManifest>,
+    sbom: Option<Sbom>,
 }
 
 impl Artifact {
@@ -83,7 +96,33 @@ impl Artifact {
             checksum: checksum(&bytes),
             upload_metadata: inspected.upload_metadata,
             binary: None,
+            sbom: None,
         })
+    }
+
+    /// Adds the SBOM `filename`, retained next to this archive or listed in this inventory.
+    pub fn with_sbom(mut self, filename: &str) -> Result<Self> {
+        let directory = self
+            .path
+            .parent()
+            .ok_or_else(|| Error::invalid("invalid artifact path"))?;
+        let sbom = Sbom::open(&directory.join(filename))?;
+        sbom.assert_retained_with(&self.path)?;
+        if let Some(binary) = &self.binary
+            && !binary.lists(&sbom)
+        {
+            return Err(Error::invalid(format!(
+                "the SBOM {filename} is not listed in {}",
+                self.path.display()
+            )));
+        }
+        self.sbom = Some(sbom);
+        Ok(self)
+    }
+
+    /// The SBOM published with this release.
+    pub fn sbom(&self) -> Option<&Sbom> {
+        self.sbom.as_ref()
     }
 
     pub fn path(&self) -> &Path {
@@ -192,6 +231,7 @@ pub struct CargoPackage {
     manifest: PathBuf,
     registry: bool,
     generated: Vec<String>,
+    sbom: Option<PathBuf>,
 }
 
 /// Files that Cargo writes into every archive instead of copying them from the source.
@@ -229,7 +269,14 @@ impl CargoPackage {
             manifest,
             registry: true,
             generated: Vec::new(),
+            sbom: None,
         })
+    }
+
+    /// Publishes the SBOM that the project builds at `path` before packaging.
+    pub fn sbom(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sbom = Some(path.into());
+        self
     }
 
     /// Allows archive files that a build generates or downloads instead of taking them from Git.
@@ -591,6 +638,28 @@ impl CargoPackage {
 impl PackageProject for CargoPackage {
     fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn retain_sbom(&self, archive: &Path, provided: Option<&Path>) -> Result {
+        let Some(project) = &self.sbom else {
+            return Ok(());
+        };
+        match provided {
+            Some(provided) => {
+                let beside = provided.with_file_name(sbom::filename(project)?);
+                sbom::retain(&beside, archive).map_err(|error| {
+                    error.context("a provided archive needs its SBOM in the same directory")
+                })
+            }
+            None => sbom::retain(project, archive),
+        }
+    }
+
+    fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
+        match &self.sbom {
+            Some(path) => artifact.with_sbom(sbom::filename(path)?),
+            None => Ok(artifact),
+        }
     }
 
     fn metadata(&self) -> Result<PackageMetadata> {

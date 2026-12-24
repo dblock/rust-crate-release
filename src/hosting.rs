@@ -678,6 +678,16 @@ impl GitHubReleaseHost {
         expect_status(&response, StatusCode::NO_CONTENT, "GitHub asset deletion")
     }
 
+    fn check_sbom(&self, asset: &HostedAsset, bytes: &[u8], token: &SecretToken) -> Result {
+        if self.asset_matches(asset, &checksum(bytes), bytes.len() as u64, token)? {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "the GitHub Release already has another {}; build the SBOM with a fixed serial number and the time in SOURCE_DATE_EPOCH",
+            asset.name
+        )))
+    }
+
     fn upload(&self, release_id: u64, name: &str, bytes: Vec<u8>, token: &SecretToken) -> Result {
         // Never trust the upload_url returned in release metadata.
         let endpoint = self
@@ -1051,6 +1061,10 @@ impl ReleaseHost for GitHubReleaseHost {
         let bytes = artifact.validated_bytes()?;
         let checksum = artifact.checksum();
         let length = bytes.len() as u64;
+        let sbom = artifact
+            .sbom()
+            .map(|sbom| Ok::<_, Error>((sbom.filename(), sbom.validated_bytes()?)))
+            .transpose()?;
         let name = format!("{}-{}.crate", release.name(), release.version());
         let token = self.token()?;
         // A new release is created with the right flag; only an existing one can have a wrong one.
@@ -1063,6 +1077,17 @@ impl ReleaseHost for GitHubReleaseHost {
         };
         let assets = self.assets(hosted.id, &token)?;
         let existing = canonical_asset(&assets, &name)?;
+        // crates.io is the record of the crate, but nothing else holds the SBOM, so it is never replaced.
+        let attach_sbom = match &sbom {
+            Some((name, bytes)) => match canonical_asset(&assets, name)? {
+                Some(asset) => {
+                    self.check_sbom(asset, bytes, &token)?;
+                    false
+                }
+                None => true,
+            },
+            None => false,
+        };
         self.patch(&hosted, release, commit, notes, make_latest, &token)?;
         let reuse = match existing {
             Some(asset) => self.asset_matches(asset, checksum, length, &token)?,
@@ -1073,6 +1098,11 @@ impl ReleaseHost for GitHubReleaseHost {
                 self.remove_asset(asset, &token)?;
             }
             self.upload(hosted.id, &name, bytes, &token)?;
+        }
+        if let Some((name, bytes)) = &sbom
+            && attach_sbom
+        {
+            self.upload(hosted.id, name, bytes.clone(), &token)?;
         }
         let fresh = self
             .lookup(release, &token)?
@@ -1089,6 +1119,11 @@ impl ReleaseHost for GitHubReleaseHost {
             return Err(Error::invalid(
                 "fresh GitHub archive asset does not match retained bytes",
             ));
+        }
+        if let Some((name, bytes)) = &sbom {
+            let asset = canonical_asset(&assets, name)?
+                .ok_or_else(|| Error::invalid("GitHub SBOM asset is missing after hosting"))?;
+            self.check_sbom(asset, bytes, &token)?;
         }
         Ok(())
     }
@@ -2154,6 +2189,44 @@ mod tests {
         });
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
         server.edit(|state| assert_eq!(state.mutations.len(), 2));
+    }
+
+    #[test]
+    fn an_sbom_is_attached_beside_the_crate_and_never_replaced() {
+        const SBOM: &str = "release.spdx.json";
+        let (_project, artifact, release, commit) = fixture();
+        let path = artifact.path().with_file_name(SBOM);
+        let document = r#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT"}"#;
+        std::fs::write(&path, document).unwrap();
+        let first = artifact.clone().with_sbom(SBOM).unwrap();
+        let server = Server::new();
+        let host = server.host();
+        host.publish(&release, &commit, NOTES, &first).unwrap();
+        host.publish(&release, &commit, NOTES, &first).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 3);
+            assert_eq!(state.assets[1]["name"], SBOM);
+            assert_eq!(state.payloads[&1002], document.as_bytes());
+        });
+        // A rebuilt SBOM stops before the notes, the crate or the SBOM change.
+        std::fs::write(&path, format!("{document}\n")).unwrap();
+        let rebuilt = artifact.with_sbom(SBOM).unwrap();
+        let error = host
+            .publish(&release, &commit, "Other notes.\n", &rebuilt)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("already has another release.spdx.json"),
+            "{error}"
+        );
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 3);
+            assert_eq!(state.payloads[&1002], document.as_bytes());
+            state.assets.remove(1);
+        });
+        // A lost upload is completed on a rerun.
+        host.publish(&release, &commit, NOTES, &rebuilt).unwrap();
+        server.edit(|state| assert_eq!(state.mutations.len(), 4));
     }
 
     #[test]

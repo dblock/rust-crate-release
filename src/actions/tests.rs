@@ -342,7 +342,7 @@ fn rest_download_uses_real_remote_bytes_without_forwarding_authentication() -> T
 }
 
 #[test]
-fn attestation_input_requires_an_attestation_only_with_build_provenance() -> Result {
+fn attestation_input_requires_an_attestation_of_each_kind() -> Result {
     let values = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -387,12 +387,40 @@ fn attestation_input_requires_an_attestation_only_with_build_provenance() -> Res
             "reason":"a source-only GitHub release publishes no files to attest",
         }))
     );
+    let sbom = [
+        ("RCR_SBOM_ATTESTATION_ID", "5678"),
+        ("RCR_SBOM_ATTESTATION_URL", "https://example.com/5678"),
+    ];
+    let only = values(&[("RCR_ATTESTATIONS", "sbom"), sbom[0], sbom[1]]);
+    assert_eq!(
+        read(&only, false)?,
+        Some(json!({
+            "status":"attested","kinds":["sbom"],
+            "sbom":{"id":"5678","url":"https://example.com/5678"},
+        }))
+    );
+    let both = ("RCR_ATTESTATIONS", "build-provenance sbom");
+    let provenance = ("RCR_ATTESTATION_ID", "1234");
+    let read_both = read(&values(&[both, provenance, sbom[0]]), false)?.unwrap();
+    assert_eq!(read_both["kinds"], json!(["build-provenance", "sbom"]));
+    assert_eq!(read_both["id"], "1234");
+    assert_eq!(read_both["sbom"], json!({"id":"5678","url":null}));
+    // One attestation does not stand in for the other.
+    for (present, missing) in [(provenance, "sbom"), (sbom[0], "build-provenance")] {
+        let error = read(&values(&[both, present]), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("asks for {missing} but")),
+            "{error}"
+        );
+    }
     for invalid in ["true", "provenance", "build-provenance slsa"] {
         let error = read(&values(&[("RCR_ATTESTATIONS", invalid)]), false).unwrap_err();
         assert!(
             error
                 .to_string()
-                .starts_with("attestations accepts build-provenance, not "),
+                .starts_with("attestations accepts build-provenance and sbom, not "),
             "{error}"
         );
     }
@@ -401,6 +429,16 @@ fn attestation_input_requires_an_attestation_only_with_build_provenance() -> Res
         [Attestation::BuildProvenance]
     );
     Ok(())
+}
+
+#[test]
+fn sbom_attestations_need_the_configuration_key() {
+    let mut config = crate::cli::Configuration::default();
+    assert!(require_sbom(&[Attestation::BuildProvenance], &config).is_ok());
+    let error = require_sbom(&[Attestation::Sbom], &config).unwrap_err();
+    assert!(error.to_string().contains("has no sbom key"), "{error}");
+    config.sbom = Some("target/release.spdx.json".into());
+    assert!(require_sbom(&[Attestation::Sbom], &config).is_ok());
 }
 
 #[test]
@@ -445,8 +483,9 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
         }))?,
     )?;
     let artifact = Artifact::open_assets(&inventory)?;
+    let provenance = [Attestation::BuildProvenance];
     let checked = RefCell::new(Vec::new());
-    let verified = verify_attestations(&artifact, &[], "acme/widget", &|file| {
+    let verified = verify_attestations(&artifact, &[], &provenance, "acme/widget", &|file, _| {
         checked.borrow_mut().push(file.to_owned());
         Ok(())
     })?;
@@ -458,7 +497,8 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
     assert_eq!(verified["subjects"][0]["name"], "installer.tar.gz");
     assert_eq!(verified["subjects"][0]["sha256"], checksum(asset));
     assert_eq!(verified["subjects"][1]["name"], "product-0.1.0.assets.json");
-    let error = verify_attestations(&artifact, &[], "acme/widget", &|file| {
+    assert_eq!(verified["kinds"], json!(["build-provenance"]));
+    let error = verify_attestations(&artifact, &[], &provenance, "acme/widget", &|file, _| {
         if file.ends_with("installer.tar.gz") {
             Err(Error::invalid("gh failed"))
         } else {
@@ -471,6 +511,55 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
         error.contains(
             "installer.tar.gz has no valid build provenance attestation from acme/widget"
         ),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn attestation_verification_checks_exactly_the_named_kinds() -> TestResult {
+    use std::cell::RefCell;
+
+    let temporary = tempfile::tempdir()?;
+    let sbom = br#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT"}"#;
+    fs::write(temporary.path().join("release.spdx.json"), sbom)?;
+    let inventory = temporary.path().join("product-0.1.0.assets.json");
+    fs::write(
+        &inventory,
+        serde_json::to_vec(&json!({
+            "name": "product", "version": "0.1.0", "commit": "a".repeat(40),
+            "assets": [{"filename": "release.spdx.json", "size": sbom.len(), "checksum": checksum(sbom)}],
+        }))?,
+    )?;
+    let artifact = Artifact::open_assets(&inventory)?;
+    let run = |artifact: &Artifact, kinds: &[Attestation], missing: Option<&str>| {
+        let types = RefCell::new(Vec::new());
+        verify_attestations(artifact, &[], kinds, "acme/widget", &|_, predicate_type| {
+            types.borrow_mut().push(predicate_type.map(str::to_owned));
+            if missing.is_some() && predicate_type == missing {
+                return Err(Error::invalid("gh failed"));
+            }
+            Ok(())
+        })
+        .map(|_| types.into_inner())
+    };
+    let spdx = "https://spdx.dev/Document/v2.3";
+    let error = run(&artifact, &[Attestation::Sbom], None).unwrap_err();
+    assert!(error.to_string().contains("has no SBOM"), "{error}");
+    let artifact = artifact.with_sbom("release.spdx.json")?;
+    assert_eq!(
+        run(&artifact, &[Attestation::Sbom], None)?,
+        [Some(spdx.to_owned()), Some(spdx.to_owned())]
+    );
+    assert_eq!(
+        run(&artifact, &[Attestation::BuildProvenance], Some(spdx))?,
+        [None, None]
+    );
+    let both = [Attestation::Sbom, Attestation::BuildProvenance];
+    assert_eq!(run(&artifact, &both, None)?.len(), 4);
+    let error = run(&artifact, &both, Some(spdx)).unwrap_err().to_string();
+    assert!(
+        error.contains("release.spdx.json has no valid SBOM attestation from acme/widget"),
         "{error}"
     );
     Ok(())
@@ -511,15 +600,22 @@ fn image_attestations_need_the_retained_image_at_the_version_tag() -> TestResult
             registry: Box::new(registry),
         };
         checked.borrow_mut().clear();
-        verify_attestations(&artifact, &[image], "acme/widget", &|file| {
-            let digest = archive::digest(&fs::read(file)?);
-            let image = digest == index.digest;
-            checked.borrow_mut().push(digest);
-            if image && !attested {
-                return Err(Error::invalid("gh failed"));
-            }
-            Ok(())
-        })
+        let provenance = [Attestation::BuildProvenance];
+        verify_attestations(
+            &artifact,
+            &[image],
+            &provenance,
+            "acme/widget",
+            &|file, _| {
+                let digest = archive::digest(&fs::read(file)?);
+                let image = digest == index.digest;
+                checked.borrow_mut().push(digest);
+                if image && !attested {
+                    return Err(Error::invalid("gh failed"));
+                }
+                Ok(())
+            },
+        )
     };
     let verified = verify(Some(&index.digest), true)?;
     assert_eq!(checked.borrow().len(), 3);

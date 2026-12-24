@@ -86,7 +86,7 @@ pub enum Command {
         release_version: Version,
         #[arg(long)]
         archive: PathBuf,
-        /// Also check these attestations of each released file with `gh`, such as `build-provenance`.
+        /// Also check these attestations of each released file with `gh`: `build-provenance`, `sbom` or both.
         #[arg(long, value_delimiter = ',')]
         attestations: Vec<crate::actions::Attestation>,
     },
@@ -427,6 +427,8 @@ pub struct Configuration {
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
+    /// The SBOM that the project builds and the release publishes, such as `target/release.spdx.json`.
+    pub sbom: Option<PathBuf>,
     /// The repositories that container images are published to, with `destinations = [..., "container"]`.
     pub containers: Vec<ContainerTarget>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
@@ -476,6 +478,7 @@ impl Default for Configuration {
             package_command: None,
             artifact_check_command: None,
             assets: Vec::new(),
+            sbom: None,
             containers: Vec::new(),
             generated_files: Vec::new(),
             crates: Vec::new(),
@@ -610,6 +613,31 @@ impl Configuration {
         Ok(())
     }
 
+    fn validate_sbom(&self) -> Result {
+        let Some(sbom) = &self.sbom else {
+            return Ok(());
+        };
+        if !self.github_release() || self.github_only() && self.assets.is_empty() {
+            return Err(Error::invalid(
+                "sbom needs destinations to list \"github\", and either \"crates-io\" or assets, because it describes published files",
+            ));
+        }
+        crate::package::sbom::validate_path(sbom)
+    }
+
+    /// Adds the configured SBOM, retained next to `artifact`.
+    fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
+        match self.sbom_filename() {
+            Some(filename) => artifact.with_sbom(filename),
+            None => Ok(artifact),
+        }
+    }
+
+    /// The name of the SBOM as a release asset.
+    pub(crate) fn sbom_filename(&self) -> Option<&str> {
+        self.sbom.as_ref()?.file_name()?.to_str()
+    }
+
     /// Whether the release creates a GitHub Release.
     pub fn github_release(&self) -> bool {
         self.destinations.contains(&Destination::Github)
@@ -674,6 +702,7 @@ impl Configuration {
             )));
         }
         config.validate_containers()?;
+        config.validate_sbom()?;
         if let Some(tags) = &config.floating_tags
             && (tags.is_empty()
                 || tags
@@ -2124,6 +2153,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         })??);
     }
     let binary = config.github_only() && !config.assets.is_empty();
+    let sbom = config.sbom_filename().map(str::to_owned);
     // A channel build publishes a GitHub prerelease, and a registry version only when its channel says so.
     let github_only = config.github_only()
         || channel
@@ -2150,12 +2180,17 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     } = &cli.command
     {
         let mut verified = verify(&cli, &root, &config, name, release_version, archive)?;
-        if attestations.contains(&crate::actions::Attestation::BuildProvenance) {
-            let artifact = if config.github_only() {
+        if !attestations.is_empty() {
+            crate::actions::require_sbom(attestations, &config)?;
+            let mut artifact = if config.github_only() {
                 Artifact::open_assets(&root.join(archive))?
             } else {
                 Artifact::open(&root.join(archive))?
             };
+            // A release from before the project had an SBOM can still have its provenance checked.
+            if attestations.contains(&crate::actions::Attestation::Sbom) {
+                artifact = config.attach_sbom(artifact)?;
+            }
             let repository = config
                 .github_repository_of(&root, &|key| std::env::var(key).ok())?
                 .ok_or_else(|| {
@@ -2178,26 +2213,31 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            verified["attestations"] =
-                crate::actions::verify_attestations(&artifact, &images, &repository, &|file| {
+            verified["attestations"] = crate::actions::verify_attestations(
+                &artifact,
+                &images,
+                attestations,
+                &repository,
+                &|file, predicate_type| {
                     let file = file
                         .to_str()
                         .ok_or_else(|| Error::invalid("non-UTF-8 release file path"))?;
-                    crate::command::run(
-                        &root,
-                        "gh",
-                        &[
-                            "attestation",
-                            "verify",
-                            file,
-                            "--repo",
-                            &repository,
-                            "--cert-identity-regex",
-                            &signer,
-                        ],
-                    )
-                    .map(drop)
-                })?;
+                    let mut args = vec![
+                        "attestation",
+                        "verify",
+                        file,
+                        "--repo",
+                        &repository,
+                        "--cert-identity-regex",
+                        &signer,
+                    ];
+                    // Without a type, `gh` checks build provenance.
+                    if let Some(predicate_type) = predicate_type {
+                        args.extend(["--predicate-type", predicate_type]);
+                    }
+                    crate::command::run(&root, "gh", &args).map(drop)
+                },
+            )?;
         }
         return Ok(verified);
     }
@@ -2245,7 +2285,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 "binary releases require package-command or download",
             ));
         }
-        Arc::new(BinaryPackage::new(
+        let package = BinaryPackage::new(
             &root,
             &root.join(&config.manifest),
             config.package_command.clone(),
@@ -2256,7 +2296,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             config.assets.clone(),
             downloads,
             fetch,
-        )?)
+        )?;
+        Arc::new(match &config.sbom {
+            Some(sbom) => package.sbom(sbom),
+            None => package,
+        })
     } else {
         if config.package_command.is_some() || config.artifact_check_command.is_some() {
             return Err(Error::invalid("binary commands require nonempty assets"));
@@ -2279,6 +2323,10 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             }
             let package = CargoPackage::from_manifest(root.join(&config.manifest))?
                 .generated_files(config.generated_files.clone())?;
+            let package = match &config.sbom {
+                Some(sbom) => package.sbom(root.join(sbom)),
+                None => package,
+            };
             if config.crates.is_empty() {
                 Arc::new(package)
             } else {
@@ -2409,7 +2457,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 preserver.source_only()
             }
         } else {
-            preserver.crates(config.crates.clone())
+            preserver.crates(config.crates.clone()).sbom(sbom)
         });
     }
     if let Some(repository) = hosting_repository {
@@ -2525,6 +2573,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 "crates":crates,
                 "operation":operation,"name":output.release().name(),"version":output.release().version(),
                 "commit":output.commit(),"archive":archive.map(Artifact::path),"checksum":archive.map(Artifact::checksum),
+                "sbom":archive.and_then(Artifact::sbom).map(crate::package::Sbom::path),
                 "bundle":workflow.components.store.directory().join(format!("{}-{}.bundle", output.release().name(), output.release().version())),
                 "captured":output.captured(),"next_version":output.next_version(),
                 "development_commit":output.development_commit(),"verification":output.verification(),
@@ -2786,6 +2835,37 @@ mod tests {
                     .is_empty()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_sbom_needs_published_files_to_describe()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let load = |source: &str| {
+            fs::write(directory.path().join("rcr.toml"), source)?;
+            Configuration::load(directory.path(), None)
+        };
+        let sbom = "sbom = \"target/release.spdx.json\"\n";
+        for accepted in [
+            "destinations = [\"crates-io\", \"github\"]\n",
+            "destinations = [\"github\"]\nassets = [\"dist/*\"]\n",
+        ] {
+            let config = load(&format!("{accepted}{sbom}"))?;
+            assert_eq!(config.sbom_filename(), Some("release.spdx.json"));
+        }
+        for refused in [
+            "destinations = [\"crates-io\"]\n",
+            "destinations = [\"github\"]\n",
+        ] {
+            let error = load(&format!("{refused}{sbom}")).unwrap_err().to_string();
+            assert!(error.contains("sbom needs destinations to list"), "{error}");
+        }
+        let error =
+            load("destinations = [\"crates-io\", \"github\"]\nsbom = \"../release.spdx.json\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("inside the repository"), "{error}");
         Ok(())
     }
 

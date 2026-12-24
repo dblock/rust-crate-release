@@ -125,6 +125,8 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
         ("Unknown Changelogs", check_unknown_changelog),
+        ("Crate SBOM", check_crate_sbom),
+        ("Crate SBOM Actions", check_crate_sbom_actions),
         ("GitHub-Only Lifecycle", check_github),
         ("GitHub-Only Actions", check_github_actions),
         ("GitHub-Only Binary Workspace", check_binary),
@@ -180,6 +182,7 @@ fn main() {
             assert!(Command::new("tar").args(["-czf","target/package/installer.tar.gz","-C","target/package","installer.bin"]).status().unwrap().success());
             let bytes = fs::read("target/package/installer.tar.gz").unwrap();
             fs::write("target/package/SHA256SUMS", format!("{}  installer.tar.gz\n", checksum(&bytes))).unwrap();
+            fs::write("target/package/product.spdx.json", "{\"spdxVersion\":\"SPDX-2.3\",\"SPDXID\":\"SPDXRef-DOCUMENT\"}").unwrap();
         }
         "check" => {
             assert!(env::var_os("RCR_FIXTURE_FAIL_CHECK").is_none(), "expected retained checker failure");
@@ -254,7 +257,9 @@ fn binary_command(binary: &Path, fixture: &GitProject) -> Command {
     command
 }
 
+/// Also publishes and attests an SBOM, which an asset glob selects too.
 fn check_binary_actions(binary: &Path) -> Result {
+    const KINDS: &str = "build-provenance sbom";
     let fixture = binary_project()?;
     let outputs = fixture.temporary_directory().join("action-output");
     fs::write(&outputs, "")?;
@@ -263,11 +268,38 @@ fn check_binary_actions(binary: &Path) -> Result {
         command.env("GITHUB_OUTPUT", &outputs);
         command
     };
-    success(action().args(["actions", "guard"]).output()?)?;
+    let guard = || {
+        action()
+            .env("RCR_ATTESTATIONS", KINDS)
+            .args(["actions", "guard"])
+            .output()
+    };
+    let unconfigured = guard()?;
+    assert!(!unconfigured.status.success());
+    assert!(
+        String::from_utf8_lossy(&unconfigured.stderr).contains("rcr.toml has no sbom key"),
+        "{}",
+        String::from_utf8_lossy(&unconfigured.stderr)
+    );
+    let config = fs::read_to_string(fixture.root().join("rcr.toml"))?.replace(
+        "\"target/package/SHA256SUMS\"]",
+        "\"target/package/SHA256SUMS\", \"target/package/*.spdx.json\"]\nsbom = \"target/package/product.spdx.json\"",
+    );
+    fs::write(fixture.root().join("rcr.toml"), config)?;
+    commit(fixture.root())?;
+    success(guard()?)?;
     let prepared = success(action().args(["actions", "prepare"]).output()?)?;
     let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
         prepared["archive"].as_str().unwrap(),
     ))?;
+    assert_eq!(
+        artifact
+            .asset_bytes()?
+            .iter()
+            .filter(|(name, _)| name == "product.spdx.json")
+            .count(),
+        1
+    );
     let directory = artifact.path().parent().unwrap();
     let mut files = artifact.asset_bytes()?;
     for name in ["product-0.1.0.bundle", "source-inputs.json"] {
@@ -286,6 +318,9 @@ fn check_binary_actions(binary: &Path) -> Result {
             "{text}"
         );
     }
+    let sbom = prepared["sbom"].as_str().unwrap();
+    assert_eq!(Path::new(sbom), directory.join("product.spdx.json"));
+    assert!(text.lines().any(|line| line == format!("sbom={sbom}")));
     // Exactly the published files are attestation subjects: the assets and their inventory.
     let published: Vec<_> = artifact
         .asset_bytes()?
@@ -304,17 +339,21 @@ fn check_binary_actions(binary: &Path) -> Result {
         command
     };
     let hosted = fixture.temporary_directory().join("hosting/v0.1.0");
-    // With build-provenance, a missing attestation stops the release before anything is published.
-    let unattested = release()
-        .env("RCR_ATTESTATIONS", "build-provenance")
-        .output()?;
-    assert!(!unattested.status.success());
-    assert!(String::from_utf8_lossy(&unattested.stderr).contains("nothing was published"));
-    assert!(!hosted.exists());
+    // A missing attestation of either kind stops the release before anything is published.
+    for present in ["RCR_ATTESTATION_ID", "RCR_SBOM_ATTESTATION_ID"] {
+        let unattested = release()
+            .env("RCR_ATTESTATIONS", KINDS)
+            .env(present, "1234")
+            .output()?;
+        assert!(!unattested.status.success());
+        assert!(String::from_utf8_lossy(&unattested.stderr).contains("nothing was published"));
+        assert!(!hosted.exists());
+    }
     let completed = success(
         release()
-            .env("RCR_ATTESTATIONS", "build-provenance")
+            .env("RCR_ATTESTATIONS", KINDS)
             .env("RCR_ATTESTATION_ID", "1234")
+            .env("RCR_SBOM_ATTESTATION_ID", "5678")
             .env(
                 "RCR_ATTESTATION_URL",
                 "https://github.com/fixture/project/attestations/1234",
@@ -329,9 +368,10 @@ fn check_binary_actions(binary: &Path) -> Result {
     assert_eq!(attestation["status"], "attested");
     assert_eq!(
         attestation["kinds"],
-        serde_json::json!(["build-provenance"])
+        serde_json::json!(["build-provenance", "sbom"])
     );
     assert_eq!(attestation["id"], "1234");
+    assert_eq!(attestation["sbom"]["id"], "5678");
     let subjects: Vec<_> = attestation["subjects"]
         .as_array()
         .unwrap()
@@ -363,6 +403,7 @@ fn check_binary_actions(binary: &Path) -> Result {
         artifact.path(),
         &names,
         "fixture/project",
+        Some("https://spdx.dev/Document/v2.3"),
     )?;
     Ok(())
 }
@@ -683,7 +724,7 @@ fn check_container_images(binary: &Path) -> Result {
     fs::write(
         root.join("rcr.toml"),
         format!(
-            "{config}[[containers]]\nregistry = \"registry.example\"\nrepository = \"fixture/widget\"\nimages = [\"widget-linux-*.tar\"]\nauth = \"variables\"\nusername-variable = \"FIXTURE_USER\"\ntoken-variable = \"FIXTURE_TOKEN\"\n"
+            "sbom = \"target/package/product.spdx.json\"\n{config}[[containers]]\nregistry = \"registry.example\"\nrepository = \"fixture/widget\"\nimages = [\"widget-linux-*.tar\"]\nauth = \"variables\"\nusername-variable = \"FIXTURE_USER\"\ntoken-variable = \"FIXTURE_TOKEN\"\n"
         ),
     )?;
     commit(root)?;
@@ -730,7 +771,8 @@ fn check_container_images(binary: &Path) -> Result {
             .arg("--test-artifact-api")
             .arg(&server.endpoint)
             .env("RCR_ARTIFACT_ID", "123")
-            .env("RCR_ATTESTATIONS", "build-provenance")
+            .env("RCR_ATTESTATIONS", "build-provenance sbom")
+            .env("RCR_SBOM_ATTESTATION_ID", "5678")
             .args(["actions", "release"]);
         command
     };
@@ -762,7 +804,7 @@ fn check_container_images(binary: &Path) -> Result {
                 .env("PATH", &path)
                 .env("RCR_FIXTURE_UNATTESTED", unattested)
                 .args(["verify", "--name", "product", "--release-version", "0.1.0"])
-                .args(["--attestations", "build-provenance", "--archive"])
+                .args(["--attestations", "build-provenance,sbom", "--archive"])
                 .arg(&archive)
                 .output()
         };
@@ -774,7 +816,15 @@ fn check_container_images(binary: &Path) -> Result {
                 .len(),
             expected.len()
         );
-        assert_eq!(fs::read_to_string(log)?.lines().count(), expected.len());
+        let calls = fs::read_to_string(log)?;
+        assert_eq!(calls.lines().count(), 2 * expected.len());
+        let image = calls.lines().filter(|call| call.contains("/0.json "));
+        assert_eq!(
+            image
+                .map(|call| call.ends_with("--predicate-type https://spdx.dev/Document/v2.3"))
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
         let failure = |output: Output| {
             assert!(!output.status.success());
             String::from_utf8_lossy(&output.stderr).into_owned()
@@ -820,6 +870,8 @@ fn fake_gh(fixture: &GitProject) -> Result<(String, std::path::PathBuf)> {
 }
 
 /// `verify --attestations` checks each of `files` beside `archive` with `gh attestation verify`.
+///
+/// With the predicate type of an `sbom`, it checks both kinds.
 #[cfg(unix)]
 fn check_attestation_verification(
     verify: &dyn Fn() -> Command,
@@ -827,6 +879,7 @@ fn check_attestation_verification(
     archive: &Path,
     files: &[String],
     repository: &str,
+    sbom: Option<&str>,
 ) -> Result {
     let (path, log) = fake_gh(fixture)?;
     let run = || {
@@ -837,6 +890,9 @@ fn check_attestation_verification(
             .arg("--archive")
             .arg(archive)
             .args(["--attestations", "build-provenance"]);
+        if sbom.is_some() {
+            command.args(["--attestations", "sbom"]);
+        }
         command
     };
     // Without a kind, verify checks no attestations.
@@ -857,10 +913,14 @@ fn check_attestation_verification(
     let expected: String = files
         .iter()
         .map(|name| {
-            format!(
-                "attestation verify {} --repo {repository} --cert-identity-regex {signer}\n",
+            let call = format!(
+                "attestation verify {} --repo {repository} --cert-identity-regex {signer}",
                 directory.join(name).display()
-            )
+            );
+            match sbom {
+                Some(sbom) => format!("{call}\n{call} --predicate-type {sbom}\n"),
+                None => format!("{call}\n"),
+            }
         })
         .collect();
     assert_eq!(fs::read_to_string(&log)?, expected);
@@ -2327,6 +2387,7 @@ fn check_action(binary: &Path) -> Result {
             &directory.join("release-fixture-0.1.0.crate"),
             &["release-fixture-0.1.0.crate".to_owned()],
             "fixture/attested",
+            None,
         )?;
     }
     Ok(())
@@ -2423,6 +2484,272 @@ fn check_without_configuration(
             .output()?,
     )?;
     assert_eq!(verified["verification"]["status"], "verified");
+    Ok(())
+}
+
+/// Publishes a crate on crates.io and attaches the project's SBOM to its GitHub Release.
+fn check_crate_sbom(binary: &Path) -> Result {
+    const INPUTS: &str = ".git/rcr/source-inputs.json";
+    const DOCUMENT: &str =
+        r#"{"bomFormat":"CycloneDX","serialNumber":"urn:uuid:1","specVersion":"1.6"}"#;
+    let fixture = project_without_configuration(Some(
+        "## 0.1.0 (Next)\n\n- Initial fixture.\n- Your contribution here.\n",
+    ))?;
+    let root = fixture.root();
+    let git = Git::new(root, "main", "origin")?;
+    // The hook that builds an SBOM gets the time to write into it.
+    let hook = if cfg!(unix) {
+        "prepare-command = [\"sh\", \"-c\", \"echo $SOURCE_DATE_EPOCH >> target/epochs\"]\n"
+    } else {
+        ""
+    };
+    fs::write(
+        root.join("rcr.toml"),
+        format!(
+            "destinations = [\"crates-io\", \"github\"]\ngithub-repository = \"fixture/project\"\nsbom = \"target/widget.cdx.json\"\n{hook}"
+        ),
+    )?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Publish an SBOM"],
+        vec!["push", "origin", "main"],
+    ] {
+        git_text(root, &args)?;
+    }
+    let registry = fixture.temporary_directory().join("registry");
+    let hosting = fixture.temporary_directory().join("hosting");
+    let run = |arguments: &[&str]| {
+        process(binary, root)
+            .arg("--test-registry")
+            .arg(&registry)
+            .arg("--test-host")
+            .arg(&hosting)
+            .args(arguments)
+            .output()
+    };
+    let source = root.join("target/widget.cdx.json");
+    fs::create_dir_all(source.parent().unwrap())?;
+    // A missing or unknown document stops the release before the tag.
+    for (document, message) in [
+        (None, "reading the SBOM"),
+        (Some("{}"), "an SBOM must be SPDX 2 JSON"),
+    ] {
+        if let Some(document) = document {
+            fs::write(&source, document)?;
+        }
+        let refused = run(&["release"])?;
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(git.remote_tag("v0.1.0")?.is_none());
+        assert!(!hosting.join("v0.1.0").exists());
+        // Packaging follows the local release commit, which a new release must not find.
+        git_text(root, &["reset", "--hard", "origin/main"])?;
+    }
+    fs::write(&source, DOCUMENT)?;
+    let prepared = success(run(&["prepare", "--save-inputs", INPUTS])?)?;
+    let retained = Path::new(prepared["sbom"].as_str().unwrap()).to_owned();
+    assert_eq!(fs::read_to_string(&retained)?, DOCUMENT);
+    assert_eq!(
+        retained.parent(),
+        Path::new(prepared["archive"].as_str().unwrap()).parent()
+    );
+    // The release publishes the document it retained, not a later build.
+    fs::write(&source, "{}")?;
+    let released = success(run(&["release", "--inputs", INPUTS])?)?;
+    assert_eq!(released["verification"]["status"], "verified");
+    let hosted = hosting.join("v0.1.0/widget.cdx.json");
+    assert_eq!(fs::read_to_string(&hosted)?, DOCUMENT);
+    #[cfg(unix)]
+    check_attestation_verification(
+        &|| {
+            let mut command = process(binary, root);
+            command.arg("--test-registry").arg(&registry).args([
+                "verify",
+                "--name",
+                "release-fixture",
+                "--release-version",
+                "0.1.0",
+            ]);
+            command
+        },
+        &fixture,
+        Path::new(released["archive"].as_str().unwrap()),
+        &[
+            "widget.cdx.json".to_owned(),
+            "release-fixture-0.1.0.crate".to_owned(),
+        ],
+        "fixture/project",
+        Some("https://cyclonedx.org/bom"),
+    )?;
+
+    // The branch has advanced, so the project would build the SBOM of the next version. The provided archive
+    // brings its own.
+    let retained_archive = Path::new(released["archive"].as_str().unwrap()).to_owned();
+    let provided = fixture.temporary_directory().join("provided");
+    fs::create_dir(&provided)?;
+    let archive = provided.join(retained_archive.file_name().unwrap());
+    fs::rename(&retained_archive, &archive)?;
+    fs::remove_file(&retained)?;
+    fs::remove_file(&hosted)?;
+    let next = DOCUMENT.replace("urn:uuid:1", "urn:uuid:2");
+    fs::write(&source, &next)?;
+    let archive = archive.to_str().unwrap();
+    let recover = || run(&["release", "--inputs", INPUTS, "--archive", archive]);
+    let refused = recover()?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("a provided archive needs its SBOM in the same directory"),
+        "{stderr}"
+    );
+    assert!(!hosted.exists());
+    fs::write(provided.join("widget.cdx.json"), DOCUMENT)?;
+    success(recover()?)?;
+    assert_eq!(fs::read_to_string(&hosted)?, DOCUMENT);
+    #[cfg(unix)]
+    {
+        let source_commit = git_text(root, &["rev-parse", "v0.1.0^"])?;
+        let time = git_text(root, &["log", "-1", "--format=%ct", source_commit.trim()])?;
+        let epochs = fs::read_to_string(root.join("target/epochs"))?;
+        assert!(epochs.lines().count() > 3, "{epochs}");
+        assert!(epochs.lines().all(|epoch| epoch == time.trim()), "{epochs}");
+    }
+
+    // The next release from this checkout has its own SBOM.
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md"))?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        changelog.replacen(
+            "- Your contribution here.",
+            "- Second fixture.\n- Your contribution here.",
+            1,
+        ),
+    )?;
+    git_text(
+        root,
+        &["commit", "--all", "-m", "Describe the next release"],
+    )?;
+    git_text(root, &["push", "origin", "main"])?;
+    success(run(&["release"])?)?;
+    assert_eq!(
+        fs::read_to_string(hosting.join("v0.1.1/widget.cdx.json"))?,
+        next
+    );
+    assert_eq!(fs::read_to_string(&hosted)?, DOCUMENT);
+    Ok(())
+}
+
+/// The upload preserves the SBOM of a crate, and a release refuses an upload without it.
+fn check_crate_sbom_actions(binary: &Path) -> Result {
+    const KINDS: &str = "build-provenance sbom";
+    const CRATE: &str = "release-fixture-0.1.0.crate";
+    const SBOM: &str = "widget.cdx.json";
+    const DOCUMENT: &str =
+        r#"{"bomFormat":"CycloneDX","serialNumber":"urn:uuid:1","specVersion":"1.6"}"#;
+    let fixture = project_without_configuration(Some(
+        "## 0.1.0 (Next)\n\n- Initial fixture.\n- Your contribution here.\n",
+    ))?;
+    let root = fixture.root();
+    fs::write(
+        root.join("rcr.toml"),
+        format!(
+            "destinations = [\"crates-io\", \"github\"]\ngithub-repository = \"fixture/project\"\nsbom = \"target/{SBOM}\"\n"
+        ),
+    )?;
+    for args in [
+        vec!["add", "--all"],
+        vec!["commit", "-m", "Publish an SBOM"],
+        vec!["push", "origin", "main"],
+    ] {
+        git_text(root, &args)?;
+    }
+    fs::create_dir_all(root.join("target"))?;
+    fs::write(root.join("target").join(SBOM), DOCUMENT)?;
+    let registry = fixture.temporary_directory().join("registry");
+    let hosted = fixture.temporary_directory().join("hosting/v0.1.0");
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .arg("--test-registry")
+            .arg(&registry)
+            .env("GITHUB_REF", "refs/heads/main")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "fixture/project/.github/workflows/release.yml@refs/heads/main",
+            )
+            .env("RCR_DEFAULT_BRANCH", "main")
+            .env("RCR_ATTESTATIONS", KINDS)
+            .env("GITHUB_OUTPUT", &outputs);
+        command
+    };
+    success(action().args(["actions", "guard"]).output()?)?;
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let archive = Path::new(prepared["archive"].as_str().unwrap());
+    let directory = archive.parent().unwrap();
+    let retained = directory.join(SBOM);
+    let text = fs::read_to_string(&outputs)?;
+    assert!(
+        text.lines()
+            .any(|line| line == format!("sbom={}", retained.display())),
+        "{text}"
+    );
+    // The upload lists one path on each line.
+    assert!(
+        text.lines().any(|line| line == retained.to_string_lossy()),
+        "{text}"
+    );
+    let mut subjects = attestation_subjects(&text)?;
+    subjects.sort();
+    assert_eq!(
+        subjects,
+        [
+            (
+                CRATE.to_owned(),
+                prepared["checksum"].as_str().unwrap().to_owned()
+            ),
+            (SBOM.to_owned(), sha256(DOCUMENT.as_bytes())),
+        ]
+    );
+    let files = [
+        CRATE,
+        "release-fixture-0.1.0.bundle",
+        "source-inputs.json",
+        SBOM,
+    ]
+    .into_iter()
+    .map(|name| Ok((name.to_owned(), fs::read(directory.join(name))?)))
+    .collect::<Result<Vec<_>>>()?;
+    let server = artifacts::Server::new(artifacts::zip_files(&files[..3])?)?;
+    let release = || {
+        action()
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .env("RCR_ATTESTATION_ID", "1234")
+            .env("RCR_SBOM_ATTESTATION_ID", "5678")
+            .args(["actions", "release"])
+            .output()
+    };
+    let incomplete = release()?;
+    assert!(!incomplete.status.success());
+    let stderr = String::from_utf8_lossy(&incomplete.stderr);
+    assert!(
+        stderr.contains("preserved artifact is missing required recovery files"),
+        "{stderr}"
+    );
+    assert!(!registry.join(CRATE).exists());
+    assert!(!hosted.exists());
+    let zip = artifacts::zip_files(&files)?;
+    server.metadata.lock().unwrap()["size_in_bytes"] = zip.len().into();
+    *server.bytes.lock().unwrap() = zip;
+    let completed = success(release()?)?;
+    assert_eq!(completed["verification"]["status"], "verified");
+    assert_eq!(completed["attestation"]["sbom"]["id"], "5678");
+    assert_eq!(fs::read(registry.join(CRATE))?, files[0].1);
+    assert_eq!(fs::read_to_string(hosted.join(SBOM))?, DOCUMENT);
     Ok(())
 }
 

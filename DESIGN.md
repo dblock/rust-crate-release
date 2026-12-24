@@ -64,6 +64,8 @@ The standard upload action preserves the recovery files because it receives runt
 
 For [attestations](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#attestations), the pinned GitHub attestation action runs after preservation and before publishing. rcr refuses to publish without its attestation ID and records the ID and subjects in diagnostics. A container image is a subject by the digest of its index, which rcr computes from the retained files before any push. `rcr verify` compares that digest with the registry's version tag and gives the index to `gh` as a file, so `gh` needs no registry login. rcr does not attest how other jobs built downloaded files.
 
+A release has at most one [SBOM](docs/cli.md#sbom), which the project builds. rcr reads its format, keeps it with the recovery files and publishes those bytes, and never generates or edits one, because only the project knows what its files contain. For a crate it is kept beside the archive. For a binary release it is an asset in the inventory. The `sbom` kind runs the same attestation action a second time, with the same subjects and the SBOM as the predicate. `rcr verify` asks `gh` for the predicate type of the release's SBOM and does not compare the contents.
+
 ## Recovery
 
 After registry acceptance, the order is the [common one](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#release-order). Index visibility is separate from upload acceptance. A visibility timeout leaves the outcome unverified. [Docs](docs/recovery.md) cover recovery steps.

@@ -1437,6 +1437,7 @@ impl Step<Analyzed> for PrepareStep {
     }
     fn run(&self, input: Analyzed, execution: &ExecutionContext) -> Result<Prepared> {
         let components = &self.components;
+        let _source_date = command::SourceDate::set(input.0.source_date_epoch);
         components.repository.assert_clean()?;
         if components.repository.inspect()?.head != input.0.capture.repository.head
             || components.package.metadata()?.version != input.0.capture.actual_version
@@ -1617,6 +1618,13 @@ impl Step<Committed> for BuildStep {
                     .package
                     .artifact_filename(data.release.name(), data.release.version()),
             );
+            // An archive that is already retained or provided was packaged with its SBOM. An advanced checkout
+            // would build the SBOM of the next version.
+            if !path.exists() && (data.capture.archive.is_some() || !data.development) {
+                components
+                    .package
+                    .retain_sbom(&path, data.capture.archive.as_deref())?;
+            }
             let artifact = if let Some(override_path) = &data.capture.archive {
                 let provided = components.package.open_artifact(override_path)?;
                 if provided.is_binary() {
@@ -1664,6 +1672,7 @@ impl Step<Committed> for BuildStep {
                     .build(directory, data.source_date_epoch)?
             };
             assert_artifact(&data.release, &artifact)?;
+            let artifact = components.package.attach_sbom(artifact)?;
             let commit = match artifact.vcs_source()? {
                 Some((_, true)) if !components.package.allows_generated_files() => {
                     return Err(Error::invalid("Cargo archive records dirty source"));
