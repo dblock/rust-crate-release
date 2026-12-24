@@ -517,6 +517,32 @@ mod tests {
             attest["with"]["subject-checksums"].as_str(),
             Some("${{ steps.prepare.outputs.attestation-subjects }}")
         );
+        assert!(attest["with"]["sbom-path"].is_badvalue());
+        assert!(index("Attest Build Provenance") < index("Attest SBOM"));
+        assert!(index("Attest SBOM") < index("Verify Preservation and Run Release"));
+        let sbom = composite_step("Attest SBOM");
+        assert_eq!(sbom["id"].as_str(), Some("attest-sbom"));
+        assert_eq!(
+            sbom["if"].as_str(),
+            Some(
+                "steps.attestations.outputs.sbom == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-subjects != ''"
+            )
+        );
+        assert_eq!(sbom["uses"], attest["uses"]);
+        assert_eq!(
+            sbom["with"]["subject-checksums"],
+            attest["with"]["subject-checksums"]
+        );
+        assert_eq!(
+            sbom["with"]["sbom-path"].as_str(),
+            Some("${{ steps.prepare.outputs.sbom }}")
+        );
+        // The guard refuses `sbom` without the configuration key before anything runs.
+        let guard = composite_step("Guard Release and Locate Diagnostics");
+        assert_eq!(
+            guard["env"]["RCR_ATTESTATIONS"].as_str(),
+            Some("${{ inputs.attestations }}")
+        );
         let release = composite_step("Verify Preservation and Run Release");
         for (name, value) in [
             ("RCR_ATTESTATIONS", "${{ inputs.attestations }}"),
@@ -527,6 +553,14 @@ mod tests {
             (
                 "RCR_ATTESTATION_URL",
                 "${{ steps.attest.outputs.attestation-url }}",
+            ),
+            (
+                "RCR_SBOM_ATTESTATION_ID",
+                "${{ steps.attest-sbom.outputs.attestation-id }}",
+            ),
+            (
+                "RCR_SBOM_ATTESTATION_URL",
+                "${{ steps.attest-sbom.outputs.attestation-url }}",
             ),
         ] {
             assert_eq!(release["env"][name].as_str(), Some(value));
@@ -601,10 +635,12 @@ mod tests {
         let script = step["run"].as_str().unwrap();
         let temporary = tempfile::tempdir().unwrap();
         for (value, expected) in [
-            ("", Some("false")),
-            (" , ", Some("false")),
-            ("build-provenance", Some("true")),
-            ("build-provenance, build-provenance", Some("true")),
+            ("", Some((false, false))),
+            (" , ", Some((false, false))),
+            ("build-provenance", Some((true, false))),
+            ("build-provenance, build-provenance", Some((true, false))),
+            ("sbom", Some((false, true))),
+            ("build-provenance\nsbom", Some((true, true))),
             ("true", None),
             ("build-provenance *", None),
             ("build-provenance\nslsa", None),
@@ -632,13 +668,13 @@ mod tests {
                 "attestations={value:?}"
             );
             match expected {
-                Some(flag) => assert_eq!(
+                Some((provenance, sbom)) => assert_eq!(
                     fs::read_to_string(&outputs).unwrap(),
-                    format!("build-provenance={flag}\n")
+                    format!("build-provenance={provenance}\nsbom={sbom}\n")
                 ),
                 None => assert!(
                     String::from_utf8_lossy(&output.stderr)
-                        .starts_with("attestations accepts build-provenance, not ")
+                        .starts_with("attestations accepts build-provenance and sbom, not ")
                 ),
             }
         }

@@ -21,7 +21,7 @@ Keep one distributable crate and a private maintenance workspace member. Consume
 Public Interface
 
 - Public parameters take values that say what they mean, not true/false switches. This covers workflow and action inputs, `rcr.toml` keys, CLI flags and documented outputs. For example, `destinations = ["github"]` selects a GitHub-only release and `next-version = "disabled"` skips next development.
-- A release is a prerelease because its version is one, such as `1.2.0-rc.1`. `version: next` selects a channel build. Attestations are a list of kinds, as in `attestations: build-provenance`.
+- A release is a prerelease because its version is one, such as `1.2.0-rc.1`. `version: next` selects a channel build. Attestations are a list of kinds, as in `attestations: build-provenance sbom`.
 - Don't add switches like `prerelease = true`, `github-release = false` or `attest: true`. The `dry-run` input is the exception and stays a boolean. Released booleans stay until a breaking release replaces them.
 
 Code

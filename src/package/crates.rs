@@ -90,6 +90,14 @@ impl PackageProject for CrateSet {
         self.shared_version()
     }
 
+    fn retain_sbom(&self, archive: &Path, provided: Option<&Path>) -> Result {
+        self.primary.retain_sbom(archive, provided)
+    }
+
+    fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
+        self.primary.attach_sbom(artifact)
+    }
+
     fn set_version(&self, version: &Version) -> Result {
         self.shared_version()?;
         for package in std::iter::once(&self.primary).chain(&self.members) {

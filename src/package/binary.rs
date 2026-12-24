@@ -28,6 +28,12 @@ fn regular(path: &Path) -> Result<Vec<u8>> {
 }
 
 impl AssetManifest {
+    pub(super) fn lists(&self, sbom: &Sbom) -> bool {
+        self.assets
+            .iter()
+            .any(|asset| asset.filename == sbom.filename() && asset.checksum == sbom.checksum())
+    }
+
     pub(super) fn validate(&self, path: &Path) -> Result {
         crate::Release::new(
             &self.name,
@@ -90,6 +96,7 @@ impl Artifact {
             checksum: checksum(&bytes),
             upload_metadata: Value::Null,
             binary: Some(binary),
+            sbom: None,
         };
         Ok(artifact)
     }
@@ -98,7 +105,7 @@ impl Artifact {
         self.binary.is_some()
     }
 
-    /// Single-read snapshots for publication, including the source identity inventory.
+    /// Single-read snapshots for publication, including the source identity inventory and the SBOM.
     pub fn asset_bytes(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let manifest = self.validated_bytes()?;
         let filename = self
@@ -116,6 +123,8 @@ impl Artifact {
                 }
                 assets.push((record.filename.clone(), bytes));
             }
+        } else if let Some(sbom) = &self.sbom {
+            assets.push((sbom.filename().to_owned(), sbom.validated_bytes()?));
         }
         assets.push((filename, manifest));
         Ok(assets)
@@ -132,6 +141,7 @@ pub struct BinaryPackage {
     assets: Vec<String>,
     downloads: Vec<Download>,
     fetch: Option<Arc<dyn Fetch>>,
+    sbom: Option<PathBuf>,
 }
 
 impl BinaryPackage {
@@ -179,7 +189,14 @@ impl BinaryPackage {
             assets,
             downloads,
             fetch,
+            sbom: None,
         })
+    }
+
+    /// Adds the SBOM that a hook, a download or `package_command` leaves at `path` to the assets.
+    pub fn sbom(mut self, path: impl AsRef<Path>) -> Self {
+        self.sbom = Some(self.root.join(path));
+        self
     }
 
     fn command(
@@ -247,6 +264,12 @@ impl PackageProject for BinaryPackage {
     }
     fn open_artifact(&self, path: &Path) -> Result<Artifact> {
         Artifact::open_assets(path)
+    }
+    fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
+        match &self.sbom {
+            Some(path) => artifact.with_sbom(sbom::filename(path)?),
+            None => Ok(artifact),
+        }
     }
     fn build(&self, directory: &Path, epoch: i64) -> Result<Artifact> {
         if epoch < 0 {
@@ -316,6 +339,10 @@ impl PackageProject for BinaryPackage {
             return Err(Error::invalid(
                 "each binary asset pattern must match a regular file",
             ));
+        }
+        if let Some(sbom) = &self.sbom {
+            Sbom::open(sbom)?;
+            selected.insert(sbom.clone());
         }
         let mut records = Vec::new();
         let inventory = self.artifact_filename(&metadata.name, &metadata.version);

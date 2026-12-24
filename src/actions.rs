@@ -48,12 +48,15 @@ pub enum ActionCommand {
 pub enum Attestation {
     /// GitHub build provenance from `actions/attest`.
     BuildProvenance,
+    /// The release's SBOM, signed by `actions/attest`.
+    Sbom,
 }
 
 impl Attestation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BuildProvenance => "build-provenance",
+            Self::Sbom => "sbom",
         }
     }
 
@@ -66,9 +69,10 @@ impl Attestation {
         {
             let kind = match kind {
                 "build-provenance" => Self::BuildProvenance,
+                "sbom" => Self::Sbom,
                 _ => {
                     return Err(Error::invalid(format!(
-                        "attestations accepts build-provenance, not {kind:?}"
+                        "attestations accepts build-provenance and sbom, not {kind:?}"
                     )));
                 }
             };
@@ -217,6 +221,10 @@ pub(crate) fn run(
             .map(Into::into)
     });
     let config = crate::cli::Configuration::load(&root, path.as_deref())?;
+    require_sbom(
+        &Attestation::parse_list(&std::env::var("RCR_ATTESTATIONS").unwrap_or_default())?,
+        &config,
+    )?;
     let request = version_request()?;
     let (_, channel) = config.resolve(request.as_ref())?;
     let tested = guard(
@@ -333,7 +341,7 @@ pub(crate) fn run(
     let directory = Path::new(bundle).parent().unwrap();
     // The files the release publishes: the crate archives, or the binary assets and their inventory.
     let mut paths: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
-        open_artifact(Path::new(archive))?
+        open_artifact(&config, Path::new(archive))?
             .asset_bytes()?
             .into_iter()
             .map(|(name, _)| directory.join(name).to_string_lossy().into_owned())
@@ -376,6 +384,14 @@ pub(crate) fn run(
             path.to_string_lossy().into_owned()
         };
         output("attestation-subjects", &path)?;
+        // Without the path, the action would sign a second provenance attestation.
+        let sbom = completed["sbom"].as_str().unwrap_or("");
+        if !subjects.is_empty() && config.sbom.is_some() && sbom.is_empty() {
+            return Err(Error::invalid(
+                "the release has no SBOM, although rcr.toml names one; give it to the runner's package too",
+            ));
+        }
+        output("sbom", sbom)?;
     }
     output(
         "verification",
@@ -384,40 +400,69 @@ pub(crate) fn run(
     Ok(completed)
 }
 
-fn open_artifact(archive: &Path) -> Result<Artifact> {
-    if archive.to_string_lossy().ends_with(".assets.json") {
+/// Opens the release's archive or inventory with its SBOM.
+fn open_artifact(config: &crate::cli::Configuration, archive: &Path) -> Result<Artifact> {
+    let artifact = if archive.to_string_lossy().ends_with(".assets.json") {
         Artifact::open_assets(archive)
     } else {
         Artifact::open(archive)
+    }?;
+    match config.sbom_filename() {
+        Some(filename) => artifact.with_sbom(filename),
+        None => Ok(artifact),
     }
 }
 
-/// Reads the composite action's attestation step result before anything is published.
+/// An `sbom` attestation needs an SBOM, so a missing one stops before anything changes.
+pub(crate) fn require_sbom(kinds: &[Attestation], config: &crate::cli::Configuration) -> Result {
+    if kinds.contains(&Attestation::Sbom) && config.sbom.is_none() {
+        return Err(Error::invalid(
+            "attestations asks for sbom, but rcr.toml has no sbom key that names the file",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the results of the composite action's attestation steps before anything is published.
 ///
-/// Returns `None` when `attestations` is empty. With `build-provenance`, a release that publishes files
-/// must have an attestation, so a skipped or failed attestation step publishes nothing.
+/// Returns `None` when `attestations` is empty. A release that publishes files must have an attestation of every
+/// kind, so a skipped or failed attestation step publishes nothing.
 fn attestation_input(
     values: &impl Fn(&str) -> Option<String>,
     source_only: bool,
 ) -> Result<Option<Value>> {
     let value = |key| values(key).filter(|value| !value.is_empty());
     let kinds = Attestation::parse_list(&value("RCR_ATTESTATIONS").unwrap_or_default())?;
-    if !kinds.contains(&Attestation::BuildProvenance) {
+    if kinds.is_empty() {
         return Ok(None);
     }
+    let names: Vec<_> = kinds.iter().map(|kind| kind.as_str()).collect();
     if source_only {
         return Ok(Some(
-            json!({"status":"skipped","kinds":["build-provenance"],"reason":"a source-only GitHub release publishes no files to attest"}),
+            json!({"status":"skipped","kinds":names,"reason":"a source-only GitHub release publishes no files to attest"}),
         ));
     }
-    let id = value("RCR_ATTESTATION_ID").ok_or_else(|| {
-        Error::invalid(
-            "attestations asks for build-provenance but the attestation step produced no attestation; nothing was published",
-        )
-    })?;
-    Ok(Some(
-        json!({"status":"attested","kinds":["build-provenance"],"id":id,"url":value("RCR_ATTESTATION_URL")}),
-    ))
+    let mut attestation = json!({"status":"attested","kinds":names});
+    for kind in kinds {
+        let (id, url) = match kind {
+            Attestation::BuildProvenance => ("RCR_ATTESTATION_ID", "RCR_ATTESTATION_URL"),
+            Attestation::Sbom => ("RCR_SBOM_ATTESTATION_ID", "RCR_SBOM_ATTESTATION_URL"),
+        };
+        let id = value(id).ok_or_else(|| {
+            Error::invalid(format!(
+                "attestations asks for {} but the attestation step produced no attestation; nothing was published",
+                kind.as_str()
+            ))
+        })?;
+        match kind {
+            Attestation::BuildProvenance => {
+                attestation["id"] = id.into();
+                attestation["url"] = value(url).into();
+            }
+            Attestation::Sbom => attestation["sbom"] = json!({"id":id,"url":value(url)}),
+        }
+    }
+    Ok(Some(attestation))
 }
 
 /// A published file or container image that an attestation covers.
@@ -467,7 +512,7 @@ fn attestation_subjects(
         .as_str()
         .ok_or_else(|| Error::invalid("missing release output"))?
         .parse()?;
-    let files = open_artifact(Path::new(archive))?.asset_bytes()?;
+    let files = open_artifact(config, Path::new(archive))?.asset_bytes()?;
     let mut subjects = file_subjects(&files);
     for (container, index) in config.container_indexes(&version, &files)? {
         subjects.push(Subject::image(container.name(), &index)?);
@@ -520,29 +565,44 @@ pub(crate) struct PublishedImage {
     pub registry: Box<dyn Registry>,
 }
 
-/// Checks the build provenance attestation of every file and container image the release published.
+/// Checks the attestations of each of `kinds` for every file and container image the release published.
 ///
 /// An image is the one its registry holds at the version's tag, which must be the retained one. An index is a small
 /// JSON file whose SHA-256 is the image's digest, so its attestation is found as for a file, without a registry login
 /// for `gh`.
 ///
-/// `check` runs `gh attestation verify <file>` in production, with `--repo` and [`attestation_signer`].
+/// `check` runs `gh attestation verify <file>` in production, with `--repo`, [`attestation_signer`] and the predicate
+/// type of an SBOM. The contents of the attested SBOM are not compared with the release's.
 pub(crate) fn verify_attestations(
     artifact: &Artifact,
     images: &[PublishedImage],
+    kinds: &[Attestation],
     repository: &str,
-    check: &dyn Fn(&Path) -> Result,
+    check: &dyn Fn(&Path, Option<&str>) -> Result,
 ) -> Result<Value> {
     let directory = artifact
         .path()
         .parent()
         .ok_or_else(|| Error::invalid("invalid artifact path"))?;
-    let check = |name: &str, file: &Path| {
-        check(file).map_err(|error| {
-            error.context(format!(
-                "{name} has no valid build provenance attestation from {repository}"
-            ))
-        })
+    let kinds: BTreeSet<_> = kinds.iter().copied().collect();
+    let check = |name: &str, file: &Path| -> Result {
+        for kind in &kinds {
+            let (label, predicate_type) = match kind {
+                Attestation::BuildProvenance => ("build provenance", None),
+                Attestation::Sbom => {
+                    let sbom = artifact
+                        .sbom()
+                        .ok_or_else(|| Error::invalid("the release has no SBOM"))?;
+                    ("SBOM", Some(sbom.predicate_type()))
+                }
+            };
+            check(file, predicate_type).map_err(|error| {
+                error.context(format!(
+                    "{name} has no valid {label} attestation from {repository}"
+                ))
+            })?;
+        }
+        Ok(())
     };
     let files = artifact.asset_bytes()?;
     for (name, _) in &files {
@@ -571,7 +631,7 @@ pub(crate) fn verify_attestations(
         subjects.push(Subject::image(name.clone(), index)?);
     }
     Ok(
-        json!({"repository":repository,"subjects":subjects.iter().map(Subject::json).collect::<Value>()}),
+        json!({"repository":repository,"kinds":kinds.iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),"subjects":subjects.iter().map(Subject::json).collect::<Value>()}),
     )
 }
 
@@ -764,6 +824,7 @@ pub struct GitHubArtifacts {
     source_only: bool,
     binary_assets: bool,
     crates: Vec<String>,
+    sbom: Option<String>,
 }
 
 /// Authenticated artifact API requests and ZIP downloads that never forward the token to storage.
@@ -827,6 +888,12 @@ impl GitHubArtifacts {
         self
     }
 
+    /// Also requires the retained SBOM of a crate release; an asset inventory already lists its own.
+    pub fn sbom(mut self, filename: Option<String>) -> Self {
+        self.sbom = filename;
+        self
+    }
+
     pub fn new(id: u64) -> Result<Self> {
         Self::at(id, Url::parse("https://api.github.com").unwrap(), false)
     }
@@ -846,6 +913,7 @@ impl GitHubArtifacts {
             source_only: false,
             binary_assets: false,
             crates: Vec::new(),
+            sbom: None,
         })
     }
 }
@@ -1285,7 +1353,7 @@ impl ArtifactPreserver for GitHubArtifacts {
                     .map(|(name, _)| name),
             );
             verify_snapshot_files(&bytes, directory, &required)?;
-        } else if self.crates.is_empty() {
+        } else if self.crates.is_empty() && self.sbom.is_none() {
             verify_snapshot(&bytes, directory, &stem)?;
         } else {
             let mut required = vec![
@@ -1298,6 +1366,7 @@ impl ArtifactPreserver for GitHubArtifacts {
                     .iter()
                     .map(|name| format!("{name}-{}.crate", release.version())),
             );
+            required.extend(self.sbom.clone());
             verify_snapshot_files(&bytes, directory, &required)?;
             for name in &self.crates {
                 Artifact::open(&directory.join(format!("{name}-{}.crate", release.version())))?

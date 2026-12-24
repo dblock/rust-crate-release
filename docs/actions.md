@@ -117,7 +117,7 @@ jobs:
 | `version` | Empty | A version, or a [channel](#pre-release-channel-builds). Empty uses the manifest. |
 | `dry-run` | `false` | [Rehearse](#dry-run-a-release) without publishing. |
 | `config` | `rcr.toml` | Another configuration file, relative to the project root. |
-| `attestations` | Empty | [Build provenance](#attest-build-provenance). |
+| `attestations` | Empty | [`build-provenance`](#attest-build-provenance), [`sbom`](#attest-an-sbom) or both, separated by spaces or commas. |
 | `toolchain` | `1.99.1` | Rust version, at least 1.99.1. |
 | `git-user-name`, `git-user-email` | GitHub Actions bot | Identity of release commits and tags. |
 | `runs-on`, `container`, `system-setup-command` | `ubuntu-latest`, empty, empty | [Runner or container](#run-on-a-pinned-runner-or-container). |
@@ -350,7 +350,7 @@ setup-command: '["cargo", "xtask", "setup"]'
 | `setup-command` | Installs dependencies once, before preparation and validation. A failure blocks the release. | No |
 | `validate-command` | Replaces the validation commands. | `validation` |
 | `test-command` | Adds a validation command. | No |
-| `prepare-command` | Edits files after release metadata is set. Gets `RCR_RELEASE_VERSION`. | Yes |
+| `prepare-command` | Edits files after release metadata is set. Gets `RCR_RELEASE_VERSION` and `SOURCE_DATE_EPOCH`. | Yes |
 | `bump-command` | Edits files after the next version is set. Also gets `RCR_NEXT_VERSION`. | Yes |
 | `publish-command` | Replaces only the registry upload. | Yes |
 
@@ -469,7 +469,7 @@ A dry run needs the same manual dispatch and `release` environment, including it
 
 ### Attest Build Provenance
 
-`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. It also covers each [container image](cli.md#container-images) that a stable version publishes, by the digest the image has in the registry. The only kind is `build-provenance`. Any other value fails before the release starts. A failed or missing attestation publishes nothing and pushes no image. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
+`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. It also covers each [container image](cli.md#container-images) that a stable version publishes, by the digest the image has in the registry. The other kind is [`sbom`](#attest-an-sbom). Any other value fails before the release starts. A failed or missing attestation publishes nothing and pushes no image. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
 
 Add the permissions in your caller:
 
@@ -499,6 +499,24 @@ gh attestation verify FILE --repo OWNER/REPO --signer-workflow dblock/rust-crate
 For a container image, use `oci://REGISTRY/REPOSITORY:TAG` in place of `FILE`. For a private image, `gh` needs a registry login, such as `docker login`. The attestation is stored on GitHub, not in the registry.
 
 Leave out `--signer-workflow` if your own workflow runs the composite action, because then that workflow signs. If a shared workflow in another repository runs the action, that one signs. Name it with `--signer-workflow` instead, because `rcr verify` does not accept it.
+
+### Attest an SBOM
+
+`attestations: sbom` signs the [SBOM](cli.md#sbom) of the release for every published file and container image, so that anyone can check which SBOM belongs to a file. It needs rcr 0.7.0 or later. Set the `sbom` key in `rcr.toml` first. Without it, the release stops before it changes anything. The permissions are the same as for build provenance, and the kinds are independent, so name both to get both:
+
+```yaml
+    with:
+      attestations: build-provenance sbom
+```
+
+If either attestation fails, nothing is published. A channel build that publishes no files signs no SBOM.
+
+To check later, run `rcr verify` with `--attestations build-provenance,sbom`, or check one file with `gh`. By default `gh` looks for provenance, so name the type of the SBOM, which is `https://spdx.dev/Document/v2.3` for SPDX 2.3 and `https://cyclonedx.org/bom` for CycloneDX:
+
+```sh
+gh attestation verify FILE --repo OWNER/REPO --predicate-type https://spdx.dev/Document/v2.3 \
+  --signer-workflow dblock/rust-crate-release/.github/workflows/release.yml
+```
 
 ### Publish Container Images
 
