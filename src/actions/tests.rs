@@ -404,6 +404,30 @@ fn attestation_input_requires_an_attestation_only_with_build_provenance() -> Res
 }
 
 #[test]
+fn attestation_signers_are_the_repository_and_the_reusable_workflow() {
+    let signer = regex::Regex::new(&attestation_signer("acme/widget.rs")).unwrap();
+    let reusable =
+        "https://github.com/dblock/rust-crate-release/.github/workflows/release.yml".to_owned();
+    for accepted in [
+        "https://github.com/Acme/widget.rs/.github/workflows/publish.yml@refs/heads/main",
+        &format!("{reusable}@refs/tags/v0.6.1"),
+        &format!("{reusable}@{}", "0a".repeat(20)),
+    ] {
+        assert!(signer.is_match(accepted), "{accepted}");
+    }
+    for refused in [
+        "https://github.com/acme/widget-rs/.github/workflows/publish.yml@refs/heads/main",
+        "https://github.com/acme/widget.rs-fork/.github/workflows/publish.yml@refs/heads/main",
+        "https://github.com/dblock/rust-crate-release/.github/workflows/test.yml@refs/heads/master",
+        &format!("{reusable}.other.yml@refs/heads/master"),
+        &format!("{reusable}@other.yml@refs/heads/master"),
+        &format!("https://example.com/{reusable}@refs/heads/master"),
+    ] {
+        assert!(!signer.is_match(refused), "{refused}");
+    }
+}
+
+#[test]
 fn attestation_verification_checks_every_published_file() -> TestResult {
     use crate::package::checksum;
     use std::cell::RefCell;

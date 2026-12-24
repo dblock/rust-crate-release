@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- [#83](https://github.com/dblock/rust-crate-release/pull/83): Accept attestations signed by the reusable workflow in `rcr verify --attestations build-provenance`. It accepted only those signed by a workflow in your own repository - [@dblock](https://github.com/dblock).
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
