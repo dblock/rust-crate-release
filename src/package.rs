@@ -1026,19 +1026,83 @@ fn run_cargo(command: &mut Command, operation: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Removes user names and passwords from every URL in `text`, because Cargo prints the URLs of dependencies.
-fn without_url_credentials(text: &str) -> String {
-    let mut parts = text.split("://");
-    let mut output = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
-        let end = part
-            .find(|character: char| character.is_whitespace() || "/?#`\"<>".contains(character))
-            .unwrap_or(part.len());
-        let host = part[..end].rfind('@').map_or(0, |index| index + 1);
-        output.push_str("://");
-        output.push_str(&part[host..]);
+/// Removes user names, passwords and queries from every URL in `text`, because Cargo prints the URLs of dependencies.
+fn without_url_credentials(mut text: &str) -> String {
+    let mut clean = String::new();
+    while let Some(start) = text.find("://").map(|index| index + "://".len()) {
+        clean.push_str(&text[..start]);
+        text = &text[start..];
+        let end = text
+            .find(|character: char| {
+                character.is_whitespace() || character.is_control() || "`\"<>".contains(character)
+            })
+            .unwrap_or(text.len());
+        // The punctuation of the sentence is not part of the URL.
+        let url = text[..end].trim_end_matches([')', '\'', '.', ',', ';', ':']);
+        // The path can contain another URL.
+        let address = without_query(&url[host_start(url)..]);
+        clean.push_str(&without_url_credentials(&address));
+        text = &text[url.len()..];
     }
-    output
+    clean + text
+}
+
+/// Finds the host in a URL without its scheme, also after a password with a `/`, `?` or `#` that is not encoded.
+///
+/// Such a password can look like a port, a path or a fragment. Hiding a host is better than showing a password.
+fn host_start(url: &str) -> usize {
+    let after = |text: &str| text.rfind('@').map(|index| index + 1);
+    let end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let (authority, rest) = url.split_at(end);
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    // An IPv6 address has colons between brackets.
+    let port = if authority.starts_with('[') {
+        authority.rsplit_once("]:")
+    } else {
+        authority.rsplit_once(':')
+    }
+    .map(|(_, port)| port);
+    let invalid_port = port.is_some_and(|port| !port.bytes().all(|byte| byte.is_ascii_digit()));
+    // The ID of a package in a registry without a path, as in `/#lib@1.0.0`, has no host after the `@`.
+    let package = rest[path.len()..]
+        .strip_prefix('#')
+        .and_then(|fragment| fragment.split_once('@'))
+        .is_some_and(|(_, version)| Version::parse(version).is_ok());
+    after(authority)
+        .or_else(|| {
+            if invalid_port || (!package && matches!(path, "" | "/")) {
+                after(url)
+            } else if port.is_some() {
+                // What follows the path can be a package, as in `index#lib@1.0.0`.
+                after(&url[..end + path.len()])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Removes the query of a URL, which can have a token, except for the branch, tag or revision that Cargo adds.
+fn without_query(url: &str) -> String {
+    // Cargo adds its own fragment after the one in the manifest.
+    let (url, fragment) = url.split_at(url.rfind('#').unwrap_or(url.len()));
+    // Without the one from Cargo, the query can follow the one in the manifest.
+    let fragment = fragment.split('?').next().unwrap_or_default();
+    let Some((address, query)) = url.split_once('?') else {
+        return format!("{url}{fragment}");
+    };
+    // Cargo adds its own query after the one in the manifest, with another `?`.
+    let reference = query
+        .split(['?', '&'])
+        .filter(|field| {
+            ["branch=", "tag=", "rev="]
+                .iter()
+                .any(|name| field.starts_with(name))
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let separator = if reference.is_empty() { "" } else { "?" };
+    format!("{address}{separator}{reference}{fragment}")
 }
 
 fn cargo_metadata(manifest: &Path) -> Result<Value> {

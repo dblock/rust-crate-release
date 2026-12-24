@@ -335,7 +335,7 @@ fn remove_local_paths(value: &mut Value, local: &BTreeMap<String, String>) {
     }
 }
 
-/// Removes user names and passwords from the URLs of Git and registry sources, because the SBOM is public.
+/// Removes user names, passwords and queries from the URLs of Git and registry sources, because the SBOM is public.
 fn remove_credentials(value: &mut Value) {
     match value {
         Value::Object(fields) => {
@@ -361,6 +361,8 @@ fn remove_credentials(value: &mut Value) {
 }
 
 /// Removes what comes before the host in a URL, also in one that a package URL contains in encoded form.
+///
+/// Also removes the query of a source, but not the one of a web page, such as the home page of a crate.
 fn without_credentials(url: &str) -> String {
     let encoded = url.starts_with("pkg:");
     // The package URL library leaves some of these characters as they are.
@@ -394,7 +396,24 @@ fn without_credentials(url: &str) -> String {
         })
         .max()
         .unwrap_or(start);
-    format!("{}{}", &url[..start], &url[host..])
+    let (scheme, address) = (&url[..start], &url[host..]);
+    if encoded {
+        // The URL ends at the next qualifier or at the path inside the package.
+        let end = address.find(['&', '#']).unwrap_or(address.len());
+        let query = ["%3F", "?"]
+            .iter()
+            .filter_map(|mark| address[..end].find(mark))
+            .min()
+            .unwrap_or(end);
+        format!("{scheme}{}{}", &address[..query], &address[end..])
+    } else if ["git+", "registry+", "sparse+"]
+        .iter()
+        .any(|kind| scheme.starts_with(kind))
+    {
+        format!("{scheme}{}", without_query(address))
+    } else {
+        format!("{scheme}{address}")
+    }
 }
 
 fn rename(reference: &mut String, local: &BTreeMap<String, String>) {
