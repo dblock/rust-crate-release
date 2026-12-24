@@ -1,5 +1,26 @@
 # Upgrading
 
+## 0.6.0 to 0.7.0
+
+[#84](https://github.com/dblock/rust-crate-release/pull/84) attests container images with `attestations: build-provenance`, which covered only files before. Workflows and `rcr.toml` need no change, except in these cases:
+
+- If you set `runner` or `runner-command`, move the `rust-crate-release` version of your runner and the workflow's `uses` and `tool-ref` to 0.7.0 together. With `attestations` and different versions, a release stops with "the attestation step produced no attestation" and publishes nothing.
+- `rcr verify --attestations build-provenance` checks the images of a stable version too. It fails for a release made before 0.7.0 that published images, because they were not attested. Check the files of such a release with `gh attestation verify`, as [Attest Build Provenance](docs/actions.md#attest-build-provenance) shows. For a private image, set the registry login that a release uses.
+- `assets` can no longer select a file named `attestation-subjects.txt`.
+- `Cli` has the hidden `test_container_registry` field, so struct literals add it.
+
+Before:
+
+```rust,ignore
+Cli { test_registry, test_host, /* ... */ }
+```
+
+After:
+
+```rust,ignore
+Cli { test_registry, test_container_registry: None, test_host, /* ... */ }
+```
+
 ## 0.5.0 to 0.6.0
 
 [#76](https://github.com/dblock/rust-crate-release/pull/76) renames public names to the ones [the Releases as Code libraries share](https://github.com/dblock/releases-as-code/blob/master/design/names.md). Releases do the same things. The old names are gone, and rcr rejects the old `rcr.toml` keys as unknown fields.

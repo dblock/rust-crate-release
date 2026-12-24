@@ -62,7 +62,7 @@ The reusable workflow runs only on GitHub-hosted runners. A Rust guard accepts a
 
 The standard upload action preserves the recovery files because it receives runtime credentials that composite shell steps cannot, which avoids reimplementing the upload protocol. rcr then downloads the artifact through GitHub's REST API and checks identity, run, attempt, size, digest, ZIP contents and the exact crate, bundle and source-input bytes. A successful upload flag alone cannot authorize publication. Repository tokens never follow signed download redirects, and URL downloads send no credentials.
 
-For [attestations](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#attestations), the pinned GitHub attestation action runs after preservation and before publishing. rcr refuses to publish without its attestation ID and records the ID and subjects in diagnostics. rcr does not attest how other jobs built downloaded files.
+For [attestations](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#attestations), the pinned GitHub attestation action runs after preservation and before publishing. rcr refuses to publish without its attestation ID and records the ID and subjects in diagnostics. A container image is a subject by the digest of its index, which rcr computes from the retained files before any push. `rcr verify` compares that digest with the registry's version tag and gives the index to `gh` as a file, so `gh` needs no registry login. rcr does not attest how other jobs built downloaded files.
 
 ## Recovery
 

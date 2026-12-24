@@ -408,6 +408,24 @@ pub(crate) mod tests {
         );
     }
 
+    /// `verify` computes the digest of a published image again, so other bytes for the same files would refuse the
+    /// images of older releases. rcr compresses a plain layer itself, so an update of `flate2` can change them too.
+    #[test]
+    fn an_index_keeps_the_digest_it_was_published_with() {
+        let layer = b"layer one ".repeat(1000);
+        let image = read(&archive("amd64", &[&layer], false)).expect("reads");
+        let index = index(&[image]).expect("index");
+        assert_eq!(
+            String::from_utf8_lossy(&index.bytes),
+            concat!(
+                r#"{"manifests":[{"digest":"sha256:081d7fd068e187b4e33af1d9015bf5d02ab89f7ad70b7bc7955c3d35776d599f","#,
+                r#""mediaType":"application/vnd.oci.image.manifest.v1+json","#,
+                r#""platform":{"architecture":"amd64","os":"linux"},"size":400}],"#,
+                r#""mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}"#,
+            )
+        );
+    }
+
     #[test]
     fn a_layer_that_isnt_the_one_the_configuration_lists_is_refused() {
         let good = archive("amd64", &[b"layer one"], false);

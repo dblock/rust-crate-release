@@ -48,7 +48,7 @@ inputs:
     description: Stop after preparation and preservation, without pushing or publishing
     default: 'false'
   attestations:
-    description: Attestations of every published file before publication, separated by spaces or commas; build-provenance needs attestations and id-token write
+    description: Attestations of every published file and container image before publication, separated by spaces or commas; build-provenance needs attestations and id-token write
     default: ''
 outputs:
   name:
@@ -172,10 +172,10 @@ runs:
         path: ${{ steps.prepare.outputs.preservation-paths }}
     - name: Attest Build Provenance
       id: attest
-      if: steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-paths != ''
-      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      if: steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-subjects != ''
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
       with:
-        subject-path: ${{ steps.prepare.outputs.attestation-paths }}
+        subject-checksums: ${{ steps.prepare.outputs.attestation-subjects }}
     - name: Verify Preservation and Run Release
       id: release
       if: inputs.dry-run != 'true'

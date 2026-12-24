@@ -469,7 +469,7 @@ A dry run needs the same manual dispatch and `release` environment, including it
 
 ### Attest Build Provenance
 
-`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. The only kind is `build-provenance`. Any other value fails before the release starts. A failed or missing attestation publishes nothing. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
+`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. It also covers each [container image](cli.md#container-images) that a stable version publishes, by the digest the image has in the registry. The only kind is `build-provenance`. Any other value fails before the release starts. A failed or missing attestation publishes nothing and pushes no image. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
 
 Add the permissions in your caller:
 
@@ -488,13 +488,15 @@ jobs:
       attestations: build-provenance
 ```
 
-The kinds, ID and URL are saved in `attestation.json` in the diagnostics artifact before publishing. A successful release adds each file's name and SHA-256 and returns them under `attestation` in its JSON result. rcr does not read the attestation back. To check later, run [`rcr verify`](cli.md#verify-options) with `--attestations build-provenance`, which runs `gh attestation verify` on each file and needs a signed-in GitHub CLI. It accepts an attestation of a release that ran in your repository, signed by one of your workflows or by rcr's reusable workflow.
+The kinds, ID and URL are saved in `attestation.json` in the diagnostics artifact before publishing. A successful release adds the name and SHA-256 of each file and image and returns them under `attestation` in its JSON result. rcr does not read the attestation back. To check later, run [`rcr verify`](cli.md#verify-options) with `--attestations build-provenance`, which runs `gh attestation verify` for each file and image and needs a signed-in GitHub CLI. It accepts an attestation of a release that ran in your repository, signed by one of your workflows or by rcr's reusable workflow.
 
 Anyone can check a downloaded file. The reusable workflow signs as itself, so name it:
 
 ```sh
 gh attestation verify FILE --repo OWNER/REPO --signer-workflow dblock/rust-crate-release/.github/workflows/release.yml
 ```
+
+For a container image, use `oci://REGISTRY/REPOSITORY:TAG` in place of `FILE`. For a private image, `gh` needs a registry login, such as `docker login`. The attestation is stored on GitHub, not in the registry.
 
 Leave out `--signer-workflow` if your own workflow runs the composite action, because then that workflow signs. If a shared workflow in another repository runs the action, that one signs. Name it with `--signer-workflow` instead, because `rcr verify` does not accept it.
 
@@ -510,6 +512,8 @@ permissions:
 ```
 
 The first push creates the package. Link it to the repository and set its visibility in the package settings. For another registry, set the login variables named in `rcr.toml` in the job's `env`, not one step, since preparation and preflight read the registry too.
+
+To attest the images before they are pushed, set [`attestations`](#attest-build-provenance).
 
 ## Terminal Callbacks
 

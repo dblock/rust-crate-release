@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
       attestations:
-        description: Attestations of every published file before publication, separated by spaces or commas; build-provenance needs the caller to grant attestations and id-token write
+        description: Attestations of every published file and container image before publication, separated by spaces or commas; build-provenance needs the caller to grant attestations and id-token write
         required: false
         default: ''
         type: string

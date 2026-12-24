@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../../src/actions/test_support.rs"]
 mod artifacts;
+#[path = "registry.rs"]
+mod registry;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -128,6 +130,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("GitHub-Only Binary Workspace", check_binary),
         ("GitHub-Only Binary Actions", check_binary_actions),
         ("GitHub-Only Binary Downloads", check_binary_downloads),
+        ("GitHub-Only Container Images", check_container_images),
         ("Prerelease Channel Build", check_channel),
     ];
     #[cfg(unix)]
@@ -284,13 +287,12 @@ fn check_binary_actions(binary: &Path) -> Result {
         );
     }
     // Exactly the published files are attestation subjects: the assets and their inventory.
-    let attested = attestation_paths(&text);
     let published: Vec<_> = artifact
         .asset_bytes()?
         .into_iter()
-        .map(|(name, _)| directory.join(name).to_string_lossy().into_owned())
+        .map(|(name, bytes)| (name, sha256(&bytes)))
         .collect();
-    assert_eq!(attested, published);
+    assert_eq!(attestation_subjects(&text)?, published);
     let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
     let release = || {
         let mut command = action();
@@ -610,27 +612,196 @@ fn check_channel_retention(binary: &Path) -> Result {
     Ok(())
 }
 
-/// The lines of the `attestation-paths` output that `actions prepare` writes.
-fn attestation_paths(outputs: &str) -> Vec<String> {
-    outputs
-        .split("attestation-paths<<RCR_ATTESTATION_PATHS\n")
-        .nth(1)
-        .and_then(|rest| rest.split("\nRCR_ATTESTATION_PATHS").next())
-        .unwrap()
+/// The names and SHA-256 digests in the file of the `attestation-subjects` output of `actions prepare`.
+fn attestation_subjects(outputs: &str) -> Result<Vec<(String, String)>> {
+    let path = outputs
         .lines()
-        .map(String::from)
-        .collect()
+        .find_map(|line| line.strip_prefix("attestation-subjects="))
+        .unwrap();
+    Ok(fs::read_to_string(path)?
+        .lines()
+        .map(|line| {
+            let (digest, name) = line.split_once("  ").unwrap();
+            (name.to_owned(), digest.to_owned())
+        })
+        .collect())
 }
 
-/// `verify --attestations` checks each of `files` beside `archive` with `gh attestation verify`.
+fn sha256(bytes: &[u8]) -> String {
+    let digest = rust_crate_release::container::archive::digest(bytes);
+    digest.strip_prefix("sha256:").unwrap().to_owned()
+}
+
+/// A `docker save` file of a one-layer image for `architecture`.
+fn image_file(architecture: &str) -> Result<Vec<u8>> {
+    let layer = format!("layer for {architecture}").into_bytes();
+    let config = serde_json::to_vec(&serde_json::json!({
+        "architecture": architecture, "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", sha256(&layer))]},
+    }))?;
+    let manifest = serde_json::to_vec(&serde_json::json!([{
+        "Config": "config.json", "RepoTags": ["localhost/widget:0.1.0"], "Layers": ["layer.tar"],
+    }]))?;
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, bytes) in [
+        ("manifest.json", &manifest),
+        ("config.json", &config),
+        ("layer.tar", &layer),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, bytes.as_slice())?;
+    }
+    Ok(builder.into_inner()?)
+}
+
+/// Attests container images by the digest that the registry then holds, and verifies them by it.
+fn check_container_images(binary: &Path) -> Result {
+    use rust_crate_release::container::archive;
+
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    fs::create_dir(root.join("images"))?;
+    let mut images = Vec::new();
+    for architecture in ["amd64", "arm64"] {
+        let file = image_file(architecture)?;
+        images.push(archive::read(&file)?);
+        fs::write(
+            root.join(format!("images/widget-linux-{architecture}.tar")),
+            file,
+        )?;
+    }
+    let digest = archive::index(&images)?.digest;
+    let config = fs::read_to_string(root.join("rcr.toml"))?
+        .replace(
+            "destinations = [\"github\"]",
+            "destinations = [\"github\", \"container\"]",
+        )
+        .replace("assets = [", "assets = [\"images/*.tar\", ");
+    fs::write(
+        root.join("rcr.toml"),
+        format!(
+            "{config}[[containers]]\nregistry = \"registry.example\"\nrepository = \"fixture/widget\"\nimages = [\"widget-linux-*.tar\"]\nauth = \"variables\"\nusername-variable = \"FIXTURE_USER\"\ntoken-variable = \"FIXTURE_TOKEN\"\n"
+        ),
+    )?;
+    commit(root)?;
+    let registry = registry::Registry::new()?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = || {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .arg("--test-container-registry")
+            .arg(&registry.endpoint)
+            .env("GITHUB_OUTPUT", &outputs);
+        command
+    };
+    success(action().args(["actions", "guard"]).output()?)?;
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let archive = Path::new(prepared["archive"].as_str().unwrap()).to_owned();
+    let artifact = rust_crate_release::package::Artifact::open_assets(&archive)?;
+    let image = (
+        "registry.example/fixture/widget".to_owned(),
+        digest.strip_prefix("sha256:").unwrap().to_owned(),
+    );
+    let mut expected: Vec<_> = artifact
+        .asset_bytes()?
+        .into_iter()
+        .map(|(name, bytes)| (name, sha256(&bytes)))
+        .collect();
+    expected.push(image.clone());
+    assert_eq!(
+        attestation_subjects(&fs::read_to_string(&outputs)?)?,
+        expected
+    );
+    assert_eq!(registry.digest("fixture/widget/0.1.0"), None);
+
+    let directory = archive.parent().unwrap();
+    let mut files = artifact.asset_bytes()?;
+    for name in ["product-0.1.0.bundle", "source-inputs.json"] {
+        files.push((name.into(), fs::read(directory.join(name))?));
+    }
+    let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+    let release = || {
+        let mut command = action();
+        command
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .env("RCR_ATTESTATIONS", "build-provenance")
+            .args(["actions", "release"]);
+        command
+    };
+    // A failed attestation step pushes no image.
+    let unattested = release().output()?;
+    assert!(!unattested.status.success());
+    assert!(String::from_utf8_lossy(&unattested.stderr).contains("nothing was published"));
+    assert_eq!(registry.digest("fixture/widget/0.1.0"), None);
+    let released = success(release().env("RCR_ATTESTATION_ID", "1234").output()?)?;
+    assert_eq!(
+        released["attestation"]["subjects"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&serde_json::json!({"name":image.0,"sha256":image.1}))
+    );
+    for tag in ["0.1.0", "0.1", "latest"] {
+        assert_eq!(
+            registry.digest(&format!("fixture/widget/{tag}")).as_ref(),
+            Some(&digest)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let (path, log) = fake_gh(&fixture)?;
+        let verify = |unattested: &str| {
+            action()
+                .env("PATH", &path)
+                .env("RCR_FIXTURE_UNATTESTED", unattested)
+                .args(["verify", "--name", "product", "--release-version", "0.1.0"])
+                .args(["--attestations", "build-provenance", "--archive"])
+                .arg(&archive)
+                .output()
+        };
+        let verified = success(verify("")?)?;
+        assert_eq!(
+            verified["attestations"]["subjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            expected.len()
+        );
+        assert_eq!(fs::read_to_string(log)?.lines().count(), expected.len());
+        let failure = |output: Output| {
+            assert!(!output.status.success());
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
+        // `gh` gets the image's index as a file, whose digest is the image's.
+        let error = failure(verify("/0.json")?);
+        assert!(
+            error.contains(
+                "registry.example/fixture/widget has no valid build provenance attestation from fixture/project"
+            ),
+            "{error}"
+        );
+        registry.replace("fixture/widget/0.1.0", b"{}");
+        let error = failure(verify("")?);
+        assert!(
+            error.contains("registry.example/fixture/widget:0.1.0 holds sha256:"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// A `gh` that logs its arguments, and fails for a file whose path ends with `RCR_FIXTURE_UNATTESTED`.
+///
+/// Returns the `PATH` that finds it and its log.
 #[cfg(unix)]
-fn check_attestation_verification(
-    verify: &dyn Fn() -> Command,
-    fixture: &GitProject,
-    archive: &Path,
-    files: &[String],
-    repository: &str,
-) -> Result {
+fn fake_gh(fixture: &GitProject) -> Result<(String, std::path::PathBuf)> {
     use std::os::unix::fs::PermissionsExt;
 
     let bin = fixture.temporary_directory().join("fake-gh");
@@ -645,7 +816,19 @@ fn check_attestation_verification(
         ),
     )?;
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    Ok((format!("{}:{}", bin.display(), std::env::var("PATH")?), log))
+}
+
+/// `verify --attestations` checks each of `files` beside `archive` with `gh attestation verify`.
+#[cfg(unix)]
+fn check_attestation_verification(
+    verify: &dyn Fn() -> Command,
+    fixture: &GitProject,
+    archive: &Path,
+    files: &[String],
+    repository: &str,
+) -> Result {
+    let (path, log) = fake_gh(fixture)?;
     let run = || {
         let mut command = verify();
         command
@@ -2051,8 +2234,11 @@ fn check_action(binary: &Path) -> Result {
     let paths = fs::read_to_string(&output_path)?;
     // A crates.io release attests only the crate archive it publishes.
     assert_eq!(
-        attestation_paths(&paths),
-        [prepared["archive"].as_str().unwrap()]
+        attestation_subjects(&paths)?,
+        [(
+            "release-fixture-0.1.0.crate".to_owned(),
+            prepared["checksum"].as_str().unwrap().to_owned()
+        )]
     );
     let source_inputs = Path::new(prepared["archive"].as_str().unwrap())
         .parent()
@@ -2315,10 +2501,16 @@ fn check_crate_set(binary: &Path) -> Result {
     // The upload preserves, and attestation covers, every crate archive.
     let text = fs::read_to_string(&outputs)?;
     assert_eq!(
-        attestation_paths(&text),
+        attestation_subjects(&text)?,
         [
-            prepared["archive"].as_str().unwrap().to_owned(),
-            core.to_string_lossy().into_owned()
+            (
+                "set-fixture-0.1.0.crate".to_owned(),
+                prepared["checksum"].as_str().unwrap().to_owned()
+            ),
+            (
+                "set-fixture-core-0.1.0.crate".to_owned(),
+                sha256(&fs::read(&core)?)
+            )
         ]
     );
     assert!(text.contains(&format!("\n{}\n", core.display())), "{text}");
