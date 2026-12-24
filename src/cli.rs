@@ -2210,7 +2210,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 .into_iter()
                 .map(|(container, index)| {
                     let registry =
-                        container_registry(container, cli.test_container_registry.as_deref())?;
+                        container_registry(container, cli.test_container_registry.as_deref())?
+                            .read_only();
                     Ok(crate::actions::PublishedImage {
                         name: container.name(),
                         tag: release_version.to_string(),

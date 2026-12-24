@@ -1,4 +1,5 @@
-//! A container registry on a loopback port that holds one or more repositories in memory.
+//! A container registry on a loopback port that holds one or more repositories in memory. Like `ghcr.io`, it answers
+//! only requests with a token, and gives a token for the scope that the client asks for.
 
 use rust_crate_release::container::archive::digest;
 use std::collections::BTreeMap;
@@ -15,6 +16,8 @@ struct State {
     /// Blobs and manifests by `<repository>/<digest or tag>`.
     blobs: BTreeMap<String, Vec<u8>>,
     manifests: BTreeMap<String, Vec<u8>>,
+    /// The scopes that clients asked for since the last [`Registry::take_scopes`].
+    scopes: Vec<String>,
 }
 
 pub struct Registry {
@@ -31,6 +34,7 @@ impl Registry {
         let state = Arc::new(Mutex::new(State::default()));
         let stopped = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (state.clone(), stopped.clone());
+        let realm = format!("http://{address}/token");
         let thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
@@ -38,7 +42,7 @@ impl Registry {
                 }
                 if let Ok(stream) = stream {
                     // A client that hangs up ends only its own request.
-                    let _ = answer(stream, &shared);
+                    let _ = answer(stream, &shared, &realm);
                 }
             }
         });
@@ -54,6 +58,11 @@ impl Registry {
     pub fn digest(&self, reference: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
         state.manifests.get(reference).map(|bytes| digest(bytes))
+    }
+
+    /// The scopes that clients asked for since the last call.
+    pub fn take_scopes(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().scopes)
     }
 
     /// Replaces what `<repository>/<reference>` holds, for the tests that need a fake `gh`.
@@ -75,20 +84,23 @@ impl Drop for Registry {
     }
 }
 
-fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+fn answer(stream: TcpStream, state: &Mutex<State>, realm: &str) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     reader.read_line(&mut request)?;
     let mut length = 0;
+    let mut token = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+                token = value.trim().trim_start_matches("Bearer ").to_owned();
+            }
         }
     }
     let mut body = vec![0; length];
@@ -103,7 +115,23 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut state = state.lock().unwrap();
     let mut header = String::new();
     let mut content = Vec::new();
-    let status = if let Some(repository) = path.strip_suffix("/tags/list") {
+    let status = if path == "/token" {
+        let scope = query
+            .split('&')
+            .find_map(|parameter| parameter.strip_prefix("scope="))
+            .unwrap_or_default()
+            .replace("%3A", ":")
+            .replace("%2F", "/")
+            .replace("%2C", ",");
+        content = serde_json::to_vec(&serde_json::json!({"token":scope}))?;
+        state.scopes.push(scope);
+        "200 OK"
+    } else if !token.starts_with("repository:") {
+        header = format!("WWW-Authenticate: Bearer realm=\"{realm}\"\r\n");
+        "401 Unauthorized"
+    } else if !matches!(method, "GET" | "HEAD") && !token.ends_with(":pull,push") {
+        "403 Forbidden"
+    } else if let Some(repository) = path.strip_suffix("/tags/list") {
         let prefix = format!("{repository}/");
         let tags: Vec<_> = state
             .manifests

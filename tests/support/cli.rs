@@ -796,6 +796,11 @@ fn check_container_images(binary: &Path) -> Result {
             Some(&digest)
         );
     }
+    let scopes = registry.take_scopes();
+    assert!(!scopes.is_empty());
+    for scope in scopes {
+        assert_eq!(scope, "repository:fixture/widget:pull,push");
+    }
 
     #[cfg(unix)]
     {
@@ -811,6 +816,7 @@ fn check_container_images(binary: &Path) -> Result {
                 .output()
         };
         let verified = success(verify("", "")?)?;
+        assert_eq!(registry.take_scopes(), ["repository:fixture/widget:pull"]);
         assert_eq!(
             verified["attestations"]["subjects"]
                 .as_array()

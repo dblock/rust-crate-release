@@ -6,7 +6,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- [#84](https://github.com/dblock/rust-crate-release/pull/84): Attest container images with `attestations: build-provenance`, by the digest they have in the registry and before they are pushed, and check them with `rcr verify --attestations build-provenance` - [@dblock](https://github.com/dblock).
+- [#84](https://github.com/dblock/rust-crate-release/pull/84): Attest container images with `attestations: build-provenance`, by the digest they have in the registry and before they are pushed, and check them with `rcr verify --attestations build-provenance`, which needs no registry login for a public image - [@dblock](https://github.com/dblock).
 - [#86](https://github.com/dblock/rust-crate-release/pull/86): Publish the SBOM that your project builds with `sbom` in `rcr.toml`, sign it for every published file and container image with `attestations: sbom`, and check it with `rcr verify --attestations sbom` - [@dblock](https://github.com/dblock).
 - [#88](https://github.com/dblock/rust-crate-release/pull/88): Generate the SBOM of a crate with `sbom = { generate = "cyclonedx" }` in `rcr.toml` - [@dblock](https://github.com/dblock).
 - [#87](https://github.com/dblock/rust-crate-release/pull/87): Publish an SBOM with each release of rcr itself, and sign its crate with build provenance and the SBOM - [@dblock](https://github.com/dblock).

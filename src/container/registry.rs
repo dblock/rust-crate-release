@@ -112,6 +112,7 @@ pub struct HttpRegistry {
     credentials: Option<Credentials>,
     client: Client,
     authorization: Mutex<Option<Authorization>>,
+    read_only: bool,
     test_server: bool,
 }
 
@@ -177,8 +178,19 @@ impl HttpRegistry {
             credentials,
             client,
             authorization: Mutex::new(None),
+            read_only: false,
             test_server,
         })
+    }
+
+    /// Asks only for read access when it logs in.
+    ///
+    /// A public repository can then be read without credentials. A release always asks for push access too, so that a
+    /// registry such as `ghcr.io` refuses a missing login before anything is published.
+    #[must_use]
+    pub(crate) fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     fn url(&self, path: &str) -> Result<Url> {
@@ -278,7 +290,11 @@ impl HttpRegistry {
                 }
                 query.append_pair(
                     "scope",
-                    &format!("repository:{}:pull,push", self.repository),
+                    &format!(
+                        "repository:{}:{}",
+                        self.repository,
+                        if self.read_only { "pull" } else { "pull,push" }
+                    ),
                 );
             }
             let mut request = self.client.get(url);
@@ -804,6 +820,21 @@ mod tests {
             "{:?}",
             state.log
         );
+    }
+
+    #[test]
+    fn a_read_only_login_asks_only_for_pull() {
+        for credentials in [None, Some(Credentials::new("octocat", "secret"))] {
+            let server = Server::new(|state| state.require_token = true);
+            let registry = server.registry(credentials).read_only();
+            assert_eq!(registry.manifest_digest("1.2.3").expect("a lookup"), None);
+            let log = server.log();
+            assert!(
+                log.iter()
+                    .any(|line| line == "scope scope=repository%3Aowner%2Fimage%3Apull"),
+                "{log:?}"
+            );
+        }
     }
 
     #[test]
