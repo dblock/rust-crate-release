@@ -488,7 +488,15 @@ jobs:
       attestations: build-provenance
 ```
 
-The kinds, ID and URL are saved in `attestation.json` in the diagnostics artifact before publishing. A successful release adds each file's name and SHA-256 and returns them under `attestation` in its JSON result. rcr does not read the attestation back. To check later, run [`rcr verify`](cli.md#verify-options) with `--attestations build-provenance`, which runs `gh attestation verify FILE --repo OWNER/REPO` and needs a signed-in GitHub CLI.
+The kinds, ID and URL are saved in `attestation.json` in the diagnostics artifact before publishing. A successful release adds each file's name and SHA-256 and returns them under `attestation` in its JSON result. rcr does not read the attestation back. To check later, run [`rcr verify`](cli.md#verify-options) with `--attestations build-provenance`, which runs `gh attestation verify` on each file and needs a signed-in GitHub CLI. It accepts an attestation of a release that ran in your repository, signed by one of your workflows or by rcr's reusable workflow.
+
+Anyone can check a downloaded file. The reusable workflow signs as itself, so name it:
+
+```sh
+gh attestation verify FILE --repo OWNER/REPO --signer-workflow dblock/rust-crate-release/.github/workflows/release.yml
+```
+
+Leave out `--signer-workflow` if your own workflow runs the composite action, because then that workflow signs. If a shared workflow in another repository runs the action, that one signs. Name it with `--signer-workflow` instead, because `rcr verify` does not accept it.
 
 ### Publish Container Images
 

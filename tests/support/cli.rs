@@ -667,11 +667,15 @@ fn check_attestation_verification(
     assert_eq!(verified["verification"]["status"], "verified");
     assert_eq!(verified["attestations"]["repository"], repository);
     let directory = fs::canonicalize(archive.parent().unwrap())?;
+    let signer = format!(
+        r"(?i)^https://github\.com/({}/|dblock/rust-crate-release/\.github/workflows/release\.yml@(refs/.*|[0-9a-f]+)$)",
+        regex::escape(repository)
+    );
     let expected: String = files
         .iter()
         .map(|name| {
             format!(
-                "attestation verify {} --repo {repository}\n",
+                "attestation verify {} --repo {repository} --cert-identity-regex {signer}\n",
                 directory.join(name).display()
             )
         })

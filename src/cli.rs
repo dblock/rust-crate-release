@@ -2116,6 +2116,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                         "attestation verification requires github-repository or a GitHub remote",
                     )
                 })?;
+            let signer = crate::actions::attestation_signer(&repository);
             verified["attestations"] =
                 crate::actions::verify_attestations(&artifact, &repository, &|file| {
                     let file = file
@@ -2124,7 +2125,15 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     crate::command::run(
                         &root,
                         "gh",
-                        &["attestation", "verify", file, "--repo", &repository],
+                        &[
+                            "attestation",
+                            "verify",
+                            file,
+                            "--repo",
+                            &repository,
+                            "--cert-identity-regex",
+                            &signer,
+                        ],
                     )
                     .map(drop)
                 })?;

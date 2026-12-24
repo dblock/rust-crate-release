@@ -441,9 +441,21 @@ fn attestation_subjects(artifact: &Artifact) -> Result<Value> {
         .collect())
 }
 
+/// The workflows that may sign an attestation, as a pattern for `gh attestation verify --cert-identity-regex`.
+///
+/// The composite action signs as the workflow of `repository` that runs it, and the reusable workflow as itself. With
+/// `--repo` alone, `gh` accepts only the first. `--repo` still requires that the release ran in `repository`. The end of
+/// the pattern is a Git reference or commit, so that no other file whose name starts with `release.yml@` matches.
+pub(crate) fn attestation_signer(repository: &str) -> String {
+    format!(
+        r"(?i)^https://github\.com/({}/|dblock/rust-crate-release/\.github/workflows/release\.yml@(refs/.*|[0-9a-f]+)$)",
+        regex::escape(repository)
+    )
+}
+
 /// Checks the build provenance attestation of every file the release published.
 ///
-/// `check` runs `gh attestation verify <file> --repo <repository>` in production.
+/// `check` runs `gh attestation verify <file>` in production, with `--repo` and [`attestation_signer`].
 pub(crate) fn verify_attestations(
     artifact: &Artifact,
     repository: &str,
