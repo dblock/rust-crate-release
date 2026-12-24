@@ -504,18 +504,18 @@ mod tests {
         assert_eq!(
             attest["if"].as_str(),
             Some(
-                "steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-paths != ''"
+                "steps.attestations.outputs.build-provenance == 'true' && inputs.dry-run != 'true' && steps.prepare.outputs.attestation-subjects != ''"
             )
         );
         assert!(
             attest["uses"]
                 .as_str()
                 .unwrap()
-                .starts_with("actions/attest-build-provenance@")
+                .starts_with("actions/attest@")
         );
         assert_eq!(
-            attest["with"]["subject-path"].as_str(),
-            Some("${{ steps.prepare.outputs.attestation-paths }}")
+            attest["with"]["subject-checksums"].as_str(),
+            Some("${{ steps.prepare.outputs.attestation-subjects }}")
         );
         let release = composite_step("Verify Preservation and Run Release");
         for (name, value) in [

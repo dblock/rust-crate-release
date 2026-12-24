@@ -446,7 +446,7 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
     )?;
     let artifact = Artifact::open_assets(&inventory)?;
     let checked = RefCell::new(Vec::new());
-    let verified = verify_attestations(&artifact, "acme/widget", &|file| {
+    let verified = verify_attestations(&artifact, &[], "acme/widget", &|file| {
         checked.borrow_mut().push(file.to_owned());
         Ok(())
     })?;
@@ -458,7 +458,7 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
     assert_eq!(verified["subjects"][0]["name"], "installer.tar.gz");
     assert_eq!(verified["subjects"][0]["sha256"], checksum(asset));
     assert_eq!(verified["subjects"][1]["name"], "product-0.1.0.assets.json");
-    let error = verify_attestations(&artifact, "acme/widget", &|file| {
+    let error = verify_attestations(&artifact, &[], "acme/widget", &|file| {
         if file.ends_with("installer.tar.gz") {
             Err(Error::invalid("gh failed"))
         } else {
@@ -473,6 +473,91 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
         ),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn image_attestations_need_the_retained_image_at_the_version_tag() -> TestResult {
+    use crate::container::archive;
+    use std::cell::RefCell;
+
+    let temporary = tempfile::tempdir()?;
+    let inventory = temporary.path().join("product-1.2.3.assets.json");
+    fs::write(temporary.path().join("a.txt"), "a")?;
+    fs::write(
+        &inventory,
+        serde_json::to_vec(&json!({
+            "name": "product", "version": "1.2.3", "commit": "a".repeat(40),
+            "assets": [{"filename": "a.txt", "size": 1, "checksum": checksum(b"a")}],
+        }))?,
+    )?;
+    let artifact = Artifact::open_assets(&inventory)?;
+    let index = archive::index(&[archive::read(&archive::tests::archive(
+        "amd64",
+        &[b"layer"],
+        true,
+    ))?])?;
+    let checked = RefCell::new(Vec::new());
+    let verify = |held: Option<&str>, attested: bool| {
+        let registry = crate::container::tests::Memory::default();
+        if let Some(digest) = held {
+            let mut manifests = registry.manifests.lock().unwrap();
+            manifests.insert("1.2.3".into(), digest.into());
+        }
+        let image = PublishedImage {
+            name: "ghcr.io/acme/widget".into(),
+            tag: "1.2.3".into(),
+            index: index.clone(),
+            registry: Box::new(registry),
+        };
+        checked.borrow_mut().clear();
+        verify_attestations(&artifact, &[image], "acme/widget", &|file| {
+            let digest = archive::digest(&fs::read(file)?);
+            let image = digest == index.digest;
+            checked.borrow_mut().push(digest);
+            if image && !attested {
+                return Err(Error::invalid("gh failed"));
+            }
+            Ok(())
+        })
+    };
+    let verified = verify(Some(&index.digest), true)?;
+    assert_eq!(checked.borrow().len(), 3);
+    assert_eq!(checked.borrow().last(), Some(&index.digest));
+    assert_eq!(
+        verified["subjects"][2],
+        json!({"name":"ghcr.io/acme/widget","sha256":index.digest["sha256:".len()..]})
+    );
+    for (held, attested, message) in [
+        (
+            Some(&*index.digest),
+            false,
+            "ghcr.io/acme/widget has no valid build provenance attestation from acme/widget",
+        ),
+        (None, true, "ghcr.io/acme/widget has no tag 1.2.3"),
+        (
+            Some("sha256:other"),
+            true,
+            "ghcr.io/acme/widget:1.2.3 holds sha256:other, not the image",
+        ),
+    ] {
+        let error = verify(held, attested).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn subject_checksums_refuse_a_name_with_a_line_break() -> Result {
+    let subject = |name: &str| Subject {
+        name: name.into(),
+        sha256: "ab".into(),
+    };
+    assert_eq!(
+        subject_checksums(&[subject("a b.txt"), subject("ghcr.io/acme/widget")])?,
+        "ab  a b.txt\nab  ghcr.io/acme/widget\n"
+    );
+    assert!(subject_checksums(&[subject("a\nb")]).is_err());
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use super::archive::{self, Image};
+use super::archive::{self, Document, Image};
 use super::registry::Registry;
 use super::{publish, verify};
 use crate::hosting::ReleaseHost;
@@ -36,42 +36,56 @@ impl Target {
         registry: Arc<dyn Registry>,
         patterns: &[String],
     ) -> Result<Self> {
-        let mut images = GlobSetBuilder::new();
-        for pattern in patterns {
-            images.add(Glob::new(pattern).map_err(|error| {
-                Error::invalid(format!(
-                    "container image pattern {pattern} is invalid: {error}"
-                ))
-            })?);
-        }
         Ok(Self {
             name: name.into(),
             registry,
-            images: images
-                .build()
-                .map_err(|error| Error::invalid(format!("container image patterns: {error}")))?,
+            images: glob_set(patterns)?,
         })
     }
+}
 
-    /// The images among the retained assets of `artifact`.
-    fn images(&self, assets: &[(String, Vec<u8>)]) -> Result<Vec<Image>> {
-        let files: Vec<&(String, Vec<u8>)> = assets
-            .iter()
-            .filter(|(name, _)| self.images.is_match(name))
-            .collect();
-        if files.is_empty() {
-            return Err(Error::invalid(format!(
-                "no retained file is a container image for {}",
-                self.name
-            )));
-        }
-        files
-            .into_iter()
-            .map(|(name, bytes)| {
-                archive::read(bytes).map_err(|error| error.context(format!("reading {name}")))
-            })
-            .collect()
+fn glob_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut images = GlobSetBuilder::new();
+    for pattern in patterns {
+        images.add(Glob::new(pattern).map_err(|error| {
+            Error::invalid(format!(
+                "container image pattern {pattern} is invalid: {error}"
+            ))
+        })?);
     }
+    images
+        .build()
+        .map_err(|error| Error::invalid(format!("container image patterns: {error}")))
+}
+
+/// The images among the retained `assets` that `selected` names, for the repository `name`.
+fn images(name: &str, selected: &GlobSet, assets: &[(String, Vec<u8>)]) -> Result<Vec<Image>> {
+    let files: Vec<&(String, Vec<u8>)> = assets
+        .iter()
+        .filter(|(file, _)| selected.is_match(file))
+        .collect();
+    if files.is_empty() {
+        return Err(Error::invalid(format!(
+            "no retained file is a container image for {name}"
+        )));
+    }
+    files
+        .into_iter()
+        .map(|(file, bytes)| {
+            archive::read(bytes).map_err(|error| error.context(format!("reading {file}")))
+        })
+        .collect()
+}
+
+/// The index that publishing the images among `assets` pushes to the repository `name`.
+///
+/// Its digest is the one the registry reports, so it is known before anything is pushed.
+pub(crate) fn index(
+    name: &str,
+    patterns: &[String],
+    assets: &[(String, Vec<u8>)],
+) -> Result<Document> {
+    archive::index(&images(name, &glob_set(patterns)?, assets)?)
 }
 
 /// A release host that publishes the images of the release after the host it wraps.
@@ -91,8 +105,7 @@ impl ContainerReleaseHost {
         let assets = artifact.asset_bytes()?;
         let mut failures = Vec::new();
         for target in &self.targets {
-            let outcome = target
-                .images(&assets)
+            let outcome = images(&target.name, &target.images, &assets)
                 .and_then(|images| action(target, &images));
             if let Err(error) = outcome {
                 failures.push(format!("{}: {error}", target.name));

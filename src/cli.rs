@@ -51,6 +51,9 @@ pub struct Cli {
     /// Explicit isolated publication adapter; never auto-selected.
     #[arg(long, global = true, hide = true)]
     pub test_registry: Option<PathBuf>,
+    /// Explicit loopback container registry for every repository; never reads real credentials.
+    #[arg(long, global = true, hide = true)]
+    pub test_container_registry: Option<String>,
     /// Explicit isolated hosting adapter; never contacts GitHub.
     #[arg(long, global = true, hide = true)]
     pub test_host: Option<PathBuf>,
@@ -554,6 +557,26 @@ impl Configuration {
     /// Whether the release goes to GitHub only, with no crate archive on crates.io.
     pub fn github_only(&self) -> bool {
         !self.destinations.contains(&Destination::CratesIo)
+    }
+
+    /// The image index that a release of `version` publishes to each `[[containers]]` repository,
+    /// read from its retained `assets`. A version with a suffix publishes no image.
+    pub(crate) fn container_indexes(
+        &self,
+        version: &Version,
+        assets: &[(String, Vec<u8>)],
+    ) -> Result<Vec<(&ContainerTarget, crate::container::archive::Document)>> {
+        if !crate::container::tags::is_stable(version) {
+            return Ok(Vec::new());
+        }
+        self.containers
+            .iter()
+            .map(|container| {
+                let index =
+                    crate::container::host::index(&container.name(), &container.images, assets)?;
+                Ok((container, index))
+            })
+            .collect()
     }
 
     fn validate_containers(&self) -> Result {
@@ -1426,6 +1449,9 @@ fn forward_arguments(cli: &Cli, root: &Path) -> Vec<std::ffi::OsString> {
     if let Some(endpoint) = &cli.test_artifact_api {
         args.extend(["--test-artifact-api".into(), endpoint.into()]);
     }
+    if let Some(endpoint) = &cli.test_container_registry {
+        args.extend(["--test-container-registry".into(), endpoint.into()]);
+    }
     match &cli.command {
         Command::Actions { command } => args.extend([
             "actions".into(),
@@ -1937,6 +1963,22 @@ pub(crate) fn channel_command(
     }))
 }
 
+/// The repository that `container` names, or the one of that name on a loopback test registry.
+fn container_registry(
+    container: &ContainerTarget,
+    test_registry: Option<&str>,
+) -> Result<crate::container::registry::HttpRegistry> {
+    use crate::container::registry::HttpRegistry;
+    match test_registry {
+        Some(origin) => HttpRegistry::for_test_server(origin, &container.repository, None),
+        None => HttpRegistry::new(
+            &container.registry,
+            &container.repository,
+            container.credentials(),
+        ),
+    }
+}
+
 /// Read-only verification of an explicit released identity and archive.
 fn verify(
     cli: &Cli,
@@ -2095,6 +2137,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             "isolated hosting requires isolated publication",
         ));
     }
+    if cli.test_container_registry.is_some() && cli.test_host.is_none() {
+        return Err(Error::invalid(
+            "an isolated container registry requires isolated hosting",
+        ));
+    }
     if let Command::Verify {
         name,
         release_version,
@@ -2117,8 +2164,22 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     )
                 })?;
             let signer = crate::actions::attestation_signer(&repository);
+            let images = config
+                .container_indexes(release_version, &artifact.asset_bytes()?)?
+                .into_iter()
+                .map(|(container, index)| {
+                    let registry =
+                        container_registry(container, cli.test_container_registry.as_deref())?;
+                    Ok(crate::actions::PublishedImage {
+                        name: container.name(),
+                        tag: release_version.to_string(),
+                        index,
+                        registry: Box::new(registry),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             verified["attestations"] =
-                crate::actions::verify_attestations(&artifact, &repository, &|file| {
+                crate::actions::verify_attestations(&artifact, &images, &repository, &|file| {
                     let file = file
                         .to_str()
                         .ok_or_else(|| Error::invalid("non-UTF-8 release file path"))?;
@@ -2369,14 +2430,12 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             })?;
         let mut targets = Vec::new();
         for container in &config.containers {
-            let registry = crate::container::registry::HttpRegistry::new(
-                &container.registry,
-                &container.repository,
-                container.credentials(),
-            )?;
             targets.push(crate::container::host::Target::new(
                 container.name(),
-                Arc::new(registry),
+                Arc::new(container_registry(
+                    container,
+                    cli.test_container_registry.as_deref(),
+                )?),
                 &container.images,
             )?);
         }
@@ -2683,6 +2742,50 @@ mod tests {
         }
         assert!(load("floating-tags = [\"patch\"]\n").is_err());
         assert!(load("floating-tags = true\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_stable_version_has_an_image_index_for_each_repository() -> Result {
+        use crate::container::archive;
+
+        let config: Configuration = toml::from_str(
+            "destinations = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n[[containers]]\nregistry = \"ghcr.io\"\nrepository = \"owner/image\"\nimages = [\"*-amd64.tar\", \"*-arm64.tar\"]\n[[containers]]\nregistry = \"ghcr.io\"\nrepository = \"owner/small\"\nimages = [\"*-amd64.tar\"]\n",
+        )
+.unwrap();
+        let amd64 = archive::tests::archive("amd64", &[b"layer"], false);
+        let arm64 = archive::tests::archive("arm64", &[b"layer"], false);
+        let assets = [
+            ("image-amd64.tar".to_owned(), amd64.clone()),
+            ("image-arm64.tar".to_owned(), arm64.clone()),
+            ("notes.txt".to_owned(), b"notes".to_vec()),
+        ];
+        let indexes: Vec<_> = config
+            .container_indexes(&Version::new(1, 2, 3), &assets)?
+            .into_iter()
+            .map(|(container, index)| (container.name(), index.digest))
+            .collect();
+        let (amd64, arm64) = (archive::read(&amd64)?, archive::read(&arm64)?);
+        assert_eq!(
+            indexes,
+            [
+                (
+                    "ghcr.io/owner/image".to_owned(),
+                    archive::index(&[amd64.clone(), arm64])?.digest
+                ),
+                (
+                    "ghcr.io/owner/small".to_owned(),
+                    archive::index(&[amd64])?.digest
+                ),
+            ]
+        );
+        for version in ["1.2.3-rc.1", "1.2.3-next.4"] {
+            assert!(
+                config
+                    .container_indexes(&version.parse()?, &assets)?
+                    .is_empty()
+            );
+        }
         Ok(())
     }
 

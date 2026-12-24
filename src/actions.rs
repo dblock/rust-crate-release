@@ -1,6 +1,8 @@
 //! Rust Actions orchestration and independent verification of durable GitHub artifacts.
 
 use crate::cli::{Cli, Command, ReleaseArgs};
+use crate::container::archive::Document;
+use crate::container::registry::Registry;
 use crate::engine::ArtifactPreserver;
 use crate::execution::ExecutionProvider;
 use crate::git::{Git, ReleaseRepository};
@@ -41,10 +43,10 @@ pub enum ActionCommand {
     Release,
 }
 
-/// A kind of attestation that a release can produce for every file it publishes.
+/// A kind of attestation that a release can produce for every file and container image it publishes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, clap::ValueEnum)]
 pub enum Attestation {
-    /// GitHub build provenance from `actions/attest-build-provenance`.
+    /// GitHub build provenance from `actions/attest`.
     BuildProvenance,
 }
 
@@ -306,20 +308,9 @@ pub(crate) fn run(
     }
     let mut completed = crate::cli::run_with(command, configure)?;
     if let Some(mut attestation) = attestation {
-        if let Some(archive) = completed["archive"].as_str() {
-            let mut subjects = attestation_subjects(&open_artifact(Path::new(archive))?)?;
-            for companion in completed["crates"].as_array().into_iter().flatten() {
-                let path = companion
-                    .as_str()
-                    .ok_or_else(|| Error::invalid("invalid crate archive path"))?;
-                if let (Some(subjects), Some(more)) = (
-                    subjects.as_array_mut(),
-                    attestation_subjects(&Artifact::open(Path::new(path))?)?.as_array(),
-                ) {
-                    subjects.extend(more.iter().cloned());
-                }
-            }
-            attestation["subjects"] = subjects;
+        let subjects = attestation_subjects(&config, &completed)?;
+        if !subjects.is_empty() {
+            attestation["subjects"] = subjects.iter().map(Subject::json).collect();
         }
         record(&attestation)?;
         completed["attestation"] = attestation;
@@ -341,7 +332,7 @@ pub(crate) fn run(
     output("bundle", bundle)?;
     let directory = Path::new(bundle).parent().unwrap();
     // The files the release publishes: the crate archives, or the binary assets and their inventory.
-    let mut published: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
+    let mut paths: Vec<_> = if let Some(archive) = completed["archive"].as_str() {
         open_artifact(Path::new(archive))?
             .asset_bytes()?
             .into_iter()
@@ -351,14 +342,13 @@ pub(crate) fn run(
         Vec::new()
     };
     for companion in completed["crates"].as_array().into_iter().flatten() {
-        published.push(
+        paths.push(
             companion
                 .as_str()
                 .ok_or_else(|| Error::invalid("invalid crate archive path"))?
                 .to_owned(),
         );
     }
-    let mut paths = published.clone();
     paths.extend([
         bundle.to_owned(),
         directory
@@ -377,17 +367,15 @@ pub(crate) fn run(
         paths.join("\n")
     )?;
     if matches!(mode, ActionCommand::Prepare) {
-        if published.is_empty() {
-            output("attestation-paths", "")?;
+        let subjects = attestation_subjects(&config, &completed)?;
+        let path = if subjects.is_empty() {
+            String::new()
         } else {
-            writeln!(
-                OpenOptions::new()
-                    .append(true)
-                    .open(environment("GITHUB_OUTPUT")?)?,
-                "attestation-paths<<RCR_ATTESTATION_PATHS\n{}\nRCR_ATTESTATION_PATHS",
-                published.join("\n")
-            )?;
-        }
+            let path = directory.join("attestation-subjects.txt");
+            fs::write(&path, subject_checksums(&subjects)?)?;
+            path.to_string_lossy().into_owned()
+        };
+        output("attestation-subjects", &path)?;
     }
     output(
         "verification",
@@ -432,13 +420,82 @@ fn attestation_input(
     ))
 }
 
-/// Names and SHA-256 digests of the files the release publishes, the subjects of its attestation.
-fn attestation_subjects(artifact: &Artifact) -> Result<Value> {
-    Ok(artifact
-        .asset_bytes()?
-        .into_iter()
-        .map(|(name, bytes)| json!({"name":name,"sha256":checksum(&bytes)}))
-        .collect())
+/// A published file or container image that an attestation covers.
+#[derive(Debug, Eq, PartialEq)]
+struct Subject {
+    /// The file name, or the `registry/repository` of an image.
+    name: String,
+    /// The SHA-256 of the file, or of the image index that the registry reports as its digest.
+    sha256: String,
+}
+
+impl Subject {
+    fn json(&self) -> Value {
+        json!({"name":self.name,"sha256":self.sha256})
+    }
+
+    fn image(name: String, index: &Document) -> Result<Self> {
+        let sha256 = index
+            .digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| Error::invalid(format!("the digest of {name} is not a SHA-256")))?
+            .to_owned();
+        Ok(Self { name, sha256 })
+    }
+}
+
+/// The files that a release publishes.
+fn file_subjects(files: &[(String, Vec<u8>)]) -> Vec<Subject> {
+    files
+        .iter()
+        .map(|(name, bytes)| Subject {
+            name: name.clone(),
+            sha256: checksum(bytes),
+        })
+        .collect()
+}
+
+/// The files and container images that a prepared or completed release publishes.
+fn attestation_subjects(
+    config: &crate::cli::Configuration,
+    release: &Value,
+) -> Result<Vec<Subject>> {
+    let Some(archive) = release["archive"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let version: semver::Version = release["version"]
+        .as_str()
+        .ok_or_else(|| Error::invalid("missing release output"))?
+        .parse()?;
+    let files = open_artifact(Path::new(archive))?.asset_bytes()?;
+    let mut subjects = file_subjects(&files);
+    for (container, index) in config.container_indexes(&version, &files)? {
+        subjects.push(Subject::image(container.name(), &index)?);
+    }
+    for companion in release["crates"].as_array().into_iter().flatten() {
+        let path = companion
+            .as_str()
+            .ok_or_else(|| Error::invalid("invalid crate archive path"))?;
+        subjects.extend(file_subjects(
+            &Artifact::open(Path::new(path))?.asset_bytes()?,
+        ));
+    }
+    Ok(subjects)
+}
+
+/// The `subject-checksums` file of `actions/attest`, in the format of `sha256sum`.
+fn subject_checksums(subjects: &[Subject]) -> Result<String> {
+    subjects
+        .iter()
+        .map(|Subject { name, sha256 }| {
+            if name.contains(['\r', '\n']) {
+                return Err(Error::invalid(format!(
+                    "{name:?} cannot be attested, because its name holds a line break"
+                )));
+            }
+            Ok(format!("{sha256}  {name}\n"))
+        })
+        .collect()
 }
 
 /// The workflows that may sign an attestation, as a pattern for `gh attestation verify --cert-identity-regex`.
@@ -453,11 +510,26 @@ pub(crate) fn attestation_signer(repository: &str) -> String {
     )
 }
 
-/// Checks the build provenance attestation of every file the release published.
+/// A container image that a release published, and the registry that holds it.
+pub(crate) struct PublishedImage {
+    pub name: String,
+    /// The version's own tag, which never moves to another image.
+    pub tag: String,
+    /// The index of the retained image files.
+    pub index: Document,
+    pub registry: Box<dyn Registry>,
+}
+
+/// Checks the build provenance attestation of every file and container image the release published.
+///
+/// An image is the one its registry holds at the version's tag, which must be the retained one. An index is a small
+/// JSON file whose SHA-256 is the image's digest, so its attestation is found as for a file, without a registry login
+/// for `gh`.
 ///
 /// `check` runs `gh attestation verify <file>` in production, with `--repo` and [`attestation_signer`].
 pub(crate) fn verify_attestations(
     artifact: &Artifact,
+    images: &[PublishedImage],
     repository: &str,
     check: &dyn Fn(&Path) -> Result,
 ) -> Result<Value> {
@@ -465,14 +537,42 @@ pub(crate) fn verify_attestations(
         .path()
         .parent()
         .ok_or_else(|| Error::invalid("invalid artifact path"))?;
-    for (name, _) in artifact.asset_bytes()? {
-        check(&directory.join(&name)).map_err(|error| {
+    let check = |name: &str, file: &Path| {
+        check(file).map_err(|error| {
             error.context(format!(
                 "{name} has no valid build provenance attestation from {repository}"
             ))
-        })?;
+        })
+    };
+    let files = artifact.asset_bytes()?;
+    for (name, _) in &files {
+        check(name, &directory.join(name))?;
     }
-    Ok(json!({"repository":repository,"subjects":attestation_subjects(artifact)?}))
+    let mut subjects = file_subjects(&files);
+    let temporary = tempfile::tempdir()?;
+    for (position, image) in images.iter().enumerate() {
+        let PublishedImage {
+            name, tag, index, ..
+        } = image;
+        let published = image
+            .registry
+            .manifest_digest(tag)
+            .map_err(|error| error.context(format!("reading {name}:{tag}")))?
+            .ok_or_else(|| Error::invalid(format!("{name} has no tag {tag}")))?;
+        if published != index.digest {
+            return Err(Error::invalid(format!(
+                "{name}:{tag} holds {published}, not the image {} of this release",
+                index.digest
+            )));
+        }
+        let file = temporary.path().join(format!("{position}.json"));
+        fs::write(&file, &index.bytes)?;
+        check(name, &file)?;
+        subjects.push(Subject::image(name.clone(), index)?);
+    }
+    Ok(
+        json!({"repository":repository,"subjects":subjects.iter().map(Subject::json).collect::<Value>()}),
+    )
 }
 
 /// Checks what the release needs from GitHub and the registry before any edit, push, or publication.

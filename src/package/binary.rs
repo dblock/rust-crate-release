@@ -334,7 +334,10 @@ impl PackageProject for BinaryPackage {
             if filename == inventory
                 || matches!(
                     filename.as_str(),
-                    "release.json" | "execution.json" | "source-inputs.json"
+                    "release.json"
+                        | "execution.json"
+                        | "source-inputs.json"
+                        | "attestation-subjects.txt"
                 )
                 || filename == format!("{}-{}.bundle", metadata.name, metadata.version)
                 || !names.insert(filename.clone())

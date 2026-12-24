@@ -51,9 +51,10 @@ The CLI fixtures use hidden options that never read production credentials and a
 - `--test-registry DIRECTORY` publishes to a directory. It turns off GitHub hosting and configured publish commands, except an explicit `RCR_PUBLISH_COMMAND`. Verification needs the directory to exist.
 - `--test-host DIRECTORY` hosts releases in a directory. GitHub-only fixtures need it without a registry.
 - `--test-artifact-api URL` needs the test registry, or GitHub-only mode with the test host.
+- `--test-container-registry URL` replaces the registry of every `[[containers]]` table and sends no credentials. It needs the test host.
 - `--test-github-api URL` is required for simulated GitHub release notes, with `github-repository` configured.
 
-The URL options accept only a loopback IP address and use a fixed dummy token.
+The URL options accept only a loopback IP address and use a fixed dummy token, except for the container registry, which gets none.
 
 CI runs the tests with [cargo-nextest](https://nexte.st), split across several Windows jobs with `--partition`, and the doctests once per platform with `cargo test --doc`. `cargo test --locked --workspace` runs both locally. The CLI fixtures are split into shards in `tests/cli.rs`, so that the runner can schedule them.
 

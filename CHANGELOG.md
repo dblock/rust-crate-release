@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#84](https://github.com/dblock/rust-crate-release/pull/84): Attest container images with `attestations: build-provenance`, by the digest they have in the registry and before they are pushed, and check them with `rcr verify --attestations build-provenance` - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#83](https://github.com/dblock/rust-crate-release/pull/83): Accept attestations signed by the reusable workflow in `rcr verify --attestations build-provenance`. It accepted only those signed by a workflow in your own repository - [@dblock](https://github.com/dblock).

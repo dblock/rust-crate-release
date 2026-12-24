@@ -179,7 +179,7 @@ fn put(registry: &dyn Registry, reference: &str, document: &Document) -> Result 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
