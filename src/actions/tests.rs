@@ -489,7 +489,7 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
     let checked = RefCell::new(Vec::new());
     let verified = verify_attestations(&artifact, &[], &provenance, "acme/widget", &|file, _| {
         checked.borrow_mut().push(file.to_owned());
-        Ok(())
+        Ok(Vec::new())
     })?;
     assert_eq!(
         checked.into_inner(),
@@ -504,7 +504,7 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
         if file.ends_with("installer.tar.gz") {
             Err(Error::invalid("gh failed"))
         } else {
-            Ok(())
+            Ok(Vec::new())
         }
     })
     .unwrap_err()
@@ -516,6 +516,17 @@ fn attestation_verification_checks_every_published_file() -> TestResult {
         "{error}"
     );
     Ok(())
+}
+
+/// What `gh attestation verify --format json` prints for attestations that hold `documents`.
+fn attested(documents: &[&str]) -> Vec<u8> {
+    let attestations: Vec<_> = documents
+        .iter()
+        .map(|document| {
+            format!(r#"{{"verificationResult":{{"statement":{{"predicate":{document}}}}}}}"#)
+        })
+        .collect();
+    format!("[{}]", attestations.join(",")).into_bytes()
 }
 
 #[test]
@@ -541,7 +552,7 @@ fn attestation_verification_checks_exactly_the_named_kinds() -> TestResult {
             if missing.is_some() && predicate_type == missing {
                 return Err(Error::invalid("gh failed"));
             }
-            Ok(())
+            Ok(attested(&[std::str::from_utf8(sbom).unwrap()]))
         })
         .map(|_| types.into_inner())
     };
@@ -564,6 +575,27 @@ fn attestation_verification_checks_exactly_the_named_kinds() -> TestResult {
         error.contains("release.spdx.json has no valid SBOM attestation from acme/widget"),
         "{error}"
     );
+    let verify = |documents: &[&str]| {
+        verify_attestations(
+            &artifact,
+            &[],
+            &[Attestation::Sbom],
+            "acme/widget",
+            &|_, _| Ok(attested(documents)),
+        )
+    };
+    let other = r#"{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-OTHER"}"#;
+    // An earlier attempt can have signed another SBOM for the same file.
+    verify(&[other, std::str::from_utf8(sbom)?])?;
+    for documents in [&[other][..], &[]] {
+        let error = verify(documents).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "no SBOM signed for release.spdx.json matches release.spdx.json, the SBOM of this release"
+            ),
+            "{error}"
+        );
+    }
     Ok(())
 }
 
@@ -615,7 +647,7 @@ fn image_attestations_need_the_retained_image_at_the_version_tag() -> TestResult
                 if image && !attested {
                     return Err(Error::invalid("gh failed"));
                 }
-                Ok(())
+                Ok(Vec::new())
             },
         )
     };

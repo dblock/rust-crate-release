@@ -121,3 +121,42 @@ fn an_sbom_is_not_a_symbolic_link() -> TestResult {
     assert!(error.contains("must be a regular file"), "{error}");
     Ok(())
 }
+
+#[test]
+fn attested_documents_are_compared_by_value() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("widget.cdx.json");
+    fs::write(
+        &path,
+        r#"{"bomFormat":"CycloneDX","serialNumber":"urn:uuid:1","specVersion":"1.6","score":10.0,"list":[0.76762634487247094,null]}"#,
+    )?;
+    let sbom = Sbom::open(&path)?;
+    let attested = |rest: &str| {
+        sbom.is_attested_by(
+            format!(
+                r#"[{{"verificationResult":{{"statement":{{"predicate":{{"specVersion":"1.6","serialNumber":"urn:uuid:1","bomFormat":"CycloneDX"{rest}}}}}}}}}]"#
+            )
+            .as_bytes(),
+        )
+    };
+    assert!(attested(r#","list":[0.767626344872471,null],"score":10"#)?);
+    for other in [
+        r#","list":[0.767626344872471,null],"score":9"#,
+        r#","list":[0.767626344872471,null],"score":"10""#,
+        r#","list":[0.767626344872471],"score":10"#,
+        r#","list":[null,0.767626344872471],"score":10"#,
+        r#","list":[0.767626344872471,null]"#,
+        r#","list":[0.767626344872471,null],"score":10,"more":1"#,
+        r#","list":[0.767626344872471,null],"scores":10"#,
+    ] {
+        assert!(!attested(other)?, "{other}");
+    }
+    assert!(!sbom.is_attested_by(b"[]")?);
+    assert!(!sbom.is_attested_by(b"[{}]")?);
+    let error = sbom.is_attested_by(b"").unwrap_err().to_string();
+    assert!(
+        error.contains("reading the attestations from gh"),
+        "{error}"
+    );
+    Ok(())
+}

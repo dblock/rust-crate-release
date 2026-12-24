@@ -10,6 +10,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#86](https://github.com/dblock/rust-crate-release/pull/86): Publish the SBOM that your project builds with `sbom` in `rcr.toml`, sign it for every published file and container image with `attestations: sbom`, and check it with `rcr verify --attestations sbom` - [@dblock](https://github.com/dblock).
 - [#88](https://github.com/dblock/rust-crate-release/pull/88): Generate the SBOM of a crate with `sbom = { generate = "cyclonedx" }` in `rcr.toml` - [@dblock](https://github.com/dblock).
 - [#87](https://github.com/dblock/rust-crate-release/pull/87): Publish an SBOM with each release of rcr itself, and sign its crate with build provenance and the SBOM - [@dblock](https://github.com/dblock).
+- [#90](https://github.com/dblock/rust-crate-release/pull/90): Check with `rcr verify --attestations sbom` that the SBOM signed for each file and container image is the one of the release - [@dblock](https://github.com/dblock).
 
 ### Fixed
 

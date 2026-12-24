@@ -2239,9 +2239,14 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     ];
                     // Without a type, `gh` checks build provenance.
                     if let Some(predicate_type) = predicate_type {
+                        // A file that stays the same across releases gets another SBOM each time, and `gh` reads only 30 by default.
                         args.extend(["--predicate-type", predicate_type]);
+                        args.extend(["--limit", "1000", "--format", "json"]);
                     }
-                    crate::command::run(&root, "gh", &args).map(drop)
+                    // These add colors to the JSON when they are set.
+                    let plain = [("CLICOLOR_FORCE", ""), ("GH_FORCE_TTY", "")];
+                    crate::command::run_with_env(&root, "gh", &args, &plain)
+                        .map(|output| output.stdout)
                 },
             )?;
         }
