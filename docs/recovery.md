@@ -28,7 +28,7 @@ It checks that version, not the one now in `Cargo.toml`, and changes nothing. `n
 
 ## Recovery Files
 
-rcr keeps the `.crate`, the [SBOM](cli.md#sbom) if there is one, a `.bundle` of the release commit and `release.json`. The last one records versions, commits, the archive checksum, the last phase and any error. To finish a release with `--archive`, keep its SBOM beside the `.crate`, because the project may already build the SBOM of the next version.
+rcr keeps the `.crate`, the [SBOM](cli.md#sbom) if there is one, a `.bundle` of the release commit and `release.json`. The last one records versions, commits, the archive checksum, the last phase and any error. To finish a release with `--archive`, keep its SBOM beside the `.crate`, because the project may already have the next version.
 
 **`release.json` is a record, not proof.** `phase = complete` does not prove that anything happened. Do not use it to skip steps, approve an upload or reset a checkout.
 

@@ -14,7 +14,7 @@ use crate::execution::{ExecutionContext, execution_provider};
 use crate::git::{Git, GitHistory, ReleaseRepository};
 use crate::hooks::LifecycleHook;
 use crate::hosting::{GitHubReleaseHost, GitHubReleaseNotes};
-use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject};
+use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject, SbomSource};
 use crate::registry::{CratesIoPublisher, PackagePublisher};
 use crate::store::DirectoryReleaseStore;
 use crate::testing::SimulatedRegistry;
@@ -427,8 +427,8 @@ pub struct Configuration {
     pub package_command: Option<Vec<String>>,
     pub artifact_check_command: Option<Vec<String>>,
     pub assets: Vec<String>,
-    /// The SBOM that the project builds and the release publishes, such as `target/release.spdx.json`.
-    pub sbom: Option<PathBuf>,
+    /// The SBOM that the release publishes: a file that the project builds, or one that rcr generates.
+    pub sbom: Option<SbomSource>,
     /// The repositories that container images are published to, with `destinations = [..., "container"]`.
     pub containers: Vec<ContainerTarget>,
     /// Crate archive files that a build generates or downloads instead of taking them from Git.
@@ -622,7 +622,13 @@ impl Configuration {
                 "sbom needs destinations to list \"github\", and either \"crates-io\" or assets, because it describes published files",
             ));
         }
-        crate::package::sbom::validate_path(sbom)
+        match sbom {
+            SbomSource::Path(path) => crate::package::sbom::validate_path(path),
+            SbomSource::Generate(_) if self.github_only() => Err(Error::invalid(
+                "sbom = { generate = ... } describes only crates, so a release of binary assets or container images needs the path of an SBOM that your project builds",
+            )),
+            SbomSource::Generate(_) => Ok(()),
+        }
     }
 
     /// Adds the configured SBOM, retained next to `artifact`.
@@ -635,7 +641,7 @@ impl Configuration {
 
     /// The name of the SBOM as a release asset.
     pub(crate) fn sbom_filename(&self) -> Option<&str> {
-        self.sbom.as_ref()?.file_name()?.to_str()
+        self.sbom.as_ref()?.filename().ok()
     }
 
     /// Whether the release creates a GitHub Release.
@@ -2298,8 +2304,9 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             fetch,
         )?;
         Arc::new(match &config.sbom {
-            Some(sbom) => package.sbom(sbom),
-            None => package,
+            Some(SbomSource::Path(sbom)) => package.sbom(sbom),
+            // Loading the configuration refuses to generate one for binary assets.
+            _ => package,
         })
     } else {
         if config.package_command.is_some() || config.artifact_check_command.is_some() {
@@ -2324,7 +2331,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             let package = CargoPackage::from_manifest(root.join(&config.manifest))?
                 .generated_files(config.generated_files.clone())?;
             let package = match &config.sbom {
-                Some(sbom) => package.sbom(root.join(sbom)),
+                Some(SbomSource::Path(sbom)) => package.sbom(SbomSource::Path(root.join(sbom))),
+                Some(generated) => package.sbom(generated.clone()),
                 None => package,
             };
             if config.crates.is_empty() {
@@ -2866,6 +2874,38 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("inside the repository"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_generated_sbom_describes_only_crates()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let load = |source: &str| {
+            fs::write(directory.path().join("rcr.toml"), source)?;
+            Configuration::load(directory.path(), None)
+        };
+        let both = "destinations = [\"crates-io\", \"github\"]\n";
+        let sbom = "sbom = { generate = \"cyclonedx\" }\n";
+        let config = load(&format!("{both}{sbom}"))?;
+        assert_eq!(config.sbom_filename(), Some("sbom.cdx.json"));
+        for (refused, message) in [
+            (
+                format!("destinations = [\"github\"]\nassets = [\"dist/*\"]\n{sbom}"),
+                "describes only crates",
+            ),
+            (
+                format!("{both}sbom = {{ generate = \"spdx\" }}\n"),
+                "sbom must be a path",
+            ),
+            (
+                format!("{both}sbom = {{ generate = \"cyclonedx\", all = true }}\n"),
+                "sbom must be a path",
+            ),
+        ] {
+            let error = load(&refused).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
         Ok(())
     }
 

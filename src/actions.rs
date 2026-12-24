@@ -388,7 +388,7 @@ pub(crate) fn run(
         let sbom = completed["sbom"].as_str().unwrap_or("");
         if !subjects.is_empty() && config.sbom.is_some() && sbom.is_empty() {
             return Err(Error::invalid(
-                "the release has no SBOM, although rcr.toml names one; give it to the runner's package too",
+                "the release has no SBOM, although rcr.toml asks for one; give it to the runner's package too",
             ));
         }
         output("sbom", sbom)?;
@@ -417,7 +417,7 @@ fn open_artifact(config: &crate::cli::Configuration, archive: &Path) -> Result<A
 pub(crate) fn require_sbom(kinds: &[Attestation], config: &crate::cli::Configuration) -> Result {
     if kinds.contains(&Attestation::Sbom) && config.sbom.is_none() {
         return Err(Error::invalid(
-            "attestations asks for sbom, but rcr.toml has no sbom key that names the file",
+            "attestations asks for sbom, but rcr.toml has no sbom key",
         ));
     }
     Ok(())

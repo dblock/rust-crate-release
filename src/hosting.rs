@@ -683,7 +683,7 @@ impl GitHubReleaseHost {
             return Ok(());
         }
         Err(Error::invalid(format!(
-            "the GitHub Release already has another {}; build the SBOM with a fixed serial number and the time in SOURCE_DATE_EPOCH",
+            "the GitHub Release already has another {}; rerun with the rcr version that generated it, or build your own SBOM with a fixed serial number and the time in SOURCE_DATE_EPOCH",
             asset.name
         )))
     }

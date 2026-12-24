@@ -7,7 +7,7 @@
 - If you set `runner` or `runner-command`, move the `rust-crate-release` version of your runner and the workflow's `uses` and `tool-ref` to 0.7.0 together. With `attestations` and different versions, a release stops with "the attestation step produced no attestation" and publishes nothing.
 - `rcr verify --attestations build-provenance` checks the images of a stable version too. It fails for a release made before 0.7.0 that published images, because they were not attested. Check the files of such a release with `gh attestation verify`, as [Attest Build Provenance](docs/actions.md#attest-build-provenance) shows. For a private image, set the registry login that a release uses.
 - `assets` can no longer select a file named `attestation-subjects.txt`.
-- `Cli` has the hidden `test_container_registry` field, so struct literals add it. `Configuration` has the new `sbom` field.
+- `Cli` has the hidden `test_container_registry` field, so struct literals add it. `Configuration` has the new `sbom` field, an `Option<SbomSource>`.
 
 Before:
 
@@ -22,6 +22,8 @@ Cli { test_registry, test_container_registry: None, test_host, /* ... */ }
 ```
 
 [#86](https://github.com/dblock/rust-crate-release/pull/86) adds the [`sbom`](docs/cli.md#sbom) key and the `sbom` attestation kind. Releases do not change for a project that uses neither, except that `prepare-command` and preparation hooks now get `SOURCE_DATE_EPOCH`. In the Rust API, `Attestation` has the new variant `Sbom`, so an exhaustive `match` needs an arm for it. The version rule for `runner` and `runner-command` above applies to `sbom` too. The JSON result of `rcr verify --attestations` lists the checked `kinds`.
+
+[#88](https://github.com/dblock/rust-crate-release/pull/88) generates the SBOM of a crate with `sbom = { generate = "cyclonedx" }`. Nothing changes without that line.
 
 ## 0.5.0 to 0.6.0
 

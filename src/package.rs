@@ -18,7 +18,7 @@ mod crates;
 pub(crate) mod sbom;
 pub use binary::BinaryPackage;
 pub use crates::{CrateSet, publication_order};
-pub use sbom::Sbom;
+pub use sbom::{GeneratedSbom, Sbom, SbomFormat, SbomSource};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageMetadata {
@@ -51,10 +51,15 @@ pub trait PackageProject: Send + Sync {
     fn open_artifact(&self, path: &Path) -> Result<Artifact> {
         Artifact::open(path)
     }
-    /// Copies the SBOM, if the project has one, next to `archive`, which is about to be written.
+    /// Puts the SBOM, if the release has one, next to `archive`, which is about to be written.
     ///
     /// The SBOM of a `provided` archive is the one beside it, not the one in the project.
-    fn retain_sbom(&self, _archive: &Path, _provided: Option<&Path>) -> Result {
+    fn retain_sbom(
+        &self,
+        _archive: &Path,
+        _provided: Option<&Path>,
+        _source_date_epoch: i64,
+    ) -> Result {
         Ok(())
     }
     /// Adds the SBOM retained next to `artifact`, if the project has one.
@@ -231,7 +236,7 @@ pub struct CargoPackage {
     manifest: PathBuf,
     registry: bool,
     generated: Vec<String>,
-    sbom: Option<PathBuf>,
+    sbom: Option<SbomSource>,
 }
 
 /// Files that Cargo writes into every archive instead of copying them from the source.
@@ -273,9 +278,9 @@ impl CargoPackage {
         })
     }
 
-    /// Publishes the SBOM that the project builds at `path` before packaging.
-    pub fn sbom(mut self, path: impl Into<PathBuf>) -> Self {
-        self.sbom = Some(path.into());
+    /// Publishes an SBOM. The path of one that the project builds is absolute.
+    pub fn sbom(mut self, source: SbomSource) -> Self {
+        self.sbom = Some(source);
         self
     }
 
@@ -635,29 +640,55 @@ impl CargoPackage {
     }
 }
 
+impl CargoPackage {
+    /// Retains the SBOM of the crates that `names` gives, which are released together.
+    fn retain_sbom_of(
+        &self,
+        names: impl FnOnce() -> Result<Vec<String>>,
+        archive: &Path,
+        provided: Option<&Path>,
+        source_date_epoch: i64,
+    ) -> Result {
+        let Some(source) = &self.sbom else {
+            return Ok(());
+        };
+        match (provided, source) {
+            (Some(provided), _) => {
+                let beside = provided.with_file_name(source.filename()?);
+                sbom::retain(&beside, archive).map_err(|error| {
+                    error.context("a provided archive needs its SBOM in the same directory")
+                })
+            }
+            (None, SbomSource::Path(path)) => sbom::retain(path, archive),
+            (None, SbomSource::Generate(_)) => {
+                sbom::retain_generated(&self.manifest, &names()?, archive, source_date_epoch)
+            }
+        }
+    }
+}
+
 impl PackageProject for CargoPackage {
     fn root(&self) -> &Path {
         &self.root
     }
 
-    fn retain_sbom(&self, archive: &Path, provided: Option<&Path>) -> Result {
-        let Some(project) = &self.sbom else {
-            return Ok(());
-        };
-        match provided {
-            Some(provided) => {
-                let beside = provided.with_file_name(sbom::filename(project)?);
-                sbom::retain(&beside, archive).map_err(|error| {
-                    error.context("a provided archive needs its SBOM in the same directory")
-                })
-            }
-            None => sbom::retain(project, archive),
-        }
+    fn retain_sbom(
+        &self,
+        archive: &Path,
+        provided: Option<&Path>,
+        source_date_epoch: i64,
+    ) -> Result {
+        self.retain_sbom_of(
+            || Ok(vec![self.metadata()?.name]),
+            archive,
+            provided,
+            source_date_epoch,
+        )
     }
 
     fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
         match &self.sbom {
-            Some(path) => artifact.with_sbom(sbom::filename(path)?),
+            Some(source) => artifact.with_sbom(source.filename()?),
             None => Ok(artifact),
         }
     }
@@ -989,10 +1020,25 @@ fn run_cargo(command: &mut Command, operation: &str) -> Result<Vec<u8>> {
     if !output.status.success() {
         return Err(Error::invalid(format!(
             "{operation} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            without_url_credentials(String::from_utf8_lossy(&output.stderr).trim())
         )));
     }
     Ok(output.stdout)
+}
+
+/// Removes user names and passwords from every URL in `text`, because Cargo prints the URLs of dependencies.
+fn without_url_credentials(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut output = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part
+            .find(|character: char| character.is_whitespace() || "/?#`\"<>".contains(character))
+            .unwrap_or(part.len());
+        let host = part[..end].rfind('@').map_or(0, |index| index + 1);
+        output.push_str("://");
+        output.push_str(&part[host..]);
+    }
+    output
 }
 
 fn cargo_metadata(manifest: &Path) -> Result<Value> {
