@@ -6,7 +6,7 @@ use serde::Deserialize;
 pub(super) mod cyclonedx;
 
 /// The asset name of an SBOM that rcr generates. A release has one, so it needs no crate name.
-const GENERATED: &str = "sbom.cdx.json";
+pub(super) const GENERATED: &str = "sbom.cdx.json";
 
 /// The largest SBOM that `actions/attest` accepts.
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -22,7 +22,7 @@ const RECORD: &str = ".sbom.sha256";
 pub enum SbomSource {
     /// A file that the project builds before packaging.
     Path(PathBuf),
-    /// A document that rcr generates from the crate's dependencies.
+    /// A document that rcr generates from the dependencies of the crate and the packages of its container images.
     Generate(GeneratedSbom),
 }
 
@@ -269,7 +269,7 @@ pub(super) fn retain_generated(
     let path = temporary.path().join(GENERATED);
     fs::write(
         &path,
-        cyclonedx::generate(manifest, names, source_date_epoch)?,
+        cyclonedx::generate(manifest, names, &[], source_date_epoch)?,
     )?;
     retain_document(&Sbom::open(&path)?, archive)
 }

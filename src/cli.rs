@@ -645,9 +645,6 @@ impl Configuration {
         }
         match sbom {
             SbomSource::Path(path) => crate::package::sbom::validate_path(path),
-            SbomSource::Generate(_) if self.github_only() => Err(Error::invalid(
-                "sbom = { generate = ... } describes only crates, so a release of binary assets or container images needs the path of an SBOM that your project builds",
-            )),
             SbomSource::Generate(_) => Ok(()),
         }
     }
@@ -2332,8 +2329,14 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         )?;
         Arc::new(match &config.sbom {
             Some(SbomSource::Path(sbom)) => package.sbom(sbom),
-            // Loading the configuration refuses to generate one for binary assets.
-            _ => package,
+            Some(SbomSource::Generate(_)) => package.generated_sbom(
+                config
+                    .containers
+                    .iter()
+                    .map(|container| (container.name(), container.images.clone()))
+                    .collect(),
+            ),
+            None => package,
         })
     } else {
         if config.package_command.is_some() || config.artifact_check_command.is_some() {
@@ -2908,7 +2911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_generated_sbom_describes_only_crates()
+    fn a_generated_sbom_describes_every_kind_of_release()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let load = |source: &str| {
@@ -2917,13 +2920,11 @@ mod tests {
         };
         let both = "destinations = [\"crates-io\", \"github\"]\n";
         let sbom = "sbom = { generate = \"cyclonedx\" }\n";
-        let config = load(&format!("{both}{sbom}"))?;
-        assert_eq!(config.sbom_filename(), Some("sbom.cdx.json"));
+        for destinations in [both, "destinations = [\"github\"]\nassets = [\"dist/*\"]\n"] {
+            let config = load(&format!("{destinations}{sbom}"))?;
+            assert_eq!(config.sbom_filename(), Some("sbom.cdx.json"));
+        }
         for (refused, message) in [
-            (
-                format!("destinations = [\"github\"]\nassets = [\"dist/*\"]\n{sbom}"),
-                "describes only crates",
-            ),
             (
                 format!("{both}sbom = {{ generate = \"spdx\" }}\n"),
                 "sbom must be a path",

@@ -140,7 +140,8 @@ fn a_feature_that_only_tests_enable_adds_no_dependency() -> TestResult {
             " \"core-fixture\",\n \"extra\",\n \"leaf\"",
         ),
     )?;
-    let document: Value = serde_json::from_slice(&generate(&manifest, &names(&["widget"]), 1)?)?;
+    let document: Value =
+        serde_json::from_slice(&generate(&manifest, &names(&["widget"]), &[], 1)?)?;
     assert_eq!(
         scopes(&document),
         [
@@ -158,10 +159,16 @@ fn a_feature_that_only_tests_enable_adds_no_dependency() -> TestResult {
 fn a_generated_sbom_describes_the_crate_and_depends_only_on_the_commit() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let root = dunce::canonicalize(temporary.path())?;
-    let first = generate(&workspace(&root.join("first"))?, &names(&["widget"]), 86400)?;
+    let first = generate(
+        &workspace(&root.join("first"))?,
+        &names(&["widget"]),
+        &[],
+        86400,
+    )?;
     let second = generate(
         &workspace(&root.join("second"))?,
         &names(&["widget"]),
+        &[],
         86400,
     )?;
     assert_eq!(first, second);
@@ -225,7 +232,7 @@ fn another_release_has_another_serial_number() -> TestResult {
     let manifest = workspace(&dunce::canonicalize(temporary.path())?)?;
     let serial = |epoch| -> std::result::Result<String, Box<dyn std::error::Error>> {
         let document: Value =
-            serde_json::from_slice(&generate(&manifest, &names(&["widget"]), epoch)?)?;
+            serde_json::from_slice(&generate(&manifest, &names(&["widget"]), &[], epoch)?)?;
         Ok(text(&document["serialNumber"]))
     };
     let first = serial(1)?;
@@ -248,6 +255,7 @@ fn crates_released_together_share_one_sbom() -> TestResult {
         Ok(serde_json::from_slice(&generate(
             &manifest,
             &names(crates),
+            &[],
             1,
         )?)?)
     };
@@ -294,11 +302,80 @@ fn crates_released_together_share_one_sbom() -> TestResult {
             ("tool", "required")
         ]
     );
-    let error = generate(&manifest, &names(&["widget", "missing"]), 1).unwrap_err();
+    let error = generate(&manifest, &names(&["widget", "missing"]), &[], 1).unwrap_err();
     assert!(
         error.to_string().contains("does not describe missing"),
         "{error}"
     );
+    Ok(())
+}
+
+#[test]
+fn crates_that_are_never_published_have_no_package_url() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let manifest = workspace(&dunce::canonicalize(temporary.path())?)?;
+    let restrict = |path: &Path, publish: &str| -> Result {
+        let source = fs::read_to_string(path)?;
+        let publish = format!("license = \"MIT\"\npublish = {publish}\n");
+        Ok(fs::write(
+            path,
+            source.replacen("license = \"MIT\"\n", &publish, 1),
+        )?)
+    };
+    let generated = || -> std::result::Result<Value, Box<dyn std::error::Error>> {
+        let bytes = generate(&manifest, &names(&["widget"]), &[], 1)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let uses = |document: &Value, reference: &str| -> Option<Value> {
+        let dependencies = document["dependencies"].as_array()?;
+        let found = dependencies.iter().find(|entry| entry["ref"] == reference);
+        found.map(|entry| entry["dependsOn"].clone())
+    };
+    let registry = |name: &str| format!("{REGISTRY}#{name}@1.0.0");
+
+    // A crate for another registry is not on crates.io either.
+    restrict(&temporary.path().join("core/Cargo.toml"), "[\"elsewhere\"]")?;
+    restrict(&manifest, "[\"crates-io\"]")?;
+    let document = generated()?;
+    let core = &document["components"][0];
+    assert_eq!(core["name"], "core-fixture");
+    assert_eq!(core["version"], "1.2.0");
+    assert_eq!(core["bom-ref"], "core-fixture@1.2.0");
+    assert_eq!(core.get("purl"), None);
+    let widget = &document["metadata"]["component"];
+    assert_eq!(widget["purl"], "pkg:cargo/widget@1.2.0+build");
+    assert_eq!(
+        uses(&document, "pkg:cargo/widget@1.2.0+build"),
+        Some(json!([
+            "core-fixture@1.2.0",
+            registry("leaf"),
+            registry("tool")
+        ]))
+    );
+    assert_eq!(
+        uses(&document, "core-fixture@1.2.0"),
+        Some(json!([registry("tool")]))
+    );
+    // Crates from crates.io keep theirs.
+    assert_eq!(document["components"][1]["purl"], "pkg:cargo/leaf@1.0.0");
+
+    // A GitHub-only release can be of a crate that is never published.
+    let source = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, source.replace("[\"crates-io\"]", "false"))?;
+    let document = generated()?;
+    let widget = &document["metadata"]["component"];
+    assert_eq!(widget["bom-ref"], "widget@1.2.0+build");
+    assert_eq!(widget.get("purl"), None);
+    let targets = widget["components"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    for (index, target) in targets.iter().enumerate() {
+        assert_eq!(
+            target["bom-ref"],
+            format!("widget@1.2.0+build bin-target-{index}")
+        );
+        assert_eq!(target.get("purl"), None);
+    }
+    assert!(uses(&document, "widget@1.2.0+build").is_some());
     Ok(())
 }
 
@@ -411,7 +488,7 @@ fn credentials_in_source_urls_are_removed() -> TestResult {
             "[registries.own]\nindex = \"{registry}\"\n\n[source.own]\nregistry = \"{registry}\"\nreplace-with = \"vendored\"\n\n[source.crates-io]"
         ),
     )?;
-    let source = String::from_utf8(generate(&manifest, &names(&["widget"]), 1)?)?;
+    let source = String::from_utf8(generate(&manifest, &names(&["widget"]), &[], 1)?)?;
     assert!(source.contains("example.com/index"), "{source}");
     assert!(!source.contains("s3cret"), "{source}");
     Ok(())
@@ -520,7 +597,7 @@ fn cargo_errors_leave_out_credentials() -> TestResult {
             "[build-dependencies]\nmissing = { git = \"http://me:s3(cret@127.0.0.1:9/missing-repository\" }\n",
         ),
     )?;
-    let error = generate(&manifest, &names(&["widget"]), 1)
+    let error = generate(&manifest, &names(&["widget"]), &[], 1)
         .unwrap_err()
         .to_string();
     assert!(
@@ -531,7 +608,7 @@ fn cargo_errors_leave_out_credentials() -> TestResult {
     // Cargo reads the start of this password as a port and prints the whole URL.
     let source = fs::read_to_string(&manifest)?;
     fs::write(&manifest, source.replace("s3(cret", "s3/cret"))?;
-    let error = generate(&manifest, &names(&["widget"]), 1)
+    let error = generate(&manifest, &names(&["widget"]), &[], 1)
         .unwrap_err()
         .to_string();
     assert!(error.contains("127.0.0.1:9/missing-repository"), "{error}");
@@ -563,16 +640,181 @@ fn an_outdated_lockfile_and_an_invalid_time_stop_generation() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let root = dunce::canonicalize(temporary.path())?;
     let manifest = workspace(&root)?;
-    assert!(generate(&manifest, &names(&["widget"]), i64::MAX).is_err());
+    assert!(generate(&manifest, &names(&["widget"]), &[], i64::MAX).is_err());
     let lock = root.join("Cargo.lock");
     let source = fs::read_to_string(&lock)?;
     fs::write(&lock, source.replace(" \"leaf\",\n", ""))?;
-    let error = generate(&manifest, &names(&["widget"]), 1).unwrap_err();
+    let error = generate(&manifest, &names(&["widget"]), &[], 1).unwrap_err();
     assert!(
         error
             .to_string()
             .contains("Cargo dependency metadata for the SBOM failed"),
         "{error}"
     );
+    Ok(())
+}
+
+/// An image file with one layer that holds `files`.
+fn image(architecture: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut layer = tar::Builder::new(Vec::new());
+    for (path, contents) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(contents.len() as u64);
+        layer
+            .append_data(&mut header, path, contents.as_bytes())
+            .unwrap();
+    }
+    let layer = layer.into_inner().unwrap();
+    crate::container::archive::tests::archive(architecture, &[&layer], false)
+}
+
+#[test]
+fn images_are_described_with_the_packages_of_their_operating_system() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let manifest = workspace(&dunce::canonicalize(temporary.path())?)?;
+    let version = Version::parse("1.2.0+build")?;
+    let read = |repository: &str, file: &[u8]| ContainerImage::read(repository, &version, file);
+    let status = "Package: tzdata\nArchitecture: all\nVersion: 1:2026c-0+deb13u1\n\n\
+        Package: libc6\nArchitecture: ARCH\nSource: glibc (2.41-12)\nVersion: 2.41-12+b1\n";
+    let debian = |architecture: &str| {
+        image(
+            architecture,
+            &[
+                ("etc/os-release", "ID=debian\nVERSION_ID=\"13\"\n"),
+                ("var/lib/dpkg/status", &status.replace("ARCH", architecture)),
+            ],
+        )
+    };
+    let files = [
+        debian("amd64"),
+        debian("arm64"),
+        image("amd64", &[("widget", "program")]),
+        image(
+            "amd64",
+            &[
+                ("etc/os-release", "ID=wolfi\n"),
+                (
+                    "usr/lib/apk/db/installed",
+                    "P:PQC-musl\nV:1-r0\nA:x86_64\nL:MIT\n",
+                ),
+            ],
+        ),
+    ];
+    let images = [
+        read("ghcr.io/example/widget", &files[0])?,
+        read("ghcr.io/example/widget", &files[1])?,
+        read("docker.io/example/scratch", &files[2])?,
+        read("docker.io/example/wolfi", &files[3])?,
+    ];
+    let describe =
+        |images: &[ContainerImage]| -> std::result::Result<Value, Box<dyn std::error::Error>> {
+            Ok(serde_json::from_slice(&generate(
+                &manifest,
+                &names(&["widget"]),
+                images,
+                1,
+            )?)?)
+        };
+    let document = describe(&images)?;
+    let plain = describe(&[])?;
+    assert_ne!(document["serialNumber"], plain["serialNumber"]);
+
+    let digest = |index: usize| -> Result<String> {
+        Ok(crate::container::archive::read(&files[index])?
+            .manifest()?
+            .digest)
+    };
+    let purl = |name: &str, index: usize, architecture: &str, registry: &str| -> Result<String> {
+        Ok(format!(
+            "pkg:oci/{name}@{}?arch={architecture}&repository_url={registry}%2Fexample%2F{name}",
+            digest(index)?
+        ))
+    };
+    let expected_images = [
+        purl("widget", 0, "amd64", "ghcr.io")?,
+        purl("widget", 1, "arm64", "ghcr.io")?,
+        purl("scratch", 2, "amd64", "docker.io")?,
+        purl("wolfi", 3, "amd64", "docker.io")?,
+    ];
+    let zone = "pkg:deb/debian/tzdata@1:2026c-0%2Bdeb13u1?arch=all&distro=debian-13";
+    let libc = |architecture: &str| {
+        format!(
+            "pkg:deb/debian/libc6@2.41-12%2Bb1?arch={architecture}&distro=debian-13&upstream=glibc%402.41-12"
+        )
+    };
+    let depends_on = |reference: &str| -> BTreeSet<String> {
+        document["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|dependency| dependency["ref"] == reference)
+            .flat_map(|dependency| dependency["dependsOn"].as_array().into_iter().flatten())
+            .map(text)
+            .collect()
+    };
+    let set = |references: &[&str]| -> BTreeSet<String> {
+        references.iter().map(|name| (*name).to_owned()).collect()
+    };
+    assert_eq!(
+        depends_on(&expected_images[0]),
+        set(&["os/debian-13", zone, &libc("amd64")])
+    );
+    assert_eq!(
+        depends_on(&expected_images[1]),
+        set(&["os/debian-13", zone, &libc("arm64")])
+    );
+    assert!(depends_on(&expected_images[2]).is_empty());
+    assert_eq!(
+        depends_on(&expected_images[3]),
+        set(&[
+            "os/wolfi",
+            "pkg:apk/wolfi/pqc-musl@1-r0?arch=x86_64&distro=wolfi"
+        ])
+    );
+    // The crate keeps its own dependencies.
+    let root = depends_on("pkg:cargo/widget@1.2.0+build");
+    assert!(expected_images.iter().all(|image| root.contains(image)));
+    assert_eq!(root.len(), 4 + 3);
+
+    // A package of two images is one component, and every reference has one.
+    let components = document["components"].as_array().unwrap();
+    let references: Vec<_> = components
+        .iter()
+        .map(|component| text(&component["bom-ref"]))
+        .collect();
+    assert_eq!(
+        references.iter().collect::<BTreeSet<_>>().len(),
+        references.len()
+    );
+    assert_eq!(references.len(), 3 + 4 + 2 + 4);
+    let component = |reference: &str| {
+        components
+            .iter()
+            .find(|component| component["bom-ref"] == reference)
+            .unwrap()
+    };
+    assert_eq!(
+        *component(&expected_images[1]),
+        json!({
+            "type": "container",
+            "bom-ref": expected_images[1],
+            "name": "ghcr.io/example/widget",
+            "version": "1.2.0+build",
+            "description": "Container image for linux/arm64",
+            "purl": expected_images[1],
+        })
+    );
+    assert_eq!(
+        *component("os/wolfi"),
+        json!({"type": "operating-system", "bom-ref": "os/wolfi", "name": "wolfi"})
+    );
+    assert_eq!(
+        component("pkg:apk/wolfi/pqc-musl@1-r0?arch=x86_64&distro=wolfi")["licenses"],
+        json!([{"license": {"name": "MIT"}}])
+    );
+
+    let damaged = read("ghcr.io/example/widget", b"not an image");
+    assert!(damaged.is_err());
     Ok(())
 }

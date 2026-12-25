@@ -25,7 +25,7 @@ pub const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The media type of an image index, a manifest list in Docker's words.
 pub const INDEX_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 /// The most bytes an image file may hold once uncompressed, so a small file can't fill memory.
-const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The `sha256:<hex>` digest of `bytes`.
 #[must_use]

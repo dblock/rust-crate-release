@@ -121,6 +121,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("GitHub-Only Binary Actions", check_binary_actions),
         ("GitHub-Only Binary Downloads", check_binary_downloads),
         ("GitHub-Only Container Images", check_container_images),
+        ("Generated Container SBOM", check_generated_container_sbom),
         ("Missing Container Login", check_missing_container_login),
         ("Prerelease Channel Build", check_channel),
     ];
@@ -664,7 +665,23 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// A `docker save` file of a one-layer image for `architecture`.
 fn image_file(architecture: &str) -> Result<Vec<u8>> {
-    let layer = format!("layer for {architecture}").into_bytes();
+    let mut layer = tar::Builder::new(Vec::new());
+    for (path, contents) in [
+        (
+            "usr/lib/os-release",
+            "ID=alpine\nVERSION_ID=3.25.1\n".to_owned(),
+        ),
+        (
+            "lib/apk/db/installed",
+            format!("P:musl\nV:1.2.6-r2\nA:{architecture}\nL:MIT\no:musl\n\n"),
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        layer.append_data(&mut header, path, contents.as_bytes())?;
+    }
+    let layer = layer.into_inner()?;
     let config = serde_json::to_vec(&serde_json::json!({
         "architecture": architecture, "os": "linux",
         "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", sha256(&layer))]},
@@ -884,6 +901,103 @@ fn check_container_images(binary: &Path) -> Result {
         assert!(
             error.contains("registry.example/fixture/widget:0.1.0 holds sha256:"),
             "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// One configuration line also describes the images of a release, with the packages of their operating system.
+fn check_generated_container_sbom(binary: &Path) -> Result {
+    let (fixture, digest) = container_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?.replace(
+        "sbom = \"target/package/product.spdx.json\"",
+        "github-repository = \"fixture/project\"\nsbom = { generate = \"cyclonedx\" }",
+    );
+    // A second repository gets one of the files too.
+    let mirror = config[config.find("[[containers]]").unwrap()..]
+        .replace("fixture/widget", "fixture/mirror")
+        .replace("widget-linux-*.tar", "widget-linux-amd64.tar");
+    fs::write(root.join("rcr.toml"), format!("{config}{mirror}"))?;
+    commit(root)?;
+    let registry = registry::Registry::new()?;
+    let run = || {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .arg("--test-container-registry")
+            .arg(&registry.endpoint)
+            .env("FIXTURE_USER", "user")
+            .env("FIXTURE_TOKEN", "token")
+            .env_remove("GITHUB_ACTIONS");
+        command
+    };
+    let inputs = ["--inputs", ".git/rcr/source-inputs.json"];
+    let prepared = success(
+        run()
+            .args(["prepare", "--save-inputs", inputs[1]])
+            .output()?,
+    )?;
+    let archive = Path::new(prepared["archive"].as_str().unwrap()).to_owned();
+    let retained = archive.with_file_name("sbom.cdx.json");
+    let bytes = fs::read(&retained)?;
+    let document: Value = serde_json::from_slice(&bytes)?;
+    let component = &document["metadata"]["component"];
+    assert_eq!(component["bom-ref"], "product@0.1.0");
+    assert_eq!(component.get("purl"), None);
+    let mut components: Vec<_> = document["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|component| {
+            (
+                component["type"].as_str().unwrap(),
+                component["name"].as_str().unwrap(),
+                component["version"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    components.sort_unstable();
+    let mirror = ("container", "registry.example/fixture/mirror", "0.1.0");
+    let image = ("container", "registry.example/fixture/widget", "0.1.0");
+    let musl = ("library", "musl", "1.2.6-r2");
+    assert_eq!(
+        components,
+        [
+            mirror,
+            image,
+            image,
+            musl,
+            musl,
+            ("operating-system", "alpine", "3.25.1")
+        ]
+    );
+    assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
+
+    success(run().arg("release").args(inputs).output()?)?;
+    let hosted = fixture
+        .temporary_directory()
+        .join("hosting/v0.1.0/sbom.cdx.json");
+    assert_eq!(fs::read(hosted)?, bytes);
+    assert_eq!(registry.digest("fixture/widget/0.1.0"), Some(digest));
+
+    #[cfg(unix)]
+    {
+        let (path, log) = fake_gh(&fixture, Some(&retained))?;
+        success(
+            run()
+                .env("PATH", &path)
+                .args(["verify", "--name", "product", "--release-version", "0.1.0"])
+                .args(["--attestations", "sbom", "--archive"])
+                .arg(&archive)
+                .output()?,
+        )?;
+        let calls = fs::read_to_string(log)?;
+        assert!(calls.contains("/0.json "), "{calls}");
+        assert!(
+            calls
+                .lines()
+                .all(|call| call.contains("--predicate-type https://cyclonedx.org/bom ")),
+            "{calls}"
         );
     }
     Ok(())

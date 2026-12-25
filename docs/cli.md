@@ -366,7 +366,7 @@ rcr verify --name widget --release-version 0.1.0 --archive PATH/widget-0.1.0.ass
 
 ### SBOM
 
-Publish a software bill of materials (SBOM) of the release. For a crate, one line is enough:
+Publish a software bill of materials (SBOM) of the release. One line is enough:
 
 ```toml
 sbom = { generate = "cyclonedx" }
@@ -377,9 +377,11 @@ rcr then lists the crate and its dependencies with [`cargo-cyclonedx`](https://g
 - The versions come from `Cargo.lock`, which must be up to date. The list covers all platforms and the default features, and it has the build dependencies but not the ones used only by tests. With version 1 of Cargo's [resolver](https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions), the default before edition 2021, optional dependencies that tests enable are listed too.
 - People who install the crate may get other versions, because Cargo does not use your lockfile for them unless they pass `--locked`.
 - [Crates released together](#several-crates-per-release) share one SBOM, which starts from the crate of `manifest`.
-- The same commit gives the same SBOM. Its time is the time of the commit that the release starts from.
+- The same commit gives the same SBOM. Its time is the time of the commit that the release starts from. With container images, this needs image files that are the same too, because the SBOM has their digests.
+- A crate of your workspace that is never published to crates.io, with `publish = false` or only other registries in `publish`, has a name and version but no package URL. Its package URL would mean the crate with that name on crates.io, which can be another one. Set `publish = false` in crates that you do not publish, so that a scanner does not mix them up.
 - User names, passwords and queries in the Git and registry URLs of dependencies are left out, because they can have a password or token. A branch, tag or revision stays. The links that a crate has in its own `Cargo.toml`, such as `homepage`, do not change.
-- It describes only crates, so rcr refuses to generate one for [binary assets](#github-only-binary-releases) or [container images](#container-images).
+- For [container images](#container-images), it also lists each image and the packages of its operating system. See [Images in a Generated SBOM](#images-in-a-generated-sbom).
+- For [binary assets](#github-only-binary-releases), it lists the crate of `manifest` and its dependencies with the default features. If you build with other features, or if the files hold more than that crate, publish an SBOM that your project builds.
 
 To publish an SBOM that your project builds, set its path instead. For a crate, build it in `prepare-command`, at a Git-ignored path. For a binary release, build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
 
@@ -389,13 +391,25 @@ sbom = "target/release.spdx.json"
 
 The path is relative to the project root. The file is SPDX 2 JSON, or CycloneDX JSON with a `serialNumber`, of at most 16 MiB. A missing, larger or invalid file stops the release before anything is published, also in a dry run. A channel build that publishes no files needs no SBOM and attaches none.
 
-A release has one SBOM, which describes everything it publishes. If you publish [container images](#container-images), include the packages of their operating system. rcr cannot tell when they are missing.
+A release has one SBOM, which describes everything it publishes. If your project builds it and you publish [container images](#container-images), include the packages of their operating system. rcr cannot tell when they are missing.
 
 The SBOM is attached to the GitHub Release under its file name, so `destinations` must list `github`, with `crates-io` or `assets`. For a binary release it is listed in the inventory. If an `assets` pattern selects it too, it is attached once.
 
 An attached SBOM is never replaced, so a rerun that builds other bytes fails. If your project builds it, make the build reproducible: use a fixed serial number or document namespace, and the time in `SOURCE_DATE_EPOCH` instead of the current time. With `--archive`, rcr takes the SBOM from the directory of that archive.
 
 To sign it for each published file and image, see [Attest an SBOM](actions.md#attest-an-sbom).
+
+#### Images in a Generated SBOM
+
+rcr reads the packages from the image files, without Docker or a network connection.
+
+| Image | Listed |
+| --- | --- |
+| Alpine, Wolfi, Debian, Ubuntu, distroless, and others with apk or dpkg | The image in each repository, its operating system and every installed package. |
+| `FROM scratch` | The image in each repository. |
+| Fedora, Red Hat and other systems without apk or dpkg | The release stops, because rcr cannot read their packages. Publish an SBOM that your project builds. |
+
+rcr does not find programs, libraries or npm packages that a `Dockerfile` copies or downloads into the image. An image without an `os-release` file and a package database, such as `busybox`, counts as `FROM scratch`. If your images hold such files, publish an SBOM that your project builds.
 
 ### Container Images
 
