@@ -8,7 +8,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#96](https://github.com/dblock/rust-crate-release/pull/96): Generate the SBOM of a release of container images or binary assets with `sbom = { generate = "cyclonedx" }`, with the operating system packages of images that use apk or dpkg - [@dblock](https://github.com/dblock).
 - [#97](https://github.com/dblock/rust-crate-release/pull/97): Add your own CycloneDX files to a generated SBOM with `include`, for what rcr does not find itself, such as npm packages - [@dblock](https://github.com/dblock).
-- [#99](https://github.com/dblock/rust-crate-release/pull/99): Accept a glob, such as `**/package.json`, as the `file` of `[[version-references]]` and `[[release-references]]` - [@dblock](https://github.com/dblock).
+- [#99](https://github.com/dblock/rust-crate-release/pull/99), [#102](https://github.com/dblock/rust-crate-release/pull/102): Accept a glob, such as `**/package.json`, as the `file` of `[[version-references]]` and `[[release-references]]` - [@dblock](https://github.com/dblock).
 
 ### Changed
 

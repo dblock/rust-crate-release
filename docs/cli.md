@@ -313,7 +313,7 @@ pattern = '^  "version": "([^"]+)"'
 ```
 
 - `*` and `?` stop at `/`. `**` matches any number of directories, and must stand alone between slashes. `[ab]` and `{a,b}` work too. An existing file with exactly that name is not a glob.
-- Only files that Git tracks match, so `target/` and `node_modules/` stay out. A symlink that matches stops the release.
+- Only files that Git tracks match, so `target/` and `node_modules/` stay out. A file that a hook deletes does not match, and neither does one that it adds or renames, so the hook must set the version in that file. A symlink that matches stops the release.
 - Every matching file with a match of the pattern gets the version. The others are skipped, such as a `package.json` without a version, or a file that is not UTF-8 text.
 - A glob without a file, or without a match in any file, stops the release.
 - `**/*.md` also matches your changelog and upgrade guides, which name old versions. Choose a glob and a pattern that leave them alone.
