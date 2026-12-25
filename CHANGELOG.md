@@ -10,6 +10,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#97](https://github.com/dblock/rust-crate-release/pull/97): Add your own CycloneDX files to a generated SBOM with `include`, for what rcr does not find itself, such as npm packages - [@dblock](https://github.com/dblock).
 - [#99](https://github.com/dblock/rust-crate-release/pull/99): Accept a glob, such as `**/package.json`, as the `file` of `[[version-references]]` and `[[release-references]]` - [@dblock](https://github.com/dblock).
 
+### Changed
+
+- [#100](https://github.com/dblock/rust-crate-release/pull/100): List the features in the README, with a link to the section that explains each - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#95](https://github.com/dblock/rust-crate-release/pull/95): Stop a release before it publishes anything when a login variable of a container registry is not set. When a registry lets anyone read the repository, the release failed only at the image push, after the tag and the GitHub Release were published - [@dblock](https://github.com/dblock).

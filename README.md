@@ -120,14 +120,33 @@ next-version = "disabled"
 
 See [CLI and Configuration](docs/cli.md#configuration) for all settings, including [floating tags](docs/cli.md#floating-tags) such as `v1` and `v1.2`.
 
-## Extending the Workflow
+## Features
 
-- [Custom Hooks](docs/releases.md#custom-hooks) run your code before or after release steps.
+- [Trusted Publishing](docs/actions.md#configure-the-cratesio-publisher) publishes to crates.io without a stored token, and [`rcr bootstrap`](docs/cli.md#new-crate-setup) sets up a new crate.
+- [Changelogs](docs/changelogs.md) in Keep a Changelog or Intridea format, or the notes that GitHub generates, become the notes of the release.
+- [Dry Runs](docs/actions.md#dry-run-a-release) check a release without publishing it.
+- [Recovery](docs/recovery.md) continues a failed release without publishing twice.
+- [Several Crates per Release](docs/cli.md#several-crates-per-release) share one version.
+- [Version and Release References](docs/cli.md#version-and-release-references) keep the version in other files current, from 0.8.0 also with globs.
+- [Markdown Section Editing](docs/changelogs.md#rust-api) changes one section of a file from Rust.
+- [Next Development Version](docs/cli.md#next-version) is set after a release, or turned off.
+- [Floating Tags](docs/cli.md#floating-tags), such as `v1` and `v1.2`, follow the latest release.
 - [Semantic Releases](docs/semantic.md) choose versions from commit messages.
-- [Patch Branches](docs/cli.md#patch-branches) release from maintenance branches.
-- [GitHub-Only Binary Releases](docs/cli.md#github-only-binary-releases) ship installers or archives.
+- [Maintenance Branches](docs/cli.md#patch-branches) release patches of older versions.
+- [Prerelease Versions](docs/cli.md#prerelease-versions), such as `1.0.0-rc.1`, are marked as prereleases.
+- [Prerelease Channels](docs/cli.md#pre-release-channels) publish a build of every tested commit.
+- [GitHub-Only Releases](docs/cli.md#github-only-releases) skip crates.io.
+- [Release Assets](docs/cli.md#github-only-binary-releases), such as installers or archives, are attached to a GitHub-only release.
+- [Files Built Elsewhere](docs/cli.md#download-files-built-elsewhere), in other jobs, in earlier releases or on the web, become part of a binary release.
+- [Archive Checks](docs/cli.md#archive-contents) compare the files in the crate with Git before it is published.
 - [Container Images](docs/cli.md#container-images) publish to registries with a release.
-- [Pre-Release Channels](docs/cli.md#pre-release-channels) publish a build of every commit.
+- [Build Provenance](docs/actions.md#attest-build-provenance) can sign crates, release files and container images.
+- [SBOMs](docs/cli.md#sbom) list what is in a release. rcr uses yours or generates one for a crate, and from 0.8.0 also for container images and binary assets. It attaches the SBOM to the GitHub Release, and can [sign it](docs/actions.md#attest-an-sbom) for every published file and image.
+- [Verification](docs/cli.md#verify-options) checks a published release, and can check its signatures and its SBOM.
+- [Hooks](docs/releases.md#custom-hooks) and [Project Commands](docs/actions.md#customize-release-phases) run your code before or after release steps, or replace validation and the registry upload.
+- [Testing a Release](docs/releases.md#test-a-consumer-release) runs a whole release against a temporary repository and a local registry.
+- [Pinned Runners and Containers](docs/actions.md#run-on-a-pinned-runner-or-container) choose where the release job runs.
+- [Custom Jobs](docs/actions.md#custom-jobs-with-the-composite-action) use the composite action in your own workflow.
 
 ## Documentation
 
@@ -135,6 +154,7 @@ See [CLI and Configuration](docs/cli.md#configuration) for all settings, includi
 - [CLI and Configuration](docs/cli.md): local commands and every `rcr.toml` setting.
 - [Release Workflows](docs/releases.md), [Typed Workflows](docs/workflows.md), and [Release Providers](docs/providers.md): hooks and the Rust API.
 - [Changelog Editing](docs/changelogs.md) and [Semantic Release Analysis](docs/semantic.md): changelog formats and versioning.
+- SBOMs: [configure or generate one](docs/cli.md#sbom), [sign it](docs/actions.md#attest-an-sbom), and [verify it](docs/cli.md#verify-options).
 - [Cargo Packages and Registries](docs/cargo.md) and [GitHub Release Hosting](docs/hosting.md): what is published and where.
 - [Diagnostics and Recovery](docs/recovery.md): checking and retrying a failed release.
 - [Upgrading](UPGRADING.md): migration steps between versions.
