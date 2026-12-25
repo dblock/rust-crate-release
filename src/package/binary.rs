@@ -141,7 +141,14 @@ pub struct BinaryPackage {
     assets: Vec<String>,
     downloads: Vec<Download>,
     fetch: Option<Arc<dyn Fetch>>,
-    sbom: Option<PathBuf>,
+    sbom: Option<BinarySbom>,
+}
+
+#[derive(Clone, Debug)]
+enum BinarySbom {
+    Path(PathBuf),
+    /// Generated, with the image files that each repository gets, by its name and patterns.
+    Generated(Vec<(String, Vec<String>)>),
 }
 
 impl BinaryPackage {
@@ -195,7 +202,15 @@ impl BinaryPackage {
 
     /// Adds the SBOM that a hook, a download or `package_command` leaves at `path` to the assets.
     pub fn sbom(mut self, path: impl AsRef<Path>) -> Self {
-        self.sbom = Some(self.root.join(path));
+        self.sbom = Some(BinarySbom::Path(self.root.join(path)));
+        self
+    }
+
+    /// Generates the SBOM of the crate and of the images among the assets.
+    ///
+    /// `containers` has the name of each repository and the patterns of its image files.
+    pub(crate) fn generated_sbom(mut self, containers: Vec<(String, Vec<String>)>) -> Self {
+        self.sbom = Some(BinarySbom::Generated(containers));
         self
     }
 
@@ -267,7 +282,8 @@ impl PackageProject for BinaryPackage {
     }
     fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
         match &self.sbom {
-            Some(path) => artifact.with_sbom(sbom::filename(path)?),
+            Some(BinarySbom::Path(path)) => artifact.with_sbom(sbom::filename(path)?),
+            Some(BinarySbom::Generated(_)) => artifact.with_sbom(sbom::GENERATED),
             None => Ok(artifact),
         }
     }
@@ -340,24 +356,14 @@ impl PackageProject for BinaryPackage {
                 "each binary asset pattern must match a regular file",
             ));
         }
-        if let Some(sbom) = &self.sbom {
+        if let Some(BinarySbom::Path(sbom)) = &self.sbom {
             Sbom::open(sbom)?;
             selected.insert(sbom.clone());
         }
         let mut records = Vec::new();
         let inventory = self.artifact_filename(&metadata.name, &metadata.version);
         let mut names = BTreeSet::new();
-        for source in selected {
-            if !dunce::canonicalize(&source)?.starts_with(&self.root) {
-                return Err(Error::invalid(
-                    "binary assets must stay inside the repository",
-                ));
-            }
-            let filename = source
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::invalid("non-UTF-8 asset filename"))?
-                .to_owned();
+        let mut retain = |filename: String, bytes: &[u8]| -> Result {
             if filename == inventory
                 || matches!(
                     filename.as_str(),
@@ -371,7 +377,6 @@ impl PackageProject for BinaryPackage {
             {
                 return Err(Error::invalid("binary assets have colliding filenames"));
             }
-            let bytes = regular(&source)?;
             let destination = directory.join(&filename);
             match OpenOptions::new()
                 .write(true)
@@ -379,7 +384,7 @@ impl PackageProject for BinaryPackage {
                 .open(&destination)
             {
                 Ok(mut file) => {
-                    file.write_all(&bytes)?;
+                    file.write_all(bytes)?;
                     file.sync_all()?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -393,9 +398,53 @@ impl PackageProject for BinaryPackage {
             }
             records.push(AssetRecord {
                 filename,
-                checksum: checksum(&bytes),
+                checksum: checksum(bytes),
                 size: bytes.len() as u64,
             });
+            Ok(())
+        };
+        let containers = match &self.sbom {
+            Some(BinarySbom::Generated(containers)) => containers
+                .iter()
+                .map(|(name, patterns)| Ok((name, crate::container::host::glob_set(patterns)?)))
+                .collect::<Result<_>>()?,
+            _ => Vec::new(),
+        };
+        let mut images = Vec::new();
+        for source in selected {
+            if !dunce::canonicalize(&source)?.starts_with(&self.root) {
+                return Err(Error::invalid(
+                    "binary assets must stay inside the repository",
+                ));
+            }
+            let filename = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::invalid("non-UTF-8 asset filename"))?
+                .to_owned();
+            let bytes = regular(&source)?;
+            // Each repository that gets the file has its own image in the SBOM.
+            for (name, _) in containers
+                .iter()
+                .filter(|(_, patterns)| patterns.is_match(&filename))
+            {
+                images.push(
+                    sbom::cyclonedx::ContainerImage::read(name, &metadata.version, &bytes)
+                        .map_err(|error| error.context(format!("describing {filename}")))?,
+                );
+            }
+            retain(filename, &bytes)?;
+        }
+        if matches!(self.sbom, Some(BinarySbom::Generated(_))) {
+            let bytes = sbom::cyclonedx::generate(
+                &self.package.manifest,
+                std::slice::from_ref(&metadata.name),
+                &images,
+                epoch,
+            )?;
+            retain(sbom::GENERATED.to_owned(), &bytes)?;
+            // Refuses one that is too large to attest.
+            Sbom::open(&directory.join(sbom::GENERATED))?;
         }
         let manifest = AssetManifest {
             name: metadata.name,

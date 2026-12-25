@@ -1,6 +1,8 @@
 # Upgrading
 
-## 0.7.0 to 0.7.1
+## 0.7.0 to 0.8.0
+
+[#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.
 
 [#95](https://github.com/dblock/rust-crate-release/pull/95) stops a release, a dry run and `rcr prepare` of a stable version when a login variable of a `[[containers]]` table is not set. Before, a registry that lets anyone read a public repository, such as Docker Hub, let them continue without a login. Set the variables, also for a dry run in a fork. `rcr verify` still needs no login for a public image.
 

@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#96](https://github.com/dblock/rust-crate-release/pull/96): Generate the SBOM of a release of container images or binary assets with `sbom = { generate = "cyclonedx" }`, with the operating system packages of images that use apk or dpkg - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#95](https://github.com/dblock/rust-crate-release/pull/95): Stop a release before it publishes anything when a login variable of a container registry is not set. When a registry lets anyone read the repository, the release failed only at the image push, after the tag and the GitHub Release were published - [@dblock](https://github.com/dblock).

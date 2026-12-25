@@ -53,7 +53,7 @@ impl Target {
     }
 }
 
-fn glob_set(patterns: &[String]) -> Result<GlobSet> {
+pub(crate) fn glob_set(patterns: &[String]) -> Result<GlobSet> {
     let mut images = GlobSetBuilder::new();
     for pattern in patterns {
         images.add(Glob::new(pattern).map_err(|error| {

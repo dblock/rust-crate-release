@@ -26,6 +26,7 @@
 
 pub mod archive;
 pub mod host;
+pub(crate) mod packages;
 pub mod registry;
 pub mod tags;
 

@@ -502,7 +502,7 @@ Leave out `--signer-workflow` if your own workflow runs the composite action, be
 
 ### Attest an SBOM
 
-`attestations: sbom` signs the [SBOM](cli.md#sbom) of the release for every published file and container image, so that anyone can check which SBOM belongs to a file. It needs rcr 0.7.0 or later. Set the `sbom` key in `rcr.toml` first, such as `sbom = { generate = "cyclonedx" }` for a crate. Without it, the release stops before it changes anything. The permissions are the same as for build provenance, and the kinds are independent, so name both to get both:
+`attestations: sbom` signs the [SBOM](cli.md#sbom) of the release for every published file and container image, so that anyone can check which SBOM belongs to a file. It needs rcr 0.7.0 or later, and 0.8.0 to generate the SBOM of container images or binary assets. Set the `sbom` key in `rcr.toml` first, such as `sbom = { generate = "cyclonedx" }`. Without it, the release stops before it changes anything. The permissions are the same as for build provenance, and the kinds are independent, so name both to get both:
 
 ```yaml
     with:

@@ -1,4 +1,4 @@
-//! A CycloneDX SBOM of released crates, from `cargo-cyclonedx`.
+//! A CycloneDX SBOM of released crates, from `cargo-cyclonedx`, and of the images released with them.
 
 use super::*;
 use cargo_cyclonedx::SbomGenerator;
@@ -10,12 +10,16 @@ use std::ffi::OsStr;
 /// The times in seconds that an SBOM can have: the years 1970 to 9999.
 const SOURCE_DATES: std::ops::RangeInclusive<i64> = 0..=253_402_300_799;
 
-/// Describes the crates `names`, of which the first names the release, and all their dependencies.
+/// How the package URL of a crate on crates.io starts.
+const PACKAGE_URL: &str = "pkg:cargo/";
+
+/// Describes the crates `names`, of which the first names the release, all their dependencies, and `images`.
 ///
 /// The same commit gives the same bytes in any directory.
 pub(crate) fn generate(
     manifest: &Path,
     names: &[String],
+    images: &[ContainerImage],
     source_date_epoch: i64,
 ) -> Result<Vec<u8>> {
     check_source_date(std::env::var_os("SOURCE_DATE_EPOCH").as_deref())?;
@@ -68,6 +72,7 @@ pub(crate) fn generate(
     let local = local_references(&serde_json::from_slice(&output)?)?;
     remove_local_paths(&mut document, &local);
     remove_credentials(&mut document);
+    add_images(&mut document, images);
     let time = SOURCE_DATES
         .contains(&source_date_epoch)
         .then(|| chrono::DateTime::from_timestamp(source_date_epoch, 0))
@@ -101,6 +106,139 @@ fn check_source_date(value: Option<&OsStr>) -> Result {
     Err(Error::invalid(
         "SOURCE_DATE_EPOCH in the environment is not a time in seconds; unset it to generate the SBOM",
     ))
+}
+
+/// An image as the SBOM describes it: a component, and one for its operating system and each of its packages.
+pub(crate) struct ContainerImage {
+    component: Value,
+    contents: Vec<Value>,
+}
+
+impl ContainerImage {
+    /// Reads the image in `file`, which a release of `version` publishes to `repository`.
+    pub(crate) fn read(repository: &str, version: &Version, file: &[u8]) -> Result<Self> {
+        let image = crate::container::archive::read(file)?;
+        let mut platform = format!("{}/{}", image.os, image.architecture);
+        if let Some(variant) = &image.variant {
+            platform = format!("{platform}/{variant}");
+        }
+        let purl = format!(
+            "pkg:oci/{}@{}?arch={}&repository_url={}",
+            encode(repository.rsplit('/').next().unwrap_or(repository)),
+            image.manifest()?.digest,
+            encode(&image.architecture),
+            encode(repository)
+        );
+        let component = json!({
+            "type": "container",
+            "bom-ref": purl,
+            "name": repository,
+            "version": version.to_string(),
+            "description": format!("Container image for {platform}"),
+            "purl": purl,
+        });
+        let mut contents = Vec::new();
+        if let Some(system) = crate::container::packages::system(&image)? {
+            let version = system.version.as_deref();
+            // Scanners choose their vulnerability list by this name and version.
+            let distribution = version.map_or_else(
+                || system.id.clone(),
+                |version| format!("{}-{version}", system.id),
+            );
+            let mut component = json!({
+                "type": "operating-system",
+                "bom-ref": format!("os/{distribution}"),
+                "name": system.id,
+            });
+            if let Some(version) = version {
+                component["version"] = version.into();
+            }
+            contents.push(component);
+            for package in &system.packages {
+                let mut purl = format!(
+                    "pkg:{}/{}/{}@{}?arch={}&distro={}",
+                    package.kind,
+                    encode(&system.id),
+                    // Package URLs of both kinds have lowercase names.
+                    encode(&package.name.to_lowercase()),
+                    encode(&package.version),
+                    encode(&package.architecture),
+                    encode(&distribution)
+                );
+                if let Some(source) = &package.source {
+                    purl = format!("{purl}&upstream={}", encode(source));
+                }
+                let mut component = json!({
+                    "type": "library",
+                    "bom-ref": purl,
+                    "name": package.name,
+                    "version": package.version,
+                    "purl": purl,
+                });
+                if let Some(license) = &package.license {
+                    // A distribution does not promise a valid SPDX expression.
+                    component["licenses"] = json!([{"license": {"name": license}}]);
+                }
+                contents.push(component);
+            }
+        }
+        Ok(Self {
+            component,
+            contents,
+        })
+    }
+}
+
+/// Encodes a part of a package URL.
+fn encode(part: &str) -> String {
+    let mut encoded = String::new();
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || b".-_~:".contains(&byte) {
+            encoded.push(byte.into());
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Adds the images, on which the main component depends, and what they contain.
+///
+/// Images with the same package share its component.
+fn add_images(document: &mut Value, images: &[ContainerImage]) {
+    if images.is_empty() {
+        return;
+    }
+    let reference = |component: &Value| text(&component["bom-ref"]);
+    let root = reference(&document["metadata"]["component"]);
+    let mut components: BTreeMap<String, Value> = take_array(&mut document["components"])
+        .into_iter()
+        .map(|component| (reference(&component), component))
+        .collect();
+    let mut dependencies: BTreeMap<String, BTreeSet<String>> =
+        take_array(&mut document["dependencies"])
+            .into_iter()
+            .map(|mut dependency| {
+                let references = take_array(&mut dependency["dependsOn"]);
+                (
+                    text(&dependency["ref"]),
+                    references.iter().map(text).collect(),
+                )
+            })
+            .collect();
+    for image in images {
+        let name = reference(&image.component);
+        dependencies
+            .entry(root.clone())
+            .or_default()
+            .insert(name.clone());
+        dependencies.insert(name, image.contents.iter().map(reference).collect());
+        for component in image.contents.iter().chain([&image.component]) {
+            components.insert(reference(component), component.clone());
+        }
+    }
+    document["components"] = components.into_values().collect();
+    document["dependencies"] = dependencies_of(dependencies);
 }
 
 /// The name and version of a package.
@@ -266,7 +404,12 @@ fn merge(mut documents: Vec<Value>) -> Value {
         components.insert(text(&component["bom-ref"]), component);
     }
     merged["components"] = components.into_values().collect();
-    merged["dependencies"] = dependencies
+    merged["dependencies"] = dependencies_of(dependencies);
+    merged
+}
+
+fn dependencies_of(dependencies: BTreeMap<String, BTreeSet<String>>) -> Value {
+    dependencies
         .into_iter()
         .map(|(reference, references)| {
             if references.is_empty() {
@@ -275,11 +418,13 @@ fn merge(mut documents: Vec<Value>) -> Value {
                 json!({"ref": reference, "dependsOn": references})
             }
         })
-        .collect();
-    merged
+        .collect()
 }
 
-/// Maps the ID of each package without a registry or Git source, which contains its path, to a package URL.
+/// Maps the ID of each package without a registry or Git source, which contains its path, to another reference.
+///
+/// That is the package URL of a crate that may be published to crates.io. Such a URL means crates.io, where another crate
+/// can have the name of one that is never published, so that one has only its name and version.
 fn local_references(metadata: &Value) -> Result<BTreeMap<String, String>> {
     metadata["packages"]
         .as_array()
@@ -287,10 +432,15 @@ fn local_references(metadata: &Value) -> Result<BTreeMap<String, String>> {
         .iter()
         .filter(|package| package["source"].is_null())
         .map(|package| {
+            let registry = if validate_publish(package).is_ok() {
+                PACKAGE_URL
+            } else {
+                ""
+            };
             Ok((
                 required_string(package, "id")?.to_owned(),
                 format!(
-                    "pkg:cargo/{}@{}",
+                    "{registry}{}@{}",
                     required_string(package, "name")?,
                     required_string(package, "version")?
                 ),
@@ -300,9 +450,19 @@ fn local_references(metadata: &Value) -> Result<BTreeMap<String, String>> {
 }
 
 /// Replaces checkout paths, which differ between machines and mean nothing to a reader of the SBOM.
+///
+/// Crates that are never published to crates.io, with their libraries and binaries, lose their package URL.
 fn remove_local_paths(value: &mut Value, local: &BTreeMap<String, String>) {
     match value {
         Value::Object(fields) => {
+            let unpublished = fields
+                .get("bom-ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| local.get(package_id(reference)))
+                .is_some_and(|name| !name.starts_with(PACKAGE_URL));
+            if unpublished {
+                fields.remove("purl");
+            }
             for (name, field) in fields {
                 match (name.as_str(), field) {
                     ("bom-ref" | "ref", Value::String(reference)) => rename(reference, local),
@@ -416,9 +576,13 @@ fn without_credentials(url: &str) -> String {
     }
 }
 
+/// The package ID in a reference. The library and binaries of a package add ` bin-target-` and a number to it.
+fn package_id(reference: &str) -> &str {
+    reference.split(" bin-target-").next().unwrap_or_default()
+}
+
 fn rename(reference: &mut String, local: &BTreeMap<String, String>) {
-    // The library and binaries of a package have its ID followed by ` bin-target-` and a number.
-    let id = reference.split(" bin-target-").next().unwrap_or_default();
+    let id = package_id(reference);
     if let Some(name) = local.get(id) {
         *reference = format!("{name}{}", &reference[id.len()..]);
     }
