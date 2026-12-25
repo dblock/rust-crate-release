@@ -1,5 +1,9 @@
 # Upgrading
 
+## 0.7.0 to 0.7.1
+
+[#95](https://github.com/dblock/rust-crate-release/pull/95) stops a release, a dry run and `rcr prepare` of a stable version when a login variable of a `[[containers]]` table is not set. Before, a registry that lets anyone read a public repository, such as Docker Hub, let them continue without a login. Set the variables, also for a dry run in a fork. `rcr verify` still needs no login for a public image.
+
 ## 0.6.0 to 0.7.0
 
 [#84](https://github.com/dblock/rust-crate-release/pull/84) attests container images with `attestations: build-provenance`, which covered only files before. Workflows and `rcr.toml` need no change, except in these cases:

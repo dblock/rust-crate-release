@@ -22,6 +22,7 @@ pub struct Target {
     name: String,
     registry: Arc<dyn Registry>,
     images: GlobSet,
+    missing: Vec<String>,
 }
 
 impl Target {
@@ -40,7 +41,15 @@ impl Target {
             name: name.into(),
             registry,
             images: glob_set(patterns)?,
+            missing: Vec::new(),
         })
+    }
+
+    /// Names the variables of the login that aren't set, for which the check before a release fails.
+    #[must_use]
+    pub(crate) fn missing_variables(mut self, names: &[&str]) -> Self {
+        self.missing = names.iter().map(|&name| name.to_owned()).collect();
+        self
     }
 }
 
@@ -148,10 +157,18 @@ impl ReleaseHost for ContainerReleaseHost {
     }
 
     /// Reads every image and each registry before anything is published, so a dry run finds an
-    /// unreadable image, an unreachable registry, or a version tag that holds another index.
+    /// unreadable image, a missing login, an unreachable registry, or a version tag that holds
+    /// another index.
     fn check(&self, release: &Release, artifact: &Artifact) -> Result {
         self.inner.check(release, artifact)?;
         self.each(artifact, |target, images| {
+            // Some registries let anyone read a public repository, so reading it proves no login.
+            if super::tags::is_stable(release.version()) && !target.missing.is_empty() {
+                return Err(Error::invalid(format!(
+                    "set {} to log in to the registry",
+                    target.missing.join(" and ")
+                )));
+            }
             super::check(&*target.registry, images, release.version())
         })
     }
@@ -343,6 +360,48 @@ mod tests {
                 .contains("no retained file is a container image"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_check_refuses_a_missing_login_that_reading_the_registry_does_not_show() {
+        let (_directory, artifact, release) = release();
+        let registry = Arc::new(Memory::default());
+        let host = ContainerReleaseHost::new(
+            Arc::new(Recording::default()),
+            vec![
+                target("docker.io/o/a", &registry).missing_variables(&["USER", "TOKEN"]),
+                target("quay.io/o/a", &registry).missing_variables(&["QUAY_TOKEN"]),
+                target("ghcr.io/o/a", &registry),
+            ],
+        );
+        let message = host
+            .check(&release, &artifact)
+            .expect_err("no login")
+            .to_string();
+        assert!(message.contains("2 of 3 registries"), "{message}");
+        assert!(
+            message.contains("docker.io/o/a: set USER and TOKEN to log in to the registry"),
+            "{message}"
+        );
+        assert!(
+            message.contains("quay.io/o/a: set QUAY_TOKEN to log in to the registry"),
+            "{message}"
+        );
+        // Verification only reads, so it needs no login.
+        let verified = host
+            .verify(&release, "commit", "notes", &artifact)
+            .expect_err("unpublished");
+        assert!(!verified.to_string().contains("log in"), "{verified}");
+        // A prerelease publishes no image.
+        let prerelease = Release::new(
+            "product",
+            semver::Version::parse("1.2.3-rc.1").expect("a version"),
+            semver::Version::new(1, 2, 3),
+            "a".repeat(40),
+            "2026/12/15",
+        )
+        .expect("a release");
+        host.check(&prerelease, &artifact).expect("checks");
     }
 
     #[test]

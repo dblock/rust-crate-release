@@ -387,6 +387,27 @@ impl ContainerTarget {
         };
         Some(crate::container::registry::Credentials::new(user?, token?))
     }
+
+    /// The variables of the login that aren't set, so a release can stop before it publishes.
+    fn missing_variables(&self, value: impl Fn(&str) -> Option<String>) -> Vec<&str> {
+        let unset = |name: &str| value(name).is_none_or(|value| value.is_empty());
+        match (self.auth, &self.username_variable, &self.token_variable) {
+            (ContainerAuth::Variables, Some(user), Some(token)) => [user.as_str(), token]
+                .into_iter()
+                .filter(|name| unset(name))
+                .collect(),
+            _ => {
+                let mut missing = Vec::new();
+                if unset("GITHUB_ACTOR") {
+                    missing.push("GITHUB_ACTOR");
+                }
+                if unset("GH_TOKEN") && unset("GITHUB_TOKEN") {
+                    missing.push("GITHUB_TOKEN");
+                }
+                missing
+            }
+        }
+    }
 }
 
 impl Destination {
@@ -2492,14 +2513,17 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             })?;
         let mut targets = Vec::new();
         for container in &config.containers {
-            targets.push(crate::container::host::Target::new(
-                container.name(),
-                Arc::new(container_registry(
-                    container,
-                    cli.test_container_registry.as_deref(),
-                )?),
-                &container.images,
-            )?);
+            targets.push(
+                crate::container::host::Target::new(
+                    container.name(),
+                    Arc::new(container_registry(
+                        container,
+                        cli.test_container_registry.as_deref(),
+                    )?),
+                    &container.images,
+                )?
+                .missing_variables(&container.missing_variables(|name| std::env::var(name).ok())),
+            );
         }
         workflow.components.host = Some(Arc::new(
             crate::container::host::ContainerReleaseHost::new(inner, targets),
@@ -3032,6 +3056,57 @@ mod tests {
             Some("RCR_TEST_CONTAINER_TOKEN_UNSET"),
         );
         assert!(half.credentials().is_none());
+    }
+
+    #[test]
+    fn a_container_names_the_login_variables_that_are_not_set() {
+        let container = |auth, user: Option<&str>, token: Option<&str>| ContainerTarget {
+            registry: "ghcr.io".to_owned(),
+            repository: "image".to_owned(),
+            images: vec!["*".to_owned()],
+            auth,
+            username_variable: user.map(str::to_owned),
+            token_variable: token.map(str::to_owned),
+        };
+        let variables = container(ContainerAuth::Variables, Some("USER"), Some("TOKEN"));
+        let github = container(ContainerAuth::GithubToken, None, None);
+        // `EMPTY` lists variables that are set without a value.
+        for (target, set, empty, missing) in [
+            (&variables, vec![], vec![], vec!["USER", "TOKEN"]),
+            (&variables, vec!["USER"], vec!["TOKEN"], vec!["TOKEN"]),
+            (&variables, vec!["TOKEN"], vec![], vec!["USER"]),
+            (&variables, vec!["USER", "TOKEN"], vec![], vec![]),
+            (
+                &github,
+                vec![],
+                vec![],
+                vec!["GITHUB_ACTOR", "GITHUB_TOKEN"],
+            ),
+            (
+                &github,
+                vec!["GITHUB_ACTOR"],
+                vec!["GH_TOKEN"],
+                vec!["GITHUB_TOKEN"],
+            ),
+            (&github, vec!["GITHUB_ACTOR", "GH_TOKEN"], vec![], vec![]),
+            (
+                &github,
+                vec!["GITHUB_ACTOR", "GITHUB_TOKEN"],
+                vec!["GH_TOKEN"],
+                vec![],
+            ),
+        ] {
+            let value = |name: &str| {
+                if set.contains(&name) {
+                    Some("value".to_owned())
+                } else {
+                    empty.contains(&name).then(String::new)
+                }
+            };
+            assert_eq!(target.missing_variables(value), missing);
+            // Without a missing variable there is a login, and the other way around.
+            assert_eq!(target.credentials_from(value).is_some(), missing.is_empty());
+        }
     }
 
     #[test]

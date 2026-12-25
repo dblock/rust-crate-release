@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- [#95](https://github.com/dblock/rust-crate-release/pull/95): Stop a release before it publishes anything when a login variable of a container registry is not set. When a registry lets anyone read the repository, the release failed only at the image push, after the tag and the GitHub Release were published - [@dblock](https://github.com/dblock).
+
 ## [0.7.0] - 2026-12-25
 
 ### Added

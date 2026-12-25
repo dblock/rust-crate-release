@@ -425,11 +425,11 @@ Each `images` pattern is a glob for retained asset names. Each file is one platf
 | `auth` | Login |
 | --- | --- |
 | `github-token` (default) | `GITHUB_ACTOR` with `GH_TOKEN` or `GITHUB_TOKEN`. Only for `ghcr.io`, in any letter case and without a port, so no other registry gets the token. |
-| `variables` | The user name and password or token in the variables named by `username-variable` and `token-variable`. If unset, rcr tries without credentials, which a push refuses. |
+| `variables` | The user name and password or token in the variables named by `username-variable` and `token-variable`. |
 
-A stable version is tagged `X.Y.Z`, `X.Y` and `latest`. `X.Y` and `latest` never move to an older version. Prereleases and channel builds publish no image. A version tag with another image is never replaced.
+A stable version is tagged `X.Y.Z`, `X.Y` and `latest`. `X.Y` and `latest` never move to an older version. Prereleases and channel builds publish no image, so they need no login. A version tag with another image is never replaced.
 
-Images are published after the GitHub Release and read back. Repositories are independent: a failure does not stop the others, and running again writes only what is missing. A dry run and `rcr prepare` read the images and each repository's tags, but cannot prove that a token may push. The first real release tests that, and the package's visibility on the registry.
+Images are published after the GitHub Release and read back. Repositories are independent: a failure does not stop the others, and running again writes only what is missing. A dry run and `rcr prepare` need the login too, and stop if one of its variables is not set. They read the images and each repository's tags, but cannot prove that a token may push. The first real release tests that, and the package's visibility on the registry.
 
 ### Download Files Built Elsewhere
 

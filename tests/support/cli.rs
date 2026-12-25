@@ -121,6 +121,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("GitHub-Only Binary Actions", check_binary_actions),
         ("GitHub-Only Binary Downloads", check_binary_downloads),
         ("GitHub-Only Container Images", check_container_images),
+        ("Missing Container Login", check_missing_container_login),
         ("Prerelease Channel Build", check_channel),
     ];
     #[cfg(unix)]
@@ -686,8 +687,8 @@ fn image_file(architecture: &str) -> Result<Vec<u8>> {
     Ok(builder.into_inner()?)
 }
 
-/// Attests container images by the digest that the registry then holds, and verifies them by it.
-fn check_container_images(binary: &Path) -> Result {
+/// A project that publishes a container image, and the digest of its index.
+fn container_project() -> Result<(GitProject, String)> {
     use rust_crate_release::container::archive;
 
     let fixture = binary_project()?;
@@ -716,6 +717,38 @@ fn check_container_images(binary: &Path) -> Result {
         ),
     )?;
     commit(root)?;
+    Ok((fixture, digest))
+}
+
+/// A registry can let anyone read it and still refuse the push, after the GitHub Release is published.
+fn check_missing_container_login(binary: &Path) -> Result {
+    let (fixture, _) = container_project()?;
+    let registry = registry::Registry::new()?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let output = binary_command(binary, &fixture)
+        .arg("--test-container-registry")
+        .arg(&registry.endpoint)
+        .env_remove("FIXTURE_USER")
+        .env("FIXTURE_TOKEN", "")
+        .env("GITHUB_OUTPUT", &outputs)
+        .args(["actions", "prepare"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(
+            "registry.example/fixture/widget: set FIXTURE_USER and FIXTURE_TOKEN to log in"
+        ),
+        "{error}"
+    );
+    assert_eq!(git_text(fixture.root(), &["tag", "--list"])?, "");
+    Ok(())
+}
+
+/// Attests container images by the digest that the registry then holds, and verifies them by it.
+fn check_container_images(binary: &Path) -> Result {
+    let (fixture, digest) = container_project()?;
     let registry = registry::Registry::new()?;
     let outputs = fixture.temporary_directory().join("action-output");
     fs::write(&outputs, "")?;
@@ -724,6 +757,8 @@ fn check_container_images(binary: &Path) -> Result {
         command
             .arg("--test-container-registry")
             .arg(&registry.endpoint)
+            .env("FIXTURE_USER", "user")
+            .env("FIXTURE_TOKEN", "token")
             .env("GITHUB_OUTPUT", &outputs);
         command
     };
@@ -794,6 +829,9 @@ fn check_container_images(binary: &Path) -> Result {
         let (path, log) = fake_gh(&fixture, Some(&directory.join("product.spdx.json")))?;
         let verify = |unattested: &str, other_sbom: &str| {
             action()
+                // Verification only reads, so it needs no login for a public image.
+                .env_remove("FIXTURE_USER")
+                .env_remove("FIXTURE_TOKEN")
                 .env("PATH", &path)
                 .env("RCR_FIXTURE_UNATTESTED", unattested)
                 .env("RCR_FIXTURE_OTHER_SBOM", other_sbom)
