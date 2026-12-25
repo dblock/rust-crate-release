@@ -529,7 +529,7 @@ permissions:
   packages: write
 ```
 
-The first push creates the package. Link it to the repository and set its visibility in the package settings. For another registry, set the login variables named in `rcr.toml` in the job's `env`, not one step, since preparation and preflight read the registry too.
+The first push creates the package. Link it to the repository and set its visibility in the package settings. For another registry, set the login variables named in `rcr.toml` in the job's `env`, not one step, because preparation needs them too. A release or dry run of a stable version stops before it publishes anything if one of them is not set.
 
 To attest the images before they are pushed, set [`attestations`](#attest-build-provenance).
 
