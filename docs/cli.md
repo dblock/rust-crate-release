@@ -7,7 +7,7 @@ Releasing from GitHub Actions needs only [README Usage](../README.md#usage). Thi
 Install rcr with Rust 1.99.1 or later:
 
 ```sh
-cargo install --locked rust-crate-release --version 0.7.0
+cargo install --locked rust-crate-release --version 0.8.0
 ```
 
 To install a reviewed checkout instead, run `cargo install --locked --path .`.
