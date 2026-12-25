@@ -8,6 +8,28 @@
 
 [#95](https://github.com/dblock/rust-crate-release/pull/95) stops a release, a dry run and `rcr prepare` of a stable version when a login variable of a `[[containers]]` table is not set. Before, a registry that lets anyone read a public repository, such as Docker Hub, let them continue without a login. Set the variables, also for a dry run in a fork. `rcr verify` still needs no login for a public image.
 
+[#101](https://github.com/dblock/rust-crate-release/pull/101) stops a release, a dry run and `rcr prepare` when a `[[version-references]]` or `[[release-references]]` entry sets a version in a file in `.github/workflows`. The token of a workflow cannot push that change. The rule also applies to `rcr set-version` and to a release from your own machine, where the push could work before. A `[[release-references]]` entry stops only stable versions, because others do not use it. Remove the entry, and update the version in the workflow with a pull request after the release.
+
+Before:
+
+```toml
+[[release-references]]
+file = ".github/workflows/install.yml"
+pattern = 'widget@([0-9.]+)'
+
+[[release-references]]
+file = "README.md"
+pattern = 'widget@([0-9.]+)'
+```
+
+After:
+
+```toml
+[[release-references]]
+file = "README.md"
+pattern = 'widget@([0-9.]+)'
+```
+
 ## 0.6.0 to 0.7.0
 
 [#84](https://github.com/dblock/rust-crate-release/pull/84) attests container images with `attestations: build-provenance`, which covered only files before. Workflows and `rcr.toml` need no change, except in these cases:

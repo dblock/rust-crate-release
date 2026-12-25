@@ -17,6 +17,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - [#95](https://github.com/dblock/rust-crate-release/pull/95): Stop a release before it publishes anything when a login variable of a container registry is not set. When a registry lets anyone read the repository, the release failed only at the image push, after the tag and the GitHub Release were published - [@dblock](https://github.com/dblock).
+- [#101](https://github.com/dblock/rust-crate-release/pull/101): Stop a release before it publishes anything when a reference sets a version in a file in `.github/workflows`. GitHub refuses the push of such a change, which came after the publication - [@dblock](https://github.com/dblock).
 
 ## [0.7.0] - 2026-12-25
 

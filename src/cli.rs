@@ -1062,6 +1062,11 @@ impl Reference {
                     self.pattern
                 ))
             })?;
+        if is_workflow(file) {
+            return Err(Error::invalid(format!(
+                "reference file {file} is a workflow, which the token of a workflow cannot push; remove the reference"
+            )));
+        }
         write_changed(root, file, &source, &updated)
     }
 
@@ -1110,11 +1115,7 @@ impl Reference {
                 )
             }));
         }
-        // Also when the file has this version already: the next one would change it after the publication.
-        if let Some((file, ..)) = edits
-            .iter()
-            .find(|(file, ..)| file.starts_with(".github/workflows/"))
-        {
+        if let Some((file, ..)) = edits.iter().find(|(file, ..)| is_workflow(file)) {
             return Err(Error::invalid(format!(
                 "reference file {name} sets a version in {file}, which the token of a workflow cannot push; use a glob that does not match it"
             )));
@@ -1160,6 +1161,12 @@ impl Reference {
         }
         Ok(Some(updated))
     }
+}
+
+/// GitHub refuses a push that changes a workflow with the token of a workflow.
+/// A reference to one stops also when it has the version already, because a later version would change it.
+fn is_workflow(file: &str) -> bool {
+    Path::new(file).starts_with(".github/workflows")
 }
 
 /// Writing through a link could change a file outside the release, which Git would never commit.
@@ -2979,6 +2986,11 @@ mod tests {
             "reference file **/*.yml sets a version in .github/workflows/release.yml, which the token of a workflow cannot push; use a glob that does not match it"
         );
         assert_eq!(read("web/app.yml"), "\"version\": \"0.1.0\"\n");
+        assert_eq!(
+            error(".github/workflows/release.yml"),
+            "reference file .github/workflows/release.yml is a workflow, which the token of a workflow cannot push; remove the reference"
+        );
+        assert_eq!(read(".github/workflows/release.yml"), version(4));
         for file in ["*.toml", "node_modules/*.json"] {
             assert_eq!(
                 error(file),

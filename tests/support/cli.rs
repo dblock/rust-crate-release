@@ -3545,6 +3545,41 @@ fn check_version_references(binary: &Path) -> Result {
         "{}",
         String::from_utf8_lossy(&failed.stderr)
     );
+    // A reference to a workflow stops before anything is published.
+    fs::write(root.join("README.md"), "release-fixture = \"0.1.1\"\n")?;
+    fs::create_dir_all(root.join(".github/workflows"))?;
+    fs::write(
+        root.join(".github/workflows/install.yml"),
+        "version: 0.1.2\n",
+    )?;
+    let mut configuration = fs::read_to_string(root.join("rcr.toml"))?;
+    configuration.push_str("\n[[version-references]]\nfile = \".github/workflows/install.yml\"\npattern = \"^version: (.+)$\"\n");
+    fs::write(root.join("rcr.toml"), configuration)?;
+    commit(root)?;
+    let remote_refs = || -> Result<Vec<u8>> {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(["ls-remote", "origin"])
+            .output()?;
+        assert!(output.status.success());
+        Ok(output.stdout)
+    };
+    let refs = remote_refs()?;
+    let failed = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .arg("release")
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("reference file .github/workflows/install.yml is a workflow"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(remote_refs()?, refs);
+    assert!(registry.join("release-fixture-0.1.1.crate").is_file());
+    assert!(!registry.join("release-fixture-0.1.2.crate").exists());
     Ok(())
 }
 

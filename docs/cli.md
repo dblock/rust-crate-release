@@ -302,7 +302,7 @@ pattern = 'widget = "([^"]+)"'
 - `version-references` follow the package version: the release version, then the next development version.
 - `release-references` are set to stable releases only. A prerelease or a channel build leaves them alone.
 
-A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
+A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. A match in a file in `.github/workflows` stops the release, also in a dry run, because the token of a workflow cannot push a change to it. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
 
 When the same version is in many files, `file` can be a glob:
 
@@ -316,7 +316,6 @@ pattern = '^  "version": "([^"]+)"'
 - Only files that Git tracks match, so `target/` and `node_modules/` stay out. A symlink that matches stops the release.
 - Every matching file with a match of the pattern gets the version. The others are skipped, such as a `package.json` without a version, or a file that is not UTF-8 text.
 - A glob without a file, or without a match in any file, stops the release.
-- A glob match in a file in `.github/workflows` stops the release, also in a dry run, because the token of a workflow cannot push a change to it.
 - `**/*.md` also matches your changelog and upgrade guides, which name old versions. Choose a glob and a pattern that leave them alone.
 
 Because files are skipped, a glob cannot prove that every file is covered. The output of a release or a [dry run](actions.md#dry-run-a-release) names the files that were set and the ones that were skipped. Use one entry per file when each of them must have the version.
