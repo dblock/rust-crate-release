@@ -22,7 +22,7 @@ See also [npm-package-release](https://github.com/dblock/npm-package-release), [
 Releasing from GitHub Actions needs only a Cargo project on GitHub, because the workflow installs `rcr`. To run `rcr` on your machine, install it with Rust 1.99.1 or later:
 
 ```sh
-cargo install --locked rust-crate-release --version 0.6.0
+cargo install --locked rust-crate-release --version 0.7.0
 ```
 
 ## Usage
@@ -48,9 +48,9 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.7.0
     with:
-      tool-ref: v0.6.0
+      tool-ref: v0.7.0
 ```
 
 Commit this file and `Cargo.lock` to your default branch, even for a library.
