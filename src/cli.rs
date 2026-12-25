@@ -1078,15 +1078,23 @@ impl Reference {
         glob: &globset::GlobMatcher,
     ) -> Result {
         let name = self.file()?;
-        let tracked = crate::command::run(root, "git", &["ls-files", "-z"])?;
-        let tracked = String::from_utf8(tracked.stdout).map_err(|_| {
-            Error::invalid(format!("cannot match {name}: a tracked path is not UTF-8"))
-        })?;
+        let list = |args: &[&str]| {
+            String::from_utf8(crate::command::run(root, "git", args)?.stdout).map_err(|_| {
+                Error::invalid(format!("cannot match {name}: a tracked path is not UTF-8"))
+            })
+        };
+        let tracked = list(&["ls-files", "-z"])?;
+        // Git still tracks a file that a hook deleted, until the release stages the deletion.
+        let deleted = list(&["ls-files", "-z", "--deleted"])?;
+        let deleted: std::collections::BTreeSet<_> = deleted.split_terminator('\0').collect();
         let mut edits = Vec::new();
         let mut skipped = Vec::new();
         for file in tracked.split_terminator('\0') {
             // Git lists a submodule as one path, which is a directory.
-            if !glob.is_match(file) || root.join(file).is_dir() && !root.join(file).is_symlink() {
+            if !glob.is_match(file)
+                || deleted.contains(file)
+                || root.join(file).is_dir() && !root.join(file).is_symlink()
+            {
                 continue;
             }
             require_regular(root, file)?;
@@ -3019,6 +3027,44 @@ mod tests {
             // Nothing is written when one of the files stops the release.
             assert_eq!(read("package.json"), version(5));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reference_globs_skip_deleted_files_but_not_those_outside_a_sparse_checkout() -> Result {
+        let project = GitProject::new(&[
+            ("docs/deleted é.md", "0.1.0\n"),
+            ("docs/kept.md", "0.1.0\n"),
+            ("web/app.md", "0.1.0\n"),
+        ])?;
+        let root = project.root();
+        let update = |file: &str| {
+            Reference {
+                file: file.into(),
+                pattern: "([0-9.]+)".into(),
+            }
+            .update(root, &Version::new(1, 0, 0))
+        };
+        let error = |file: &str| update(file).unwrap_err().to_string();
+
+        fs::remove_file(root.join("docs/deleted é.md"))?;
+        update("docs/*.md")?;
+        assert_eq!(fs::read_to_string(root.join("docs/kept.md"))?, "1.0.0\n");
+        assert!(!root.join("docs/deleted é.md").exists());
+        assert!(update("docs/deleted é.md").is_err());
+        assert_eq!(
+            error("docs/deleted*.md"),
+            "reference file docs/deleted*.md matches no file that Git tracks"
+        );
+
+        // Git doesn't list this one as deleted, and the release commit would keep its old version.
+        crate::command::run(
+            root,
+            "git",
+            &["update-index", "--skip-worktree", "web/app.md"],
+        )?;
+        fs::remove_file(root.join("web/app.md"))?;
+        assert!(update("web/*.md").is_err());
         Ok(())
     }
 

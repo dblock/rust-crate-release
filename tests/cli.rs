@@ -115,6 +115,80 @@ fn consumer_facade_uses_production_configuration_and_isolates_both_destinations(
     Ok(())
 }
 
+#[test]
+fn reference_globs_leave_out_files_that_hooks_delete() -> Result<(), Box<dyn std::error::Error>> {
+    use rust_crate_release::{
+        Result,
+        engine::{Analyzed, Edited, Hosted, NextEdited},
+        execution::ExecutionContext,
+        hooks::LifecycleHook,
+        testing::{CopySelection, GitProject, ReleaseTestProject},
+    };
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    struct Delete(PathBuf);
+    impl LifecycleHook<Analyzed, Edited> for Delete {
+        fn id(&self) -> &str {
+            "delete-before-prepare"
+        }
+        fn before(&self, _: &Analyzed, _: &ExecutionContext) -> Result {
+            Ok(fs::remove_file(self.0.join("docs/prepare.md"))?)
+        }
+    }
+    impl LifecycleHook<Hosted, NextEdited> for Delete {
+        fn id(&self) -> &str {
+            "delete-before-next"
+        }
+        fn before(&self, _: &Hosted, _: &ExecutionContext) -> Result {
+            Ok(fs::remove_file(self.0.join("docs/next.md"))?)
+        }
+    }
+    let source = GitProject::cargo_library()?;
+    let root = source.root();
+    fs::write(
+        root.join("rcr.toml"),
+        "changelog-format = \"intridea\"\n[[version-references]]\nfile = \"docs/*.md\"\npattern = '([0-9.]+)'\n",
+    )?;
+    fs::create_dir(root.join("docs"))?;
+    for file in ["prepare", "next", "kept"] {
+        fs::write(root.join(format!("docs/{file}.md")), "0.0.1\n")?;
+    }
+    let files = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "CHANGELOG.md",
+        "rcr.toml",
+        "src/lib.rs",
+        "docs/prepare.md",
+        "docs/next.md",
+        "docs/kept.md",
+    ];
+    let project = GitProject::from_project(
+        root,
+        &CopySelection::Paths(files.map(PathBuf::from).to_vec()),
+    )?;
+    let mut fixture = ReleaseTestProject::new(project)?;
+    let hooks = fixture.project.root().to_owned();
+    fixture.configure_workflow(move |workflow| {
+        workflow.hooks.prepare = workflow.hooks.prepare.with(Delete(hooks.clone()));
+        workflow.hooks.next = workflow.hooks.next.with(Delete(hooks.clone()));
+        Ok(())
+    });
+    let released = fixture.release(None)?;
+    assert_eq!(released["verification"]["status"], "verified");
+    let file = |reference: &str, name: &str| {
+        fixture.remote_file(reference, Path::new(&format!("docs/{name}.md")))
+    };
+    assert!(file("v0.1.0", "prepare").is_err());
+    assert_eq!(file("v0.1.0", "next")?, b"0.1.0\n");
+    assert_eq!(file("v0.1.0", "kept")?, b"0.1.0\n");
+    assert!(file("HEAD", "next").is_err());
+    assert_eq!(file("HEAD", "kept")?, b"0.1.1\n");
+    Ok(())
+}
+
 /// Builds a runner with its own package name, so that concurrent tests can share the target.
 fn project_runner(
     number: usize,
