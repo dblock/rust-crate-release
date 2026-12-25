@@ -15,6 +15,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - [#83](https://github.com/dblock/rust-crate-release/pull/83): Accept attestations signed by the reusable workflow in `rcr verify --attestations build-provenance`. It accepted only those signed by a workflow in your own repository - [@dblock](https://github.com/dblock).
+- [#94](https://github.com/dblock/rust-crate-release/pull/94): Run rcr's own tests without the variables of the release that runs them, so that rcr can release itself with a signed SBOM - [@dblock](https://github.com/dblock).
 
 ## [0.6.0] - 2026-12-22
 
