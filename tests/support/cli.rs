@@ -912,8 +912,13 @@ fn check_generated_container_sbom(binary: &Path) -> Result {
     let root = fixture.root();
     let config = fs::read_to_string(root.join("rcr.toml"))?.replace(
         "sbom = \"target/package/product.spdx.json\"",
-        "github-repository = \"fixture/project\"\nsbom = { generate = \"cyclonedx\" }",
+        "github-repository = \"fixture/project\"\nsbom = { generate = \"cyclonedx\", include = [\"sbom/portal.cdx.json\"] }",
     );
+    fs::create_dir(root.join("sbom"))?;
+    fs::write(
+        root.join("sbom/portal.cdx.json"),
+        r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"type":"library","name":"portal","version":"1.0.0"}}}"#,
+    )?;
     // A second repository gets one of the files too.
     let mirror = config[config.find("[[containers]]").unwrap()..]
         .replace("fixture/widget", "fixture/mirror")
@@ -968,6 +973,7 @@ fn check_generated_container_sbom(binary: &Path) -> Result {
             image,
             musl,
             musl,
+            ("library", "portal", "1.0.0"),
             ("operating-system", "alpine", "3.25.1")
         ]
     );
@@ -2827,6 +2833,7 @@ fn check_crate_sbom(binary: &Path) -> Result {
 
 /// One configuration line publishes an SBOM of the released crates, with the version of each release.
 fn check_generated_sbom(binary: &Path) -> Result {
+    const LINKED: &str = r#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"type":"library","name":"zlib","version":"1.3.1","bom-ref":"zlib"}]}"#;
     const INPUTS: &str = ".git/rcr/source-inputs.json";
     let fixture = GitProject::new(&[
         (
@@ -2857,8 +2864,9 @@ fn check_generated_sbom(binary: &Path) -> Result {
         ),
         (
             "rcr.toml",
-            "manifest = \"widget/Cargo.toml\"\ncrates = [\"set-fixture-core\"]\ngithub-repository = \"fixture/project\"\nverification-delay-seconds = 0\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\nsbom = { generate = \"cyclonedx\" }\n",
+            "manifest = \"widget/Cargo.toml\"\ncrates = [\"set-fixture-core\"]\ngithub-repository = \"fixture/project\"\nverification-delay-seconds = 0\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\", \"--workspace\"]]\nsbom = { generate = \"cyclonedx\", include = [\"sbom/linked.cdx.json\"] }\n",
         ),
+        ("sbom/linked.cdx.json", LINKED),
     ])?;
     let root = fixture.root();
     let hosting = fixture.temporary_directory().join("hosting");
@@ -2896,9 +2904,10 @@ fn check_generated_sbom(binary: &Path) -> Result {
         "pkg:cargo/set-fixture@0.1.0"
     );
     assert_eq!(
-        first["components"][0]["purl"],
+        first["components"][1]["purl"],
         "pkg:cargo/set-fixture-core@0.1.0"
     );
+    assert_eq!(first["components"][0]["bom-ref"], "linked.cdx.json#zlib");
     assert_eq!(
         first["metadata"]["timestamp"].as_str(),
         Some(source_time.trim())
@@ -2925,7 +2934,7 @@ fn check_generated_sbom(binary: &Path) -> Result {
     success(run(&["release"])?)?;
     let second = document(&hosting.join("v0.1.1/sbom.cdx.json"))?;
     assert_eq!(second["metadata"]["component"]["version"], "0.1.1");
-    assert_eq!(second["components"][0]["version"], "0.1.1");
+    assert_eq!(second["components"][1]["version"], "0.1.1");
     assert_ne!(second["serialNumber"], first["serialNumber"]);
     Ok(())
 }

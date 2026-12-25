@@ -674,7 +674,7 @@ fn images_are_described_with_the_packages_of_their_operating_system() -> TestRes
     let temporary = tempfile::tempdir()?;
     let manifest = workspace(&dunce::canonicalize(temporary.path())?)?;
     let version = Version::parse("1.2.0+build")?;
-    let read = |repository: &str, file: &[u8]| ContainerImage::read(repository, &version, file);
+    let read = |repository: &str, file: &[u8]| Part::image(repository, &version, file);
     let status = "Package: tzdata\nArchitecture: all\nVersion: 1:2026c-0+deb13u1\n\n\
         Package: libc6\nArchitecture: ARCH\nSource: glibc (2.41-12)\nVersion: 2.41-12+b1\n";
     let debian = |architecture: &str| {
@@ -707,15 +707,14 @@ fn images_are_described_with_the_packages_of_their_operating_system() -> TestRes
         read("docker.io/example/scratch", &files[2])?,
         read("docker.io/example/wolfi", &files[3])?,
     ];
-    let describe =
-        |images: &[ContainerImage]| -> std::result::Result<Value, Box<dyn std::error::Error>> {
-            Ok(serde_json::from_slice(&generate(
-                &manifest,
-                &names(&["widget"]),
-                images,
-                1,
-            )?)?)
-        };
+    let describe = |images: &[Part]| -> std::result::Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&generate(
+            &manifest,
+            &names(&["widget"]),
+            images,
+            1,
+        )?)?)
+    };
     let document = describe(&images)?;
     let plain = describe(&[])?;
     assert_ne!(document["serialNumber"], plain["serialNumber"]);
@@ -816,5 +815,394 @@ fn images_are_described_with_the_packages_of_their_operating_system() -> TestRes
 
     let damaged = read("ghcr.io/example/widget", b"not an image");
     assert!(damaged.is_err());
+    Ok(())
+}
+
+/// What `npm sbom` writes, with a private registry, and with fields that not every tool writes.
+fn portal() -> Value {
+    json!({
+        "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": "urn:uuid:487cd0ca-8122-459b-839d-e78c136eefe7",
+        "version": 1,
+        "metadata": {
+            "timestamp": "2026-12-25T10:54:32.004Z",
+            "tools": [{"vendor": "npm", "name": "cli", "version": "11.0.0"}],
+            "component": {"bom-ref": "portal@1.0.0", "type": "library", "name": "portal", "version": "1.0.0"},
+        },
+        "components": [
+            {
+                "bom-ref": "ms@2.1.3",
+                "type": "library",
+                "name": "ms",
+                "version": "2.1.3",
+                "purl": "pkg:npm/ms@2.1.3",
+                "externalReferences": [
+                    {"type": "distribution", "url": "https://user:secret@npm.example/ms-2.1.3.tgz"}
+                ],
+                "evidence": {"occurrences": [{"location": "/home/builder/ms"}]},
+                "signature": {"algorithm": "ES256", "value": "c2lnbmVk"},
+                "components": [{"bom-ref": "inner", "type": "file", "name": "index.js"}],
+            },
+        ],
+        "dependencies": [
+            {"ref": "portal@1.0.0", "dependsOn": ["ms@2.1.3"]},
+            {"ref": "ms@2.1.3", "dependsOn": ["inner"]},
+        ],
+    })
+}
+
+#[test]
+fn a_private_npm_package_has_no_package_url() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    let git =
+        "pkg:npm/tool@1.0.0?vcs_url=git%2Bssh%3A%2F%2Fgit%40github.com%2Fexample%2Ftool.git%23abc";
+    let component = |name: &str, purl: &str, private: &str| {
+        json!({
+            "bom-ref": format!("{name}@1.0.0"),
+            "type": "library",
+            "name": name,
+            "version": "1.0.0",
+            "purl": purl,
+            "properties": [
+                {"name": "cdx:npm:package:path", "value": name},
+                {"name": "cdx:npm:package:private", "value": private},
+            ],
+        })
+    };
+    let mut document = portal();
+    document["metadata"]["component"] = component("portal", "pkg:npm/portal@1.0.0", "true");
+    document["components"] = json!([
+        component("workspace", "pkg:npm/workspace@1.0.0", "true"),
+        component("public", "pkg:npm/public@1.0.0", "false"),
+        component("tool", git, "true"),
+    ]);
+    document["dependencies"] = json!([]);
+    fs::write(&path, serde_json::to_vec(&document)?)?;
+    let part = Part::file(&path)?;
+    let found: Vec<_> = part
+        .components
+        .iter()
+        .map(|component| (reference(component), component["purl"].as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("portal.cdx.json#portal@1.0.0".to_owned(), None),
+            ("portal.cdx.json#workspace@1.0.0".to_owned(), None),
+            (
+                "portal.cdx.json#public@1.0.0".to_owned(),
+                Some("pkg:npm/public@1.0.0")
+            ),
+            (
+                "portal.cdx.json#tool@1.0.0".to_owned(),
+                Some(git.replace("git%40", "").as_str())
+            ),
+        ]
+    );
+    assert_eq!(part.components[0]["version"], "1.0.0");
+
+    // npm before 11.1 lists a private package beside the one of the registry with the same name and version.
+    let public = component("workspace", "pkg:npm/workspace@1.0.0", "false");
+    document["components"].as_array_mut().unwrap().push(public);
+    fs::write(&path, serde_json::to_vec(&document)?)?;
+    let error = Part::file(&path).err().unwrap().to_string();
+    assert!(
+        error.ends_with(
+            r#"it lists "workspace@1.0.0" both as a private package and as a public one; rename the private package"#
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn files_of_the_project_are_included() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let root = dunce::canonicalize(temporary.path())?;
+    let manifest = workspace(&root)?;
+    let write = |name: &str, document: &Value| -> Result<PathBuf> {
+        let path = root.join(name);
+        fs::write(&path, serde_json::to_vec(document)?)?;
+        Ok(path)
+    };
+    let linked = json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "components": [
+            {"type": "library", "name": "musl", "version": "1.2.5"},
+            {"type": "library", "name": "rust-std", "version": "1.92.0", "bom-ref": "ms@2.1.3"},
+        ],
+    });
+    let describe = |portal: &Value| -> Result<Vec<u8>> {
+        let parts = [
+            Part::file(&write("portal.cdx.json", portal)?)?,
+            Part::file(&write("linked.cdx.json", &linked)?)?,
+        ];
+        generate(&manifest, &names(&["widget"]), &parts, 1)
+    };
+    let bytes = describe(&portal())?;
+    let document: Value = serde_json::from_slice(&bytes)?;
+    let plain: Value = serde_json::from_slice(&generate(&manifest, &names(&["widget"]), &[], 1)?)?;
+    assert_eq!(document["specVersion"], "1.6");
+    assert_eq!(document["metadata"], plain["metadata"]);
+
+    let added: BTreeMap<String, Value> = document["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|component| !plain["components"].as_array().unwrap().contains(component))
+        .map(|component| (reference(component), component.clone()))
+        .collect();
+    // The same reference in two files names two components.
+    assert_eq!(
+        added.keys().collect::<Vec<_>>(),
+        [
+            "linked.cdx.json#/components/0",
+            "linked.cdx.json#ms@2.1.3",
+            "portal.cdx.json#ms@2.1.3",
+            "portal.cdx.json#portal@1.0.0",
+        ]
+    );
+    assert_eq!(
+        added["portal.cdx.json#ms@2.1.3"],
+        json!({
+            "bom-ref": "portal.cdx.json#ms@2.1.3",
+            "type": "library",
+            "name": "ms",
+            "version": "2.1.3",
+            "purl": "pkg:npm/ms@2.1.3",
+            "externalReferences": [
+                {"type": "distribution", "url": "https://npm.example/ms-2.1.3.tgz"}
+            ],
+            "components": [
+                {"bom-ref": "portal.cdx.json#inner", "type": "file", "name": "index.js"}
+            ],
+        })
+    );
+    let used = |document: &Value, name: &str| -> BTreeSet<String> {
+        document["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|dependency| dependency["ref"] == name)
+            .flat_map(|dependency| dependency["dependsOn"].as_array().into_iter().flatten())
+            .map(text)
+            .collect()
+    };
+    let crate_name = "pkg:cargo/widget@1.2.0+build";
+    assert_eq!(
+        used(&document, crate_name)
+            .difference(&used(&plain, crate_name))
+            .collect::<Vec<_>>(),
+        [
+            "linked.cdx.json#/components/0",
+            "linked.cdx.json#ms@2.1.3",
+            "portal.cdx.json#portal@1.0.0",
+        ]
+    );
+    for (name, expected) in [
+        ("portal.cdx.json#portal@1.0.0", "portal.cdx.json#ms@2.1.3"),
+        ("portal.cdx.json#ms@2.1.3", "portal.cdx.json#inner"),
+    ] {
+        assert_eq!(used(&document, name), BTreeSet::from([expected.to_owned()]));
+    }
+
+    // Another run of the tool gives the same SBOM.
+    let mut again = portal();
+    again["serialNumber"] = "urn:uuid:00000000-0000-4000-8000-000000000000".into();
+    again["metadata"]["timestamp"] = "2027-01-01T00:00:00.000Z".into();
+    again["annotations"] = json!([{
+        "subjects": ["portal@1.0.0"],
+        "annotator": {"component": {"type": "application", "name": "cdxgen"}},
+        "timestamp": "2027-01-01T00:00:00.000Z",
+        "text": "This file was written on Friday.",
+    }]);
+    assert_eq!(describe(&again)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn a_file_that_cannot_be_included_in_full_is_an_error() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    let refused = |bytes: &[u8], reason: &str| -> Result {
+        fs::write(&path, bytes)?;
+        let error = Part::file(&path).err().expect(reason).to_string();
+        assert!(error.contains("portal.cdx.json"), "{error}");
+        assert!(error.contains(reason), "{error}");
+        Ok(())
+    };
+    refused(b"portal", "not JSON")?;
+    refused(b"[]", "must be CycloneDX JSON")?;
+    refused(br#"{"spdxVersion":"SPDX-2.3"}"#, "must be CycloneDX JSON")?;
+    let changed = |pointer: &str, value: Value| {
+        let mut document = portal();
+        *document.pointer_mut(pointer).unwrap() = value;
+        serde_json::to_vec(&document)
+    };
+    let component = json!({"type": "library", "name": "ms", "bom-ref": "portal@1.0.0"});
+    for (pointer, value, reason) in [
+        ("/specVersion", json!("1.7"), "its specVersion is \"1.7\""),
+        ("/specVersion", json!("1.3"), "from 1.4 to 1.6"),
+        ("/components", json!({}), "components are not a list"),
+        ("/components/0", json!("ms"), "without a type or name"),
+        ("/components/0/name", json!(""), "without a type or name"),
+        ("/components/0", component, "two of its components"),
+        ("/dependencies/0/ref", json!("other"), "name \"other\""),
+        (
+            "/dependencies/0/dependsOn/0",
+            json!("other"),
+            "name \"other\"",
+        ),
+        ("/dependencies/0/dependsOn", json!("ms"), "not a list"),
+    ] {
+        refused(&changed(pointer, value)?, reason)?;
+    }
+    let mut provides = portal();
+    provides["dependencies"][0]["provides"] = json!(["ms@2.1.3"]);
+    refused(&serde_json::to_vec(&provides)?, "cryptographic assets")?;
+    let mut asset = portal();
+    asset["components"][0]["cryptoProperties"] = json!({"assetType": "algorithm"});
+    refused(&serde_json::to_vec(&asset)?, "cryptographic assets")?;
+    for (field, value) in [
+        ("vulnerabilities", json!([{"id": "CVE-1"}])),
+        ("compositions", json!([{"aggregate": "incomplete"}])),
+    ] {
+        let mut document = portal();
+        document[field] = value;
+        refused(&serde_json::to_vec(&document)?, &format!("it has {field}"))?;
+        document[field] = json!([]);
+        fs::write(&path, serde_json::to_vec(&document)?)?;
+        Part::file(&path)?;
+    }
+    for (field, value, reason) in [
+        ("bom-ref", json!(5), "must be text"),
+        ("bom-ref", json!(""), "must be text"),
+        (
+            "licenses",
+            json!([{"license": {"id": "MIT"}}, {"expression": "Apache-2.0"}]),
+            "license expression",
+        ),
+        (
+            "modelCard",
+            json!({"modelParameters": {"datasets": [{"ref": "data"}]}}),
+            "refers to",
+        ),
+    ] {
+        let mut document = portal();
+        document["components"][0][field] = value;
+        refused(&serde_json::to_vec(&document)?, reason)?;
+    }
+    let mut services = portal();
+    services["services"] = json!([{"name": "api"}]);
+    refused(&serde_json::to_vec(&services)?, "it has services")?;
+    refused(
+        br#"{"bomFormat":"CycloneDX","specVersion":"1.6"}"#,
+        "lists no components",
+    )?;
+    fs::remove_file(&path)?;
+    let missing = Part::file(&path).err().expect("a missing file").to_string();
+    assert!(missing.contains("portal.cdx.json"), "{missing}");
+    Ok(())
+}
+
+#[test]
+fn copies_of_a_package_in_a_file_are_one_component() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    // npm 10 lists each directory that the package is installed in.
+    let copy = |directory: &str, scope: Value| {
+        json!({
+            "bom-ref": "ms@2.0.0",
+            "type": "library",
+            "name": "ms",
+            "version": "2.0.0",
+            "scope": scope,
+            "purl": "pkg:npm/ms@2.0.0",
+            "properties": [{"name": "cdx:npm:package:path", "value": directory}],
+        })
+    };
+    let mut document = json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "components": [
+            copy("node_modules/debug/node_modules/ms", json!("optional")),
+            copy("node_modules/debug3/node_modules/ms", json!("required")),
+            {"bom-ref": "a", "type": "library", "name": "a"},
+            {"bom-ref": "b", "type": "library", "name": "b"},
+        ],
+        "dependencies": [
+            {"ref": "ms@2.0.0", "dependsOn": ["a"]},
+            {"ref": "ms@2.0.0", "dependsOn": ["b"]},
+        ],
+    });
+    fs::write(&path, serde_json::to_vec(&document)?)?;
+    let part = Part::file(&path)?;
+    assert_eq!(part.components.len(), 3);
+    assert_eq!(part.components[0]["scope"], "required");
+    assert_eq!(
+        part.components[0]["properties"],
+        json!([
+            {"name": "cdx:npm:package:path", "value": "node_modules/debug/node_modules/ms"},
+            {"name": "cdx:npm:package:path", "value": "node_modules/debug3/node_modules/ms"},
+        ])
+    );
+    assert_eq!(
+        part.dependencies["portal.cdx.json#ms@2.0.0"],
+        BTreeSet::from([
+            "portal.cdx.json#a".to_owned(),
+            "portal.cdx.json#b".to_owned()
+        ])
+    );
+
+    // Another package cannot have the same reference.
+    document["components"][1]["version"] = "2.1.3".into();
+    fs::write(&path, serde_json::to_vec(&document)?)?;
+    let error = Part::file(&path).err().expect("two packages").to_string();
+    assert!(error.contains("two of its components"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn credentials_in_an_included_file_are_removed_everywhere() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    let purl = "pkg:generic/a@1?download_url=https://host/a&vcs_url=git%2Bhttps%3A%2F%2Fuser%3Asecret%40host%2Fb&repository_url=https://user:secret@host";
+    let component = json!({
+        "bom-ref": purl,
+        "type": "library",
+        "name": "a",
+        "purl": purl,
+        "description": "From https://user:se&cret@host/a and https://other/@scope/b, by me@example.com",
+        "supplier": {"url": ["https://user:secret@host/"]},
+        "properties": [{"name": "resolved", "value": "https://user:p%40secret@host/a.tgz"}],
+    });
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "components": [component],
+            "dependencies": [{"ref": purl}],
+        }))?,
+    )?;
+    let part = Part::file(&path)?;
+    let clean = "pkg:generic/a@1?download_url=https://host/a&vcs_url=git%2Bhttps%3A%2F%2Fhost%2Fb&repository_url=https://host";
+    assert_eq!(
+        part.components,
+        [json!({
+            "bom-ref": format!("portal.cdx.json#{clean}"),
+            "type": "library",
+            "name": "a",
+            "purl": clean,
+            "description": "From https://host/a and https://other/@scope/b, by me@example.com",
+            "supplier": {"url": ["https://host/"]},
+            "properties": [{"name": "resolved", "value": "https://host/a.tgz"}],
+        })]
+    );
+    assert!(part.dependencies.contains_key(&part.roots[0]));
     Ok(())
 }

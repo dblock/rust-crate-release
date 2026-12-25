@@ -148,7 +148,7 @@ pub struct BinaryPackage {
 enum BinarySbom {
     Path(PathBuf),
     /// Generated, with the image files that each repository gets, by its name and patterns.
-    Generated(Vec<(String, Vec<String>)>),
+    Generated(GeneratedSbom, Vec<(String, Vec<String>)>),
 }
 
 impl BinaryPackage {
@@ -209,8 +209,15 @@ impl BinaryPackage {
     /// Generates the SBOM of the crate and of the images among the assets.
     ///
     /// `containers` has the name of each repository and the patterns of its image files.
-    pub(crate) fn generated_sbom(mut self, containers: Vec<(String, Vec<String>)>) -> Self {
-        self.sbom = Some(BinarySbom::Generated(containers));
+    pub(crate) fn generated_sbom(
+        mut self,
+        source: &GeneratedSbom,
+        containers: Vec<(String, Vec<String>)>,
+    ) -> Self {
+        self.sbom = Some(BinarySbom::Generated(
+            source.in_directory(&self.root),
+            containers,
+        ));
         self
     }
 
@@ -283,7 +290,7 @@ impl PackageProject for BinaryPackage {
     fn attach_sbom(&self, artifact: Artifact) -> Result<Artifact> {
         match &self.sbom {
             Some(BinarySbom::Path(path)) => artifact.with_sbom(sbom::filename(path)?),
-            Some(BinarySbom::Generated(_)) => artifact.with_sbom(sbom::GENERATED),
+            Some(BinarySbom::Generated(..)) => artifact.with_sbom(sbom::GENERATED),
             None => Ok(artifact),
         }
     }
@@ -404,13 +411,13 @@ impl PackageProject for BinaryPackage {
             Ok(())
         };
         let containers = match &self.sbom {
-            Some(BinarySbom::Generated(containers)) => containers
+            Some(BinarySbom::Generated(_, containers)) => containers
                 .iter()
                 .map(|(name, patterns)| Ok((name, crate::container::host::glob_set(patterns)?)))
                 .collect::<Result<_>>()?,
             _ => Vec::new(),
         };
-        let mut images = Vec::new();
+        let mut parts = Vec::new();
         for source in selected {
             if !dunce::canonicalize(&source)?.starts_with(&self.root) {
                 return Err(Error::invalid(
@@ -428,18 +435,19 @@ impl PackageProject for BinaryPackage {
                 .iter()
                 .filter(|(_, patterns)| patterns.is_match(&filename))
             {
-                images.push(
-                    sbom::cyclonedx::ContainerImage::read(name, &metadata.version, &bytes)
+                parts.push(
+                    sbom::cyclonedx::Part::image(name, &metadata.version, &bytes)
                         .map_err(|error| error.context(format!("describing {filename}")))?,
                 );
             }
             retain(filename, &bytes)?;
         }
-        if matches!(self.sbom, Some(BinarySbom::Generated(_))) {
+        if let Some(BinarySbom::Generated(source, _)) = &self.sbom {
+            parts.extend(source.included()?);
             let bytes = sbom::cyclonedx::generate(
                 &self.package.manifest,
                 std::slice::from_ref(&metadata.name),
-                &images,
+                &parts,
                 epoch,
             )?;
             retain(sbom::GENERATED.to_owned(), &bytes)?;

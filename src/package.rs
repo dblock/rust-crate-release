@@ -278,7 +278,7 @@ impl CargoPackage {
         })
     }
 
-    /// Publishes an SBOM. The path of one that the project builds is absolute.
+    /// Publishes an SBOM. The paths of one that the project builds, and of files that a generated one includes, are absolute.
     pub fn sbom(mut self, source: SbomSource) -> Self {
         self.sbom = Some(source);
         self
@@ -660,9 +660,13 @@ impl CargoPackage {
                 })
             }
             (None, SbomSource::Path(path)) => sbom::retain(path, archive),
-            (None, SbomSource::Generate(_)) => {
-                sbom::retain_generated(&self.manifest, &names()?, archive, source_date_epoch)
-            }
+            (None, SbomSource::Generate(source)) => sbom::retain_generated(
+                source,
+                &self.manifest,
+                &names()?,
+                archive,
+                source_date_epoch,
+            ),
         }
     }
 }

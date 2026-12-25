@@ -381,7 +381,7 @@ rcr then lists the crate and its dependencies with [`cargo-cyclonedx`](https://g
 - A crate of your workspace that is never published to crates.io, with `publish = false` or only other registries in `publish`, has a name and version but no package URL. Its package URL would mean the crate with that name on crates.io, which can be another one. Set `publish = false` in crates that you do not publish, so that a scanner does not mix them up.
 - User names, passwords and queries in the Git and registry URLs of dependencies are left out, because they can have a password or token. A branch, tag or revision stays. The links that a crate has in its own `Cargo.toml`, such as `homepage`, do not change.
 - For [container images](#container-images), it also lists each image and the packages of its operating system. See [Images in a Generated SBOM](#images-in-a-generated-sbom).
-- For [binary assets](#github-only-binary-releases), it lists the crate of `manifest` and its dependencies with the default features. If you build with other features, or if the files hold more than that crate, publish an SBOM that your project builds.
+- For [binary assets](#github-only-binary-releases), it lists the crate of `manifest` and its dependencies with the default features. If the files hold more than that crate, [include files of your own](#include-your-own-files). If you build with other features, publish an SBOM that your project builds.
 
 To publish an SBOM that your project builds, set its path instead. For a crate, build it in `prepare-command`, at a Git-ignored path. For a binary release, build it in `package-command`, or [download](#download-files-built-elsewhere) one that an earlier job built.
 
@@ -409,7 +409,41 @@ rcr reads the packages from the image files, without Docker or a network connect
 | `FROM scratch` | The image in each repository. |
 | Fedora, Red Hat and other systems without apk or dpkg | The release stops, because rcr cannot read their packages. Publish an SBOM that your project builds. |
 
-rcr does not find programs, libraries or npm packages that a `Dockerfile` copies or downloads into the image. An image without an `os-release` file and a package database, such as `busybox`, counts as `FROM scratch`. If your images hold such files, publish an SBOM that your project builds.
+rcr does not find programs, libraries or npm packages that a `Dockerfile` copies or downloads into the image. An image without an `os-release` file and a package database, such as `busybox`, counts as `FROM scratch`. If your images hold such files, [include a list of them](#include-your-own-files).
+
+#### Include Your Own Files
+
+rcr does not find everything that a release can hold, such as the npm packages of a web application, or a C library that is linked into a program. List them in CycloneDX files, and rcr adds them to the SBOM that it generates:
+
+```toml
+sbom = { generate = "cyclonedx", include = ["target/portal.cdx.json", "linked.cdx.json"] }
+```
+
+A tool can write such a file, for example npm, here for the application in `portal/`:
+
+```toml
+prepare-command = ["sh", "-c", "mkdir -p target && cd portal && npm sbom --sbom-format cyclonedx --omit dev --package-lock-only > ../target/portal.cdx.json"]
+```
+
+The `package.json` needs a `version`, such as `0.0.0`. Without one, npm fails with `EINVALIDPURLTYPE`.
+
+You can also write one yourself and commit it:
+
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "components": [{ "type": "library", "name": "musl", "version": "1.2.5" }]
+}
+```
+
+- The paths are relative to the project root, and no two files can have the same name. Build the files where you would build an SBOM: in `prepare-command` for a crate, or in `package-command` for a binary release.
+- Each file is CycloneDX JSON of a version from 1.4 to 1.6, of at most 16 MiB. Many tools write another version unless you ask for 1.6, for example with `syft scan dir:. -o cyclonedx-json@1.6` or `cdxgen --spec-version 1.6`. A missing or invalid file stops the release before anything is published, also in a dry run.
+- rcr takes the components and their dependencies, with the component that the file describes. It leaves out the annotations and the other metadata, such as the serial number, time and tools, so a tool that changes them with each run still gives the same SBOM. npm names the application after its directory, so keep that name the same.
+- It also leaves out the `evidence` and `signature` of a component, and user names and passwords in URLs. Everything else is published, so check the file for tokens in URL queries and for paths of your machine.
+- A package that npm marks as private, because its `package.json` has `"private": true`, keeps its name and version but not its package URL. That URL would mean the package with the same name on npmjs.com, which can be another one. With `--package-lock-only`, npm does not mark a private package that you install from a tarball. A file that lists the same name and version both as a private and as a public package is an error. Rename the private one.
+- Each `bom-ref` gets the name of its file in front, such as `portal.cdx.json#ms@2.1.3`, so files cannot conflict. A component that rcr also finds itself is then listed twice.
+- A file with anything else, such as `services`, `vulnerabilities`, `compositions` or cryptographic assets, is an error, because rcr would have to leave it out.
 
 ### Container Images
 
