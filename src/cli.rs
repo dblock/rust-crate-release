@@ -753,7 +753,7 @@ impl Configuration {
             .iter()
             .chain(&config.release_references)
         {
-            reference.validate()?;
+            reference.validate(root)?;
         }
         if config.validation.is_empty()
             || config
@@ -955,7 +955,7 @@ fn execute_phase(root: &Path, argv: &[String], environment: &[(&str, &str)]) -> 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
-    /// Path relative to the project root.
+    /// Path relative to the project root, or a glob such as `**/package.json`.
     pub file: PathBuf,
     /// `^` and `$` match at line starts and ends, also with CRLF line endings.
     pub pattern: String,
@@ -984,7 +984,7 @@ impl Reference {
         Ok(regex)
     }
 
-    fn validate(&self) -> Result {
+    fn validate(&self, root: &Path) -> Result {
         if self.file.as_os_str().is_empty()
             || self
                 .file
@@ -996,42 +996,153 @@ impl Reference {
                 self.file.display()
             )));
         }
+        self.glob(root)?;
         self.regex().map(|_| ())
     }
 
+    fn file(&self) -> Result<&str> {
+        self.file
+            .to_str()
+            .ok_or_else(|| Error::invalid("reference file paths must be UTF-8"))
+    }
+
+    /// The matcher when `file` is a glob. An existing file with exactly that name, such as `[id].md`, is not.
+    fn glob(&self, root: &Path) -> Result<Option<globset::GlobMatcher>> {
+        let file = self.file()?;
+        if !file.contains(['*', '?', '[', ']', '{', '}'])
+            || fs::symlink_metadata(root.join(file)).is_ok()
+        {
+            return Ok(None);
+        }
+        let invalid = || Error::invalid(format!("reference file {file} is not a valid glob"));
+        // In a longer path part, `**` would match like `*` and miss files without a message.
+        let partial = |part: &str| part.contains("**") && part != "**";
+        if file.contains('\\') || file.split('/').any(partial) {
+            return Err(invalid());
+        }
+        globset::GlobBuilder::new(file)
+            .literal_separator(true)
+            .empty_alternates(true)
+            .build()
+            .map(|glob| Some(glob.compile_matcher()))
+            .map_err(|_| invalid())
+    }
+
     /// Replaces the capture group of every match with `version`; a pattern that matches nothing fails.
+    /// A glob skips the files that the pattern does not match, and reports both kinds on standard error.
     pub fn update(&self, root: &Path, version: &Version) -> Result {
         let regex = self.regex()?;
-        let path = root.join(&self.file);
-        // Writing through a link could change a file outside the release, which Git would never commit.
-        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-            return Err(Error::invalid(format!(
-                "reference file {} must be a regular file",
-                self.file.display()
-            )));
+        match self.glob(root)? {
+            Some(glob) => self.update_matching(root, version, &regex, &glob),
+            None => self.update_file(root, version, &regex),
         }
-        let file = self
-            .file
-            .to_str()
-            .ok_or_else(|| Error::invalid("reference file paths must be UTF-8"))?;
-        let tracked = crate::command::run(root, "git", &["ls-files", "--", file])?;
+    }
+
+    fn update_file(&self, root: &Path, version: &Version, regex: &regex::Regex) -> Result {
+        let file = self.file()?;
+        require_regular(root, file)?;
+        let tracked = crate::command::run(
+            root,
+            "git",
+            &["--literal-pathspecs", "ls-files", "--", file],
+        )?;
         if tracked.stdout.is_empty() {
             return Err(Error::invalid(format!(
                 "reference file {file} must be tracked by Git, so the release commit includes it"
             )));
         }
-        let source = fs::read_to_string(&path).map_err(|error| {
+        let source = fs::read_to_string(root.join(file)).map_err(|error| {
             Error::from(error).context(format!("cannot read reference file {file}"))
         })?;
-        let captures: Vec<_> = regex.captures_iter(&source).collect();
-        if captures.is_empty() {
+        let updated = self
+            .replace(regex, file, &source, version)?
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "the pattern for {file} does not match: {}",
+                    self.pattern
+                ))
+            })?;
+        write_changed(root, file, &source, &updated)
+    }
+
+    fn update_matching(
+        &self,
+        root: &Path,
+        version: &Version,
+        regex: &regex::Regex,
+        glob: &globset::GlobMatcher,
+    ) -> Result {
+        let name = self.file()?;
+        let tracked = crate::command::run(root, "git", &["ls-files", "-z"])?;
+        let tracked = String::from_utf8(tracked.stdout).map_err(|_| {
+            Error::invalid(format!("cannot match {name}: a tracked path is not UTF-8"))
+        })?;
+        let mut edits = Vec::new();
+        let mut skipped = Vec::new();
+        for file in tracked.split_terminator('\0') {
+            // Git lists a submodule as one path, which is a directory.
+            if !glob.is_match(file) || root.join(file).is_dir() && !root.join(file).is_symlink() {
+                continue;
+            }
+            require_regular(root, file)?;
+            let bytes = fs::read(root.join(file)).map_err(|error| {
+                Error::from(error).context(format!("cannot read reference file {file}"))
+            })?;
+            // The pattern matches only UTF-8 text, and a broad glob can match images and other files.
+            let edit = match String::from_utf8(bytes) {
+                Ok(source) => self
+                    .replace(regex, file, &source, version)?
+                    .map(|updated| (file, source, updated)),
+                Err(_) => None,
+            };
+            match edit {
+                Some(edit) => edits.push(edit),
+                None => skipped.push(file),
+            }
+        }
+        if edits.is_empty() {
+            return Err(Error::invalid(if skipped.is_empty() {
+                format!("reference file {name} matches no file that Git tracks")
+            } else {
+                format!(
+                    "the pattern for {name} does not match in any file: {}",
+                    self.pattern
+                )
+            }));
+        }
+        // Also when the file has this version already: the next one would change it after the publication.
+        if let Some((file, ..)) = edits
+            .iter()
+            .find(|(file, ..)| file.starts_with(".github/workflows/"))
+        {
             return Err(Error::invalid(format!(
-                "the pattern for {file} does not match: {}",
-                self.pattern
+                "reference file {name} sets a version in {file}, which the token of a workflow cannot push; use a glob that does not match it"
             )));
         }
-        let ranges = captures
-            .iter()
+        for (file, source, updated) in &edits {
+            write_changed(root, file, source, updated)?;
+        }
+        let edited: Vec<_> = edits.iter().map(|(file, ..)| *file).collect();
+        eprintln!("rcr: {name} sets {version} in {}.", edited.join(", "));
+        if !skipped.is_empty() {
+            eprintln!(
+                "rcr: {name} skips files that the pattern does not match: {}.",
+                skipped.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The updated text, or `None` when the pattern does not match.
+    fn replace(
+        &self,
+        regex: &regex::Regex,
+        file: &str,
+        source: &str,
+        version: &Version,
+    ) -> Result<Option<String>> {
+        let ranges = regex
+            .captures_iter(source)
             .map(|captures| captures.get(1).map(|group| group.range()))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
@@ -1040,15 +1151,32 @@ impl Reference {
                     self.pattern
                 ))
             })?;
-        let mut updated = source.clone();
+        if ranges.is_empty() {
+            return Ok(None);
+        }
+        let mut updated = source.to_owned();
         for range in ranges.into_iter().rev() {
             updated.replace_range(range, &version.to_string());
         }
-        if updated != source {
-            fs::write(path, updated)?;
-        }
-        Ok(())
+        Ok(Some(updated))
     }
+}
+
+/// Writing through a link could change a file outside the release, which Git would never commit.
+fn require_regular(root: &Path, file: &str) -> Result {
+    if !fs::symlink_metadata(root.join(file)).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(Error::invalid(format!(
+            "reference file {file} must be a regular file"
+        )));
+    }
+    Ok(())
+}
+
+fn write_changed(root: &Path, file: &str, source: &str, updated: &str) -> Result {
+    if updated != source {
+        fs::write(root.join(file), updated)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -2711,7 +2839,7 @@ mod tests {
             fs::read_to_string(root.join("README.md"))?,
             "rust-crate-release = \"1.2.3\"\r\nuses: dblock/rust-crate-release@v1.2.3\r\n  version: 10.0.0\r\n"
         );
-        let error = |reference: Reference| match reference.validate() {
+        let error = |reference: Reference| match reference.validate(root) {
             Ok(()) => reference
                 .update(root, &Version::new(1, 0, 0))
                 .unwrap_err()
@@ -2779,6 +2907,106 @@ mod tests {
         let unknown =
             load("[[release-references]]\nfile = \"README.md\"\npattern = \"(x)\"\nextra = 1\n");
         assert!(unknown.contains("unknown field `extra`"), "{unknown}");
+        assert_eq!(
+            load("[[version-references]]\nfile = \"docs/[a\"\npattern = \"(x)\"\n"),
+            "reference file docs/[a is not a valid glob"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reference_globs_edit_tracked_files_that_the_pattern_matches() -> Result {
+        let project = GitProject::new(&[
+            ("package.json", "\"version\": \"0.1.0\"\n"),
+            ("web/package.json", "\"version\": \"0.1.0\"\n"),
+            ("web/app/package.json", "\"private\": true\n"),
+            ("web/[id].json", "\"version\": \"0.1.0\"\n"),
+            ("web/i.json", "\"version\": \"0.1.0\"\n"),
+            ("web/app.yml", "\"version\": \"0.1.0\"\n"),
+            (".github/workflows/release.yml", "\"version\": \"4.0.0\"\n"),
+        ])?;
+        const LATIN: &[u8] = b"\"version\": \"0.1.0\" \xe9\n";
+        let root = project.root();
+        fs::write(root.join("web/latin.json"), LATIN)?;
+        crate::command::run(root, "git", &["add", "web/latin.json"])?;
+        fs::create_dir(root.join("node_modules"))?;
+        fs::write(
+            root.join("node_modules/package.json"),
+            "\"version\": \"0.1.0\"\n",
+        )?;
+        let update = |file: &str, version: u64| {
+            let reference = Reference {
+                file: file.into(),
+                pattern: r#""version": "([^"]+)""#.into(),
+            };
+            reference.validate(root)?;
+            reference.update(root, &Version::new(version, 0, 0))
+        };
+        let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        let version = |version: u64| format!("\"version\": \"{version}.0.0\"\n");
+
+        update("**/package.json", 1)?;
+        assert_eq!(read("package.json"), version(1));
+        assert_eq!(read("web/package.json"), version(1));
+        assert_eq!(read("web/app/package.json"), "\"private\": true\n");
+        assert!(read("node_modules/package.json").contains("0.1.0"));
+
+        // `*` stays in one directory.
+        update("*/package.json", 2)?;
+        assert_eq!(read("package.json"), version(1));
+        assert_eq!(read("web/package.json"), version(2));
+
+        // An existing file with exactly this name wins over the glob.
+        update("web/[id].json", 3)?;
+        assert_eq!(read("web/[id].json"), version(3));
+        assert!(read("web/i.json").contains("0.1.0"));
+
+        // An alternative can be empty.
+        update("{,web/}pack[a-b]ge.jso?", 5)?;
+        assert_eq!(read("package.json"), version(5));
+        assert_eq!(read("web/package.json"), version(5));
+
+        // A file that is not UTF-8 is skipped.
+        assert_eq!(fs::read(root.join("web/latin.json"))?, LATIN);
+        update("web/*.json", 6)?;
+        assert_eq!(read("web/package.json"), version(6));
+        assert_eq!(fs::read(root.join("web/latin.json"))?, LATIN);
+
+        let error = |file: &str| update(file, 4).unwrap_err().to_string();
+        // The workflow has the released version already, so only the next version would change it.
+        assert_eq!(
+            error("**/*.yml"),
+            "reference file **/*.yml sets a version in .github/workflows/release.yml, which the token of a workflow cannot push; use a glob that does not match it"
+        );
+        assert_eq!(read("web/app.yml"), "\"version\": \"0.1.0\"\n");
+        for file in ["*.toml", "node_modules/*.json"] {
+            assert_eq!(
+                error(file),
+                format!("reference file {file} matches no file that Git tracks")
+            );
+        }
+        assert_eq!(
+            error("web/*/package.json"),
+            r#"the pattern for web/*/package.json does not match in any file: "version": "([^"]+)""#
+        );
+        for file in [r"web\*.json", "**package.json", "web/**.json"] {
+            assert_eq!(
+                error(file),
+                format!("reference file {file} is not a valid glob")
+            );
+        }
+        assert!(error("../*.json").contains("must be a relative path inside the project"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("package.json", root.join("z.json"))?;
+            crate::command::run(root, "git", &["add", "z.json"])?;
+            assert_eq!(
+                error("*.json"),
+                "reference file z.json must be a regular file"
+            );
+            // Nothing is written when one of the files stops the release.
+            assert_eq!(read("package.json"), version(5));
+        }
         Ok(())
     }
 
