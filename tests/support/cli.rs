@@ -3459,19 +3459,38 @@ fn check_version_references(binary: &Path) -> Result {
     };
     fs::write(
         root.join("rcr.toml"),
-        "[[version-references]]\nfile = \"src/version.txt\"\npattern = \"^version: (.+)$\"\n\n[[release-references]]\nfile = \"README.md\"\npattern = 'release-fixture = \"([^\"]+)\"'\n",
+        "[[version-references]]\nfile = \"src/version.txt\"\npattern = \"^version: (.+)$\"\n\n[[version-references]]\nfile = \"**/package.json\"\npattern = '\"version\": \"([^\"]+)\"'\n\n[[release-references]]\nfile = \"docs/*.md\"\npattern = 'release-fixture = \"([^\"]+)\"'\n\n[[release-references]]\nfile = \"README.md\"\npattern = 'release-fixture = \"([^\"]+)\"'\n",
     )?;
     fs::write(root.join("src/version.txt"), "version: 0.1.0\n")?;
     fs::write(root.join("README.md"), "release-fixture = \"0.0.1\"\n")?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("web/private"))?;
+    fs::write(
+        root.join("docs/install.md"),
+        "release-fixture = \"0.0.1\"\n",
+    )?;
+    fs::write(root.join("web/package.json"), "{\"version\": \"0.1.0\"}\n")?;
+    fs::write(
+        root.join("web/private/package.json"),
+        "{\"private\": true}\n",
+    )?;
     commit(root)?;
     let registry = fixture.temporary_directory().join("registry");
-    let completed = success(
-        process(binary, root)
-            .arg("--test-registry")
-            .arg(&registry)
-            .arg("release")
-            .output()?,
-    )?;
+    let output = process(binary, root)
+        .arg("--test-registry")
+        .arg(&registry)
+        .arg("release")
+        .output()?;
+    let messages = String::from_utf8_lossy(&output.stderr).into_owned();
+    let completed = success(output)?;
+    for message in [
+        "rcr: **/package.json sets 0.1.0 in web/package.json.",
+        "rcr: **/package.json skips files that the pattern does not match: web/private/package.json.",
+        "rcr: docs/*.md sets 0.1.0 in docs/install.md.",
+        "rcr: **/package.json sets 0.1.1 in web/package.json.",
+    ] {
+        assert!(messages.contains(message), "{messages}");
+    }
     assert_eq!(completed["next_version"], "0.1.1");
     let show = |reference: &str| -> Result<String> {
         let output = Command::new("git")
@@ -3486,6 +3505,18 @@ fn check_version_references(binary: &Path) -> Result {
     assert_eq!(show("origin/main:src/version.txt")?, "version: 0.1.1\n");
     assert_eq!(
         show("origin/main:README.md")?,
+        "release-fixture = \"0.1.0\"\n"
+    );
+    assert_eq!(
+        show("v0.1.0:docs/install.md")?,
+        "release-fixture = \"0.1.0\"\n"
+    );
+    assert_eq!(
+        show("origin/main:web/package.json")?,
+        "{\"version\": \"0.1.1\"}\n"
+    );
+    assert_eq!(
+        show("origin/main:docs/install.md")?,
         "release-fixture = \"0.1.0\"\n"
     );
     // The next release starts from the development version and moves both kinds of references on.
