@@ -19,6 +19,8 @@ mod registry;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Runs without the variables of a surrounding release: rcr's own release runs these tests too, with
+/// the inputs and attestations of that release in the environment.
 fn process(binary: &Path, root: &Path) -> Command {
     let mut command = Command::new(binary);
     command
@@ -26,26 +28,11 @@ fn process(binary: &Path, root: &Path) -> Command {
         .env_remove("CRATE_ARCHIVE")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITHUB_EVENT_PATH")
-        .env_remove("RCR_DEFAULT_BRANCH")
-        .env_remove("RCR_CONFIG")
         .env_remove("GITHUB_STEP_SUMMARY");
-    for key in [
-        "RCR_RUNNER",
-        "RCR_RUNNER_ACTIVE",
-        "RCR_PREPARE_COMMAND",
-        "RCR_PUBLISH_COMMAND",
-        "RCR_BUMP_COMMAND",
-        "RCR_VALIDATE_COMMAND",
-        "RCR_TEST_COMMAND",
-        "RCR_SETUP_COMMAND",
-        "RCR_SUCCESS_COMMAND",
-        "RCR_FAILURE_COMMAND",
-        "RCR_ATTESTATIONS",
-        "RCR_ATTESTATION_ID",
-        "RCR_ATTESTATION_URL",
-        "RCR_VERSION",
-    ] {
-        command.env_remove(key);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("RCR_") {
+            command.env_remove(key);
+        }
     }
     command
 }
