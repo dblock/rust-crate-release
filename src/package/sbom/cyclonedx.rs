@@ -1,6 +1,9 @@
-//! A CycloneDX SBOM of released crates, from `cargo-cyclonedx`, and of the images released with them.
+//! A CycloneDX SBOM of released crates, from `cargo-cyclonedx`, and of what is released with them.
+
+mod include;
 
 use super::*;
+use crate::package::sbom;
 use cargo_cyclonedx::SbomGenerator;
 use cargo_cyclonedx::config::{SbomConfig, Target};
 use cyclonedx_bom::models::bom::SpecVersion;
@@ -13,13 +16,13 @@ const SOURCE_DATES: std::ops::RangeInclusive<i64> = 0..=253_402_300_799;
 /// How the package URL of a crate on crates.io starts.
 const PACKAGE_URL: &str = "pkg:cargo/";
 
-/// Describes the crates `names`, of which the first names the release, all their dependencies, and `images`.
+/// Describes the crates `names`, of which the first names the release, all their dependencies, and `parts`.
 ///
 /// The same commit gives the same bytes in any directory.
 pub(crate) fn generate(
     manifest: &Path,
     names: &[String],
-    images: &[ContainerImage],
+    parts: &[Part],
     source_date_epoch: i64,
 ) -> Result<Vec<u8>> {
     check_source_date(std::env::var_os("SOURCE_DATE_EPOCH").as_deref())?;
@@ -72,7 +75,7 @@ pub(crate) fn generate(
     let local = local_references(&serde_json::from_slice(&output)?)?;
     remove_local_paths(&mut document, &local);
     remove_credentials(&mut document);
-    add_images(&mut document, images);
+    add_parts(&mut document, parts);
     let time = SOURCE_DATES
         .contains(&source_date_epoch)
         .then(|| chrono::DateTime::from_timestamp(source_date_epoch, 0))
@@ -108,15 +111,19 @@ fn check_source_date(value: Option<&OsStr>) -> Result {
     ))
 }
 
-/// An image as the SBOM describes it: a component, and one for its operating system and each of its packages.
-pub(crate) struct ContainerImage {
-    component: Value,
-    contents: Vec<Value>,
+/// What a release has besides its crates: a container image or the contents of a file.
+pub(crate) struct Part {
+    /// The references of the components that the release depends on.
+    roots: Vec<String>,
+    components: Vec<Value>,
+    dependencies: BTreeMap<String, BTreeSet<String>>,
 }
 
-impl ContainerImage {
+impl Part {
     /// Reads the image in `file`, which a release of `version` publishes to `repository`.
-    pub(crate) fn read(repository: &str, version: &Version, file: &[u8]) -> Result<Self> {
+    ///
+    /// The image is a component, and so are its operating system and each of its packages.
+    pub(crate) fn image(repository: &str, version: &Version, file: &[u8]) -> Result<Self> {
         let image = crate::container::archive::read(file)?;
         let mut platform = format!("{}/{}", image.os, image.architecture);
         if let Some(variant) = &image.variant {
@@ -182,9 +189,13 @@ impl ContainerImage {
                 contents.push(component);
             }
         }
+        let name = reference(&component);
+        let used = contents.iter().map(reference).collect();
+        contents.push(component);
         Ok(Self {
-            component,
-            contents,
+            roots: vec![name.clone()],
+            components: contents,
+            dependencies: BTreeMap::from([(name, used)]),
         })
     }
 }
@@ -202,14 +213,17 @@ fn encode(part: &str) -> String {
     encoded
 }
 
-/// Adds the images, on which the main component depends, and what they contain.
+fn reference(component: &Value) -> String {
+    text(&component["bom-ref"])
+}
+
+/// Adds the parts, on which the main component depends.
 ///
 /// Images with the same package share its component.
-fn add_images(document: &mut Value, images: &[ContainerImage]) {
-    if images.is_empty() {
+fn add_parts(document: &mut Value, parts: &[Part]) {
+    if parts.is_empty() {
         return;
     }
-    let reference = |component: &Value| text(&component["bom-ref"]);
     let root = reference(&document["metadata"]["component"]);
     let mut components: BTreeMap<String, Value> = take_array(&mut document["components"])
         .into_iter()
@@ -226,14 +240,18 @@ fn add_images(document: &mut Value, images: &[ContainerImage]) {
                 )
             })
             .collect();
-    for image in images {
-        let name = reference(&image.component);
+    for part in parts {
         dependencies
             .entry(root.clone())
             .or_default()
-            .insert(name.clone());
-        dependencies.insert(name, image.contents.iter().map(reference).collect());
-        for component in image.contents.iter().chain([&image.component]) {
+            .extend(part.roots.iter().cloned());
+        for (name, used) in &part.dependencies {
+            dependencies
+                .entry(name.clone())
+                .or_default()
+                .extend(used.iter().cloned());
+        }
+        for component in &part.components {
             components.insert(reference(component), component.clone());
         }
     }

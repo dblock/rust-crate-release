@@ -17,7 +17,7 @@ const RECORD: &str = ".sbom.sha256";
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(
     untagged,
-    expecting = "sbom must be a path, such as \"target/release.spdx.json\", or { generate = \"cyclonedx\" }"
+    expecting = "sbom must be a path, such as \"target/release.spdx.json\", or { generate = \"cyclonedx\" }, which can include = [\"target/portal.cdx.json\"]"
 )]
 pub enum SbomSource {
     /// A file that the project builds before packaging.
@@ -30,6 +30,54 @@ pub enum SbomSource {
 #[serde(deny_unknown_fields)]
 pub struct GeneratedSbom {
     pub generate: SbomFormat,
+    /// CycloneDX files of the project, for what rcr does not find itself. Each has another file name.
+    #[serde(default)]
+    pub include: Vec<PathBuf>,
+}
+
+impl GeneratedSbom {
+    /// Checks the names of the included files, before they exist.
+    pub(crate) fn validate(&self) -> Result {
+        for path in &self.include {
+            if !is_inside(path) {
+                return Err(Error::invalid(format!(
+                    "sbom includes {}, which must be a path inside the repository, such as \"target/portal.cdx.json\"",
+                    path.display()
+                )));
+            }
+        }
+        self.validate_names()
+    }
+
+    fn validate_names(&self) -> Result {
+        let mut names = BTreeSet::new();
+        for path in &self.include {
+            let name = filename(path)?;
+            // References in the SBOM start with the name.
+            if !names.insert(name) {
+                return Err(Error::invalid(format!(
+                    "sbom includes two files with the name {name}; rename one"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds the included files in `root`.
+    pub(crate) fn in_directory(&self, root: &Path) -> Self {
+        Self {
+            generate: self.generate,
+            include: self.include.iter().map(|path| root.join(path)).collect(),
+        }
+    }
+
+    pub(super) fn included(&self) -> Result<Vec<cyclonedx::Part>> {
+        self.validate_names()?;
+        self.include
+            .iter()
+            .map(|path| cyclonedx::Part::file(path))
+            .collect()
+    }
 }
 
 /// The format of a generated SBOM.
@@ -159,13 +207,16 @@ pub(super) fn filename(path: &Path) -> Result<&str> {
         })
 }
 
-/// Checks that `path` names a file inside the repository, before the file exists.
-pub(crate) fn validate_path(path: &Path) -> Result {
-    if path.as_os_str().is_empty()
-        || !path
+fn is_inside(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
             .components()
             .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-    {
+}
+
+/// Checks that `path` names a file inside the repository, before the file exists.
+pub(crate) fn validate_path(path: &Path) -> Result {
+    if !is_inside(path) {
         return Err(Error::invalid(
             "sbom must be a path inside the repository, such as \"target/release.spdx.json\"",
         ));
@@ -260,6 +311,7 @@ pub(super) fn retain(source: &Path, archive: &Path) -> Result {
 
 /// Generates the SBOM of the crates `names` next to `archive`, as [`retain`] does for a file.
 pub(super) fn retain_generated(
+    source: &GeneratedSbom,
     manifest: &Path,
     names: &[String],
     archive: &Path,
@@ -269,7 +321,7 @@ pub(super) fn retain_generated(
     let path = temporary.path().join(GENERATED);
     fs::write(
         &path,
-        cyclonedx::generate(manifest, names, &[], source_date_epoch)?,
+        cyclonedx::generate(manifest, names, &source.included()?, source_date_epoch)?,
     )?;
     retain_document(&Sbom::open(&path)?, archive)
 }

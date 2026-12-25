@@ -645,7 +645,7 @@ impl Configuration {
         }
         match sbom {
             SbomSource::Path(path) => crate::package::sbom::validate_path(path),
-            SbomSource::Generate(_) => Ok(()),
+            SbomSource::Generate(generated) => generated.validate(),
         }
     }
 
@@ -2329,7 +2329,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         )?;
         Arc::new(match &config.sbom {
             Some(SbomSource::Path(sbom)) => package.sbom(sbom),
-            Some(SbomSource::Generate(_)) => package.generated_sbom(
+            Some(SbomSource::Generate(generated)) => package.generated_sbom(
+                generated,
                 config
                     .containers
                     .iter()
@@ -2362,7 +2363,9 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 .generated_files(config.generated_files.clone())?;
             let package = match &config.sbom {
                 Some(SbomSource::Path(sbom)) => package.sbom(SbomSource::Path(root.join(sbom))),
-                Some(generated) => package.sbom(generated.clone()),
+                Some(SbomSource::Generate(generated)) => {
+                    package.sbom(SbomSource::Generate(generated.in_directory(&root)))
+                }
                 None => package,
             };
             if config.crates.is_empty() {
@@ -2924,6 +2927,10 @@ mod tests {
             let config = load(&format!("{destinations}{sbom}"))?;
             assert_eq!(config.sbom_filename(), Some("sbom.cdx.json"));
         }
+        let include = |files: &str| {
+            format!("{both}sbom = {{ generate = \"cyclonedx\", include = [{files}] }}\n")
+        };
+        load(&include("\"portal.cdx.json\", \"target/linked.cdx.json\""))?;
         for (refused, message) in [
             (
                 format!("{both}sbom = {{ generate = \"spdx\" }}\n"),
@@ -2933,6 +2940,12 @@ mod tests {
                 format!("{both}sbom = {{ generate = \"cyclonedx\", all = true }}\n"),
                 "sbom must be a path",
             ),
+            (include("\"../portal.cdx.json\""), "must be a path inside"),
+            (
+                include("\"a/portal.cdx.json\", \"b/portal.cdx.json\""),
+                "two files with the name portal.cdx.json",
+            ),
+            (include("\"target/my portal.json\""), "cannot be the name"),
         ] {
             let error = load(&refused).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
