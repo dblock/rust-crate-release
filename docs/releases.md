@@ -43,14 +43,14 @@ fn release_project() -> Result {
 
 Publication needs credentials and remote write access. In tests, inject `testing::SimulatedRegistry` and `testing::SimulatedReleaseHost` instead.
 
-The defaults are numeric releases, automatic changelog detection, UTC dates, `cargo fmt`, `test` and Clippy validation, a next patch version, local execution and preservation, bounded registry verification and no hosted release. Replace any provider in `workflow.components`: package, registry, repository, changelog, clock, validator, next-version policy, hosting, execution, artifact preservation, verification and diagnostics. For the changelog, use `AutomaticChangelog` (default), `KeepAChangelog`, `IntrideaChangelog` or `NoChangelog`. `semantic(history)` switches to [semantic releases](semantic.md) without a next version. Change components before you build or run the workflow.
+The defaults are numeric releases, automatic changelog detection, UTC dates, `cargo fmt`, `test` and Clippy validation, a next patch version, local execution and preservation, bounded registry verification and no hosted release. Replace any provider in `workflow.components`: package, registry, repository, changelog, clock, validator, next-version policy, hosting, execution, artifact preservation, verification and diagnostics. For the changelog, use `AutomaticChangelog` (default), `KeepAChangelog`, `IntrideaChangelog` or `NoChangelog`. Set `branch_updates` to `BranchUpdates::None` and `next_version` to `NextVersion::Disabled` for a [tag-only release](cli.md#tag-only-releases). `semantic(history)` switches to [semantic releases](semantic.md) without a next version. Change components before you build or run the workflow.
 
 ## Typed Lifecycle
 
 | Method | Steps |
 | --- | --- |
 | `prepare_workflow()`, `prepare` | Capture, analyze, prepare, validate, commit and build. It tags locally and keeps the archive and a Git bundle. It does not publish or push. |
-| `release_workflow()`, `release` | The same, then preserve, publish, push the release branch and tag, host, move floating tags, prepare the next version and verify. |
+| `release_workflow()`, `release` | The same, then preserve, publish, push the release branch and tag (or only the tag of a [tag-only release](cli.md#tag-only-releases)), host, move floating tags, prepare the next version and verify. |
 
 `prepare` and `release` also run diagnostics and configured observers. Each step implements `Step<Input>` with its own output marker type. `components.floating_tags` selects the [floating tags](cli.md#floating-tags) and adds a `floating-tags` step after hosting. A disabled host or next version is recorded as `Skipped`.
 

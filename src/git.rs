@@ -18,6 +18,17 @@ pub struct RepositoryState {
     pub shallow: bool,
 }
 
+/// How a release updates its branch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BranchUpdates {
+    /// Pushes the release commit, and the next development commit, to the branch.
+    #[default]
+    Push,
+    /// Pushes only the release tag. The branch never gets the release commit.
+    None,
+}
+
 /// A tag that moves to each release: `major` is `vX`, and `minor` is `vX.Y`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,6 +101,13 @@ pub trait ReleaseRepository: Send + Sync {
     fn stage_changes(&self) -> Result<String>;
     fn assert_prepared(&self, tree: &str) -> Result;
     fn commit(&self, tree: &str, message: &str) -> Result<String>;
+    /// Commits the prepared `tree` on top of HEAD for a release that pushes only its tag, also when the branch
+    /// already has a commit with the same tree. An unchanged tree makes no commit.
+    ///
+    /// The default is `commit`.
+    fn commit_for_tag(&self, tree: &str, message: &str) -> Result<String> {
+        self.commit(tree, message)
+    }
     fn ensure_tag(&self, tag: &str, commit: &str) -> Result;
     /// Creates an annotated tag whose message is exactly `message`, or reuses any tag already at `commit`,
     /// lightweight or annotated, without changing its message.
@@ -111,6 +129,28 @@ pub trait ReleaseRepository: Send + Sync {
     fn release_source(&self, commit: &str, version: &Version) -> Result<String> {
         let _ = version;
         Ok(commit.to_owned())
+    }
+    /// The commit that places `commit` in the history of the branch: the source commit of a release commit
+    /// whose `Branch-Updates: none` trailer says that only its tag was pushed, and `commit` itself otherwise.
+    ///
+    /// The default returns `commit`.
+    fn branch_commit(&self, commit: &str) -> Result<String> {
+        Ok(commit.to_owned())
+    }
+    /// The tagged commit of the release of `version` that was made from `source` and belongs to the branch,
+    /// if any. It fetches a tag that only the remote has.
+    ///
+    /// The default finds none.
+    fn release_of(&self, version: &Version, source: &str) -> Result<Option<String>> {
+        let _ = (version, source);
+        Ok(None)
+    }
+    /// The highest stable release that was made from `source` and belongs to the branch, if any.
+    ///
+    /// The default finds none.
+    fn latest_release_from(&self, source: &str) -> Result<Option<Version>> {
+        let _ = source;
+        Ok(None)
     }
     /// The release commit on the remote branch that was made from `source` and has its release tag, if any.
     /// It shows that a run from `source` is a rerun.
@@ -143,10 +183,11 @@ pub trait ReleaseRepository: Send + Sync {
         let _ = paths;
         Ok(Vec::new())
     }
-    /// Fails when a release tagged on the history of the checked-out branch is higher than `version`.
+    /// Fails when a release that belongs to the branch, up to its remote tip, is higher than `version`.
+    /// `branch_commit` decides where a release that pushed only its tag belongs.
     ///
     /// `base` is the manifest version of a channel build. Such a build is compared with stable releases only,
-    /// on the history of the remote branch, and its own base is left to the channel checks.
+    /// and its own base is left to the channel checks.
     fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result;
     fn local_tag(&self, tag: &str) -> Result<Option<String>>;
     fn remote_tag(&self, tag: &str) -> Result<Option<String>>;
@@ -191,9 +232,12 @@ pub trait ReleaseRepository: Send + Sync {
         Err(unsupported_channels())
     }
     /// Pushes only the release tag at `commit`, never a branch; an existing remote tag at another commit fails.
+    /// The default supports neither prerelease channels nor releases that push only their tag.
     fn push_tag(&self, commit: &str, tag: &str) -> Result {
         let _ = (commit, tag);
-        Err(unsupported_channels())
+        Err(Error::invalid(
+            "this repository provider cannot push only a release tag",
+        ))
     }
 }
 
@@ -205,11 +249,32 @@ fn unsupported_channels() -> Error {
     Error::invalid("this repository provider does not support prerelease channels")
 }
 
-/// The error for a channel build tag that another run created first.
-pub(crate) fn taken_channel_tag(tag: &str) -> Error {
+/// The error for the tag of a channel build or a tag-only release that another run created first.
+pub(crate) fn taken_tag(tag: &str) -> Error {
     Error::invalid(format!(
-        "prerelease tag {tag} already exists for another build; another run created it meanwhile, so run channel builds one at a time with a concurrency group and try again"
+        "tag {tag} already exists for another build; another run created it meanwhile, so run releases one at a time with a concurrency group and try again"
     ))
+}
+
+/// The error for a release tag that already exists at a commit that is not this release.
+pub(crate) fn taken_release_tag(tag: &str) -> Error {
+    Error::invalid(format!(
+        "{tag} is already released from another commit; release a higher version"
+    ))
+}
+
+/// The error for a release tag that only this checkout has, at a commit that is not this release.
+pub(crate) fn local_release_tag(tag: &str) -> Error {
+    Error::invalid(format!(
+        "tag {tag} is only in this checkout, at a commit that is not this release; check that this version is not published, then remove the tag with `git tag --delete {tag}`"
+    ))
+}
+
+/// The version of a release tag such as `v1.2.0`, without build metadata.
+fn release_version(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v')?)
+        .ok()
+        .filter(|version| version.build.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +445,114 @@ impl Git {
         Ok(tags)
     }
 
+    /// Whether this checkout has the object of `commit`.
+    fn has_commit(&self, commit: &str) -> bool {
+        self.git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .is_ok()
+    }
+
+    /// Fetches remote tags into this checkout. A plain fetch leaves out the tag of a release that pushed only
+    /// its tag, because no branch has its commit.
+    fn fetch_tags<'a>(&self, tags: impl Iterator<Item = &'a str>) -> Result {
+        let specs: Vec<_> = tags
+            .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
+            .collect();
+        // In batches, since a command line has a length limit on Windows.
+        for batch in specs.chunks(50) {
+            let mut args = vec!["fetch", "--no-tags", "--quiet", self.remote.as_str()];
+            args.extend(batch.iter().map(String::as_str));
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+
+    /// Fetches objects without creating tags for them.
+    fn fetch_objects(&self, objects: &[&str]) -> Result {
+        // In batches, since a command line has a length limit on Windows.
+        for batch in objects.chunks(50) {
+            let mut args = vec!["fetch", "--no-tags", "--quiet", self.remote.as_str()];
+            args.extend(batch);
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+
+    /// The commit of a tag in this checkout, or `None` when the tag is not on a commit.
+    fn tagged_commit(&self, tag: &str) -> Option<String> {
+        self.git(&[
+            "rev-parse",
+            "--quiet",
+            "--verify",
+            &format!("refs/tags/{tag}^{{commit}}"),
+        ])
+        .ok()
+    }
+
+    /// The releases that `select` accepts with their commits, lowest first, from the tags of the remote and those
+    /// that only this checkout has. It fetches missing commits, creates no tag, and leaves out a tag that is not
+    /// on a commit.
+    fn release_commits(&self, select: impl Fn(&Version) -> bool) -> Result<Vec<(Version, String)>> {
+        let select = |tag: &str| release_version(tag).filter(&select);
+        let mut releases = Vec::new();
+        for tag in self.git(&["tag", "--list", "v*"])?.lines() {
+            if let Some(version) = select(tag)
+                && let Some(commit) = self.tagged_commit(tag)
+            {
+                releases.push((version, commit));
+            }
+        }
+        let remote: Vec<_> = self
+            .remote_tags()?
+            .into_iter()
+            .filter_map(|(tag, remote)| Some((select(&tag)?, remote)))
+            .filter(|(version, remote)| {
+                !releases
+                    .iter()
+                    .any(|(known, commit)| known == version && *commit == remote.commit)
+            })
+            .collect();
+        let missing: Vec<_> = remote
+            .iter()
+            .filter(|(_, remote)| !self.has_commit(&remote.commit))
+            .map(|(_, remote)| remote.object.as_str())
+            .collect();
+        self.fetch_objects(&missing)?;
+        releases.extend(
+            remote
+                .into_iter()
+                .filter(|(_, remote)| self.has_commit(&remote.commit))
+                .map(|(version, remote)| (version, remote.commit)),
+        );
+        releases.sort();
+        Ok(releases)
+    }
+
+    /// Whether the release of `version` at `commit` was made from `source` and belongs to the branch.
+    fn made_from(&self, commit: &str, version: &Version, source: &str) -> Result<bool> {
+        Ok(self.branch_commit(commit)? == source
+            || (self.release_source(commit, version)? == source
+                && self.remote_contains(commit, &self.remote_head()?)?))
+    }
+
+    /// `release_of` without a change to the tags of this checkout.
+    pub(crate) fn find_release(&self, version: &Version, source: &str) -> Result<Option<String>> {
+        Self::object_id(source)?;
+        let tag = format!("v{version}");
+        let commit = match self.local_tag(&tag)? {
+            Some(commit) => commit,
+            None => {
+                let Some(commit) = self.remote_tag(&tag)? else {
+                    return Ok(None);
+                };
+                if !self.has_commit(&commit) {
+                    self.fetch_objects(&[&commit])?;
+                }
+                commit
+            }
+        };
+        Ok(self.made_from(&commit, version, source)?.then_some(commit))
+    }
+
     fn check_tag(&self, tag: &str) -> Result {
         command::run(
             &self.root,
@@ -501,7 +674,8 @@ impl Git {
             .map(|line| line.trim_start_matches('!').trim().to_owned())
     }
 
-    /// Asks the remote to accept a new channel build `tag` at HEAD without sending objects or changing refs.
+    /// Asks the remote to accept the new release `tag` of a channel build or a tag-only release at HEAD, without
+    /// sending objects or changing refs.
     pub fn check_tag_push(&self, tag: &str) -> Result<String> {
         self.check_tag(tag)?;
         let output = std::process::Command::new("git")
@@ -515,7 +689,7 @@ impl Git {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         if stdout.lines().any(|line| line.starts_with('!')) {
-            return Err(taken_channel_tag(tag));
+            return Err(taken_tag(tag));
         }
         Err(Error::invalid(format!(
             "the release cannot push tag {tag}; grant contents: write:\n{}",
@@ -612,11 +786,24 @@ fn ignore_line(path: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct GitHistory {
     repository: Git,
+    tag_only: bool,
 }
 
 impl GitHistory {
     pub fn new(repository: Git) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            tag_only: false,
+        }
+    }
+
+    /// For releases with `branch-updates = "none"`: every release made from the commit that is read is left out,
+    /// also one whose tag is directly on that commit.
+    pub fn tag_only(self) -> Self {
+        Self {
+            tag_only: true,
+            ..self
+        }
     }
 }
 
@@ -630,31 +817,43 @@ impl SemanticHistory for GitHistory {
         {
             return Err(Error::invalid("semantic releases require full Git history"));
         }
-        let tags = self.repository.git(&["tag", "--merged", source_sha])?;
+        let stable = |tag: &str| {
+            release_version(tag)
+                .filter(|version| version.pre.is_empty() && tag == format!("v{version}"))
+        };
+        let repository = &self.repository;
+        let local = repository.git(&["tag", "--list", "v*"])?;
+        let local: BTreeSet<_> = local.lines().map(str::to_owned).collect();
+        let remote = repository.remote_tags()?;
+        let missing = |tag: &&str| stable(tag).is_some() && !local.contains(*tag);
+        repository.fetch_tags(remote.keys().map(String::as_str).filter(missing))?;
+        let mut tags: Vec<_> = local
+            .iter()
+            .chain(remote.keys())
+            .filter_map(|tag| Some((stable(tag)?, tag)))
+            .collect();
+        tags.sort();
+        tags.dedup();
         let mut last_release: Option<SemanticTag> = None;
-        for tag in tags.lines() {
-            let Some(number) = tag.strip_prefix('v') else {
+        for (version, tag) in tags.into_iter().rev() {
+            let Some(commit) = repository.tagged_commit(tag) else {
                 continue;
             };
-            let Ok(version) = Version::parse(number) else {
-                continue;
+            // A release that pushed only its tag has its source commit in this history. One made from
+            // `source_sha` itself is what a rerun repeats, so it is not an earlier release.
+            let placed = repository.branch_commit(&commit)?;
+            let repeated = if self.tag_only {
+                repository.release_source(&commit, &version)? == source_sha
+            } else {
+                placed != commit && placed == source_sha
             };
-            if !version.pre.is_empty() || !version.build.is_empty() || tag != format!("v{version}")
-            {
-                continue;
-            }
-            if last_release
-                .as_ref()
-                .is_none_or(|last| version > last.version)
-            {
+            if !repeated && repository.is_ancestor(&placed, source_sha)? {
                 last_release = Some(SemanticTag {
-                    tag: tag.into(),
+                    tag: tag.clone(),
                     version,
-                    commit: self
-                        .repository
-                        .local_tag(tag)?
-                        .ok_or_else(|| Error::invalid("release tag disappeared"))?,
+                    commit,
                 });
+                break;
             }
         }
         let range = last_release
@@ -730,6 +929,61 @@ impl ReleaseRepository for Git {
         })
     }
 
+    fn branch_commit(&self, commit: &str) -> Result<String> {
+        Self::object_id(commit)?;
+        let output = self.git(&[
+            "show",
+            "-s",
+            "--format=%s%x00%(trailers:key=Branch-Updates,valueonly)",
+            commit,
+        ])?;
+        let version = output
+            .split_once('\0')
+            .filter(|(_, updates)| updates.trim() == "none")
+            .and_then(|(subject, _)| Version::parse(subject.strip_prefix("Release ")?).ok());
+        match version {
+            Some(version) => self.release_source(commit, &version),
+            None => Ok(commit.to_owned()),
+        }
+    }
+
+    fn release_of(&self, version: &Version, source: &str) -> Result<Option<String>> {
+        let found = self.find_release(version, source)?;
+        let tag = format!("v{version}");
+        if found.is_some() && self.local_tag(&tag)?.is_none() {
+            self.fetch_tags(std::iter::once(tag.as_str()))?;
+        }
+        Ok(found)
+    }
+
+    fn latest_release_from(&self, source: &str) -> Result<Option<Version>> {
+        Self::object_id(source)?;
+        let releases = self.release_commits(|version| version.pre.is_empty())?;
+        // The tag of a release is on its source commit or on the only child that the release made.
+        let commits: BTreeSet<_> = releases.iter().map(|(_, commit)| commit.as_str()).collect();
+        let mut candidates = BTreeSet::new();
+        // In batches, since a command line has a length limit on Windows.
+        for batch in commits.into_iter().collect::<Vec<_>>().chunks(50) {
+            let mut args = vec!["rev-list", "--no-walk", "--parents"];
+            args.extend(batch);
+            for line in self.git(&args)?.lines() {
+                let ids: Vec<_> = line.split_whitespace().collect();
+                if ids[0] == source || ids[1..] == [source] {
+                    candidates.insert(ids[0].to_owned());
+                }
+            }
+        }
+        for (version, commit) in releases.into_iter().rev() {
+            if candidates.contains(&commit)
+                && self.release_source(&commit, &version)? == source
+                && self.made_from(&commit, &version, source)?
+            {
+                return Ok(Some(version));
+            }
+        }
+        Ok(None)
+    }
+
     fn released_from(&self, source: &str) -> Result<Option<String>> {
         Self::object_id(source)?;
         let head = self.remote_head()?;
@@ -759,8 +1013,7 @@ impl ReleaseRepository for Git {
                 // The release goes on with the local tag, which this checkout may not have fetched.
                 let tag = format!("v{version}");
                 if self.local_tag(&tag)?.is_none() {
-                    let spec = format!("refs/tags/{tag}:refs/tags/{tag}");
-                    self.git(&["fetch", "--no-tags", &self.remote, &spec])?;
+                    self.fetch_tags(std::iter::once(tag.as_str()))?;
                 }
                 return Ok(Some(commit.into()));
             }
@@ -813,51 +1066,27 @@ impl ReleaseRepository for Git {
 
     fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result {
         let channel = base.is_some();
-        let release = |tag: &str| {
-            let found = Version::parse(tag.strip_prefix('v')?).ok()?;
-            (found.build.is_empty()
-                && found > *version
-                && Some(&found) != base
-                && (!channel || found.pre.is_empty()))
-            .then_some(found)
-        };
-        // Tags on the remote and tags that only this checkout has.
-        let mut higher = Vec::new();
-        for tag in self.git(&["tag", "--list", "v*"])?.lines() {
-            if let Some(found) = release(tag)
-                && let Some(commit) = self.local_tag(tag)?
-            {
-                higher.push((found, commit));
-            }
-        }
-        for (tag, remote) in self.remote_tags()? {
-            if let Some(found) = release(&tag) {
-                higher.push((found, remote.commit));
-            }
-        }
+        let higher = self.release_commits(|found| {
+            found > version && Some(found) != base && (!channel || found.pre.is_empty())
+        })?;
         if higher.is_empty() {
             return Ok(());
         }
         if self.git(&["rev-parse", "--is-shallow-repository"])? != "false" {
             return Err(Error::invalid("release requires full Git history"));
         }
-        higher.sort();
-        // A channel build may be of an older commit, so it is compared with everything released on the
+        // The source may be an older commit, so the version is compared with everything released on the
         // branch since, which the checkout may not have yet.
-        let history = if channel {
-            self.remote_head()?
-        } else {
-            self.git(&["rev-parse", "HEAD"])?
-        };
-        if channel {
-            self.git(&["fetch", "--no-tags", &self.remote, &history])?;
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        let remote = self.remote_head()?;
+        if !self.has_commit(&remote) {
+            self.git(&["fetch", "--no-tags", &self.remote, &remote])?;
         }
         for (found, commit) in higher.into_iter().rev() {
-            // A commit that a full clone does not have is not in the history of its branch.
-            let present = self
-                .git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                .is_ok();
-            if present && self.is_ancestor(&commit, &history)? {
+            let placed = self.branch_commit(&commit)?;
+            if self.is_ancestor(&placed, &remote)?
+                || (!channel && self.is_ancestor(&placed, &head)?)
+            {
                 return Err(Error::invalid(format!(
                     "version {version} is not higher than v{found}, which is already released on this branch"
                 )));
@@ -932,9 +1161,15 @@ impl ReleaseRepository for Git {
             };
             if let Some(pushed) = pushed {
                 self.git(&["update-ref", "HEAD", &pushed, &head])?;
-            } else {
-                self.git(&["commit", "-m", message])?;
             }
+        }
+        self.commit_for_tag(tree, message)
+    }
+
+    fn commit_for_tag(&self, tree: &str, message: &str) -> Result<String> {
+        self.assert_prepared(tree)?;
+        if self.git(&["rev-parse", "HEAD^{tree}"])? != tree {
+            self.git(&["commit", "-m", message])?;
         }
         if self.git(&["rev-parse", "HEAD^{tree}"])? != tree {
             return Err(Error::invalid(
@@ -1226,14 +1461,14 @@ impl ReleaseRepository for Git {
         }
         match self.remote_tag(tag)? {
             Some(remote) if remote == commit => return Ok(()),
-            Some(_) => return Err(taken_channel_tag(tag)),
+            Some(_) => return Err(taken_tag(tag)),
             None => {}
         }
         let spec = format!("refs/tags/{tag}:refs/tags/{tag}");
         if let Err(error) = self.git(&["push", &self.remote, &spec]) {
             // A tag that another run pushed after the check above rejects this push.
             return Err(match self.remote_tag(tag)? {
-                Some(remote) if remote != commit => taken_channel_tag(tag),
+                Some(remote) if remote != commit => taken_tag(tag),
                 _ => error,
             });
         }

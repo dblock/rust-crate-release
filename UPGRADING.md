@@ -28,6 +28,13 @@ assets = ["target/**/*.zip", "dist/**/*.tar.gz"]
 generated-files = ["src/**", "data/**"]
 ```
 
+[#110](https://github.com/dblock/rust-crate-release/pull/110) adds `branch-updates` to `rcr.toml`. Nothing changes without that line, except in these cases:
+
+- A new version must be higher than every release of the remote release branch, also those made after the commit that you release. Before, only the releases in the history of that commit counted. A rerun still finishes an earlier release whose tag exists, on the remote or in your checkout. Give a higher version, or release an older line from a [maintenance branch](docs/cli.md#patch-branches).
+- A new stable release no longer becomes the latest release on GitHub when the current latest one has a higher version, for example `v1.5.0` from the default branch after `v2.0.0`.
+- In the Rust API, `Configuration` and `ReleaseComponents` have the new field `branch_updates`, so struct literals add it. `BranchUpdates::Push` keeps the behavior of 0.8.0.
+- `ReleaseRepository` has new methods with defaults that suit a repository without tag-only releases, so your own providers still compile.
+
 ## 0.7.0 to 0.8.0
 
 [#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.

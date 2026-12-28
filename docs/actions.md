@@ -59,7 +59,7 @@ In **Settings > Environments**, create `release` and allow deployments from your
 
 The workflow pushes a release commit and `vX.Y.Z` tag, then a development commit, with no pull request. With [`floating-tags`](cli.md#floating-tags), it also force-pushes `vX` or `vX.Y`. Your branch and tag rules must allow these, because `contents: write` does not bypass them.
 
-**A default branch that requires pull requests blocks the release push.** With no bypass actors, you must remove that requirement, which also lets other writers push directly. Keep force-push and deletion protections. Status check, signing, push restriction and tag rules must also allow the release commits and tags. Check this before releasing: a crate can be published before a blocked push fails. rcr never changes repository protections.
+**A default branch that requires pull requests blocks the release push.** With no bypass actors, either use a [tag-only release](cli.md#tag-only-releases), which never pushes to the branch, or remove that requirement, which also lets other writers push directly. Keep force-push and deletion protections. Status check, signing, push restriction and tag rules must also allow the release commits and tags. Check this before releasing: a crate can be published before a blocked push fails. rcr never changes repository protections.
 
 Organization policies must allow the workflow and its actions. No Cargo token secret, personal access token or `secrets: inherit` is needed.
 
@@ -114,7 +114,7 @@ jobs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `tool-ref` | Required | The rcr tag or commit, the same as in `uses`. |
-| `version` | Empty | A version, or a [channel](#pre-release-channel-builds). Empty uses the manifest. |
+| `version` | Empty | A version, or a [channel](#pre-release-channel-builds). Empty uses the manifest. A [tag-only release](cli.md#tag-only-releases) needs one, unless it is semantic. |
 | `dry-run` | `false` | [Rehearse](#dry-run-a-release) without publishing. |
 | `config` | `rcr.toml` | Another configuration file, relative to the project root. |
 | `attestations` | Empty | [`build-provenance`](#attest-build-provenance), [`sbom`](#attest-an-sbom) or both, separated by spaces or commas. |
@@ -286,7 +286,7 @@ Keep the checkout credentials in the version job, since `rcr channel next` reads
 | Authentication fails | Check that the crate exists, its publisher matches your repository, `release.yml` and `release`, and the job has `id-token: write`. |
 | Stored-token guard fails | Remove `CARGO_REGISTRY_TOKEN` and authentication actions from the job. |
 | Artifact verification fails | Check `actions: read` and the upload step. Do not bypass verification. |
-| Git push fails after publication | Check crates.io and remote tags before retrying, and your [branch rules](#configure-github). |
+| Git push fails after publication | Check crates.io and remote tags before retrying, and your [branch rules](#configure-github). A [tag-only release](cli.md#tag-only-releases) needs no push to the branch. |
 | Formatting, tests or packaging fail | Read the command's output. Check the lockfile and required tools and libraries. |
 | Run looks stuck | Builds and validation can take minutes, and command output may appear only at the end. Do not start a second release. |
 | `not_visible` | Wait, then [verify](recovery.md#verify-without-publishing). Do not upload again. |
@@ -458,6 +458,7 @@ Every run, also a dry run, checks these after setup and before preparation, with
 - **Trusted publishing:** rcr exchanges the job's OIDC token at crates.io, then revokes it unused. GitHub-only releases and `publish-command` skip this.
 - **Push access:** `git push --dry-run` to the release branch fails without `contents: write`, or if the branch moved since dispatch.
 - **Repository rules:** rcr reads the [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) of the release branch and `vX.Y.Z` tag. Branch rules that require pull requests, status checks, signed commits, deployments or a merge queue, or restrict updates, fail. So do tag rules that restrict creation or require signatures. With [`floating-tags`](cli.md#floating-tags), rules that restrict updates or force pushes on those tags fail too. Rules the token can bypass pass. Other rules, such as commit message, author email, file path and linear history, are not checked.
+- **Tag-only releases:** with [`branch-updates = "none"`](cli.md#tag-only-releases), rcr checks that a version is given and that the changelog has its dated section, and checks push access and rules for the tag instead of the branch. It also checks that the source commit is in the history of the remote branch, and that a new version is higher than every release of the branch.
 
 The check reads the rules of the repository that dispatched the run. Classic branch protection needs admin access to read, so it only adds a warning. The check cannot confirm that the publisher belongs to this crate or that crates.io will accept the archive. A semantic release without a `version` input skips tag rules.
 

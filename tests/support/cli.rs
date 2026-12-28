@@ -109,6 +109,10 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Setup Commands", check_setup),
         ("Several Crates", check_crate_set),
         ("Pull Request Notes", check_pull_request_notes),
+        (
+            "Tag-Only Pull Request Notes",
+            check_tag_only_pull_request_notes,
+        ),
         ("Configuration and Run Binding", check_configuration),
         ("Patch Branch Release", check_patch_branch),
         ("Unknown Changelogs", check_unknown_changelog),
@@ -126,6 +130,9 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Missing Container Login", check_missing_container_login),
         ("Missing Container Image", check_missing_container_image),
         ("Prerelease Channel Build", check_channel),
+        ("Tag-Only Release", check_tag_only),
+        ("Tag-Only Set Version", check_tag_only_set_version),
+        ("Tag-Only Container Images", check_tag_only_images),
     ];
     #[cfg(unix)]
     let checks = [
@@ -539,6 +546,325 @@ fn check_channel(binary: &Path) -> Result {
     check_crate_channel(binary)
 }
 
+/// A release with `branch-updates = "none"` from preflight to a rerun, on a branch that refuses direct pushes.
+fn check_tag_only(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    let remote = Git::new(root, "master", "origin")?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let api = artifacts::Server::new(Vec::new())?;
+    {
+        let mut metadata = api.metadata.lock().unwrap();
+        metadata["reads"]["/repos/fixture/project/branches/master"] =
+            serde_json::json!({"protected": false});
+        metadata["reads"]["/repos/fixture/project/rules/branches/master"] =
+            serde_json::json!([{"type": "pull_request", "ruleset_id": 7}]);
+        metadata["reads"]["/repos/fixture/project/rulesets/7"] =
+            serde_json::json!({"name": "Main", "current_user_can_bypass": "never"});
+    }
+    let action = |version: &str| {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .env("GITHUB_OUTPUT", &outputs)
+            .env("RCR_VERSION", version);
+        command
+    };
+    let preflight = |version: &str| {
+        action(version)
+            .arg("--test-github-api")
+            .arg(&api.endpoint)
+            .args(["actions", "preflight"])
+            .output()
+    };
+    let refused = |output: Output, message: &str| -> Result {
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            !output.status.success() && error.contains(message),
+            "{error}"
+        );
+        Ok(())
+    };
+    // The error for a protected branch names the setting that needs no push to it.
+    refused(
+        preflight("")?,
+        "requires pull_request. A release with branch-updates = \"none\" pushes only its tag",
+    )?;
+
+    fs::write(
+        root.join("rcr.toml"),
+        format!("branch-updates = \"none\"\n{config}"),
+    )?;
+    commit(root)?;
+    refused(preflight("")?, "needs an explicit version")?;
+    refused(preflight("0.3.0")?, "has no dated section for 0.3.0")?;
+    refused(
+        action("").args(["actions", "prepare"]).output()?,
+        "needs an explicit version",
+    )?;
+    refused(
+        action("0.3.0").args(["actions", "prepare"]).output()?,
+        "has no dated section for 0.3.0",
+    )?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n\n## [0.3.0-rc.1] - 2026-11-09\n\n- Candidate.\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let checked = success(preflight("0.3.0")?)?;
+    assert_eq!(
+        checked["checks"],
+        serde_json::json!([
+            "Verified the checkout is clean after setup",
+            "Verified the dated section for 0.3.0 in CHANGELOG.md",
+            "Skipped crates.io trusted publishing: GitHub-only publication",
+            "Skipped branch checks: a release with branch-updates = \"none\" pushes only its tag",
+            "Verified the source commit is on the remote release branch",
+            "Verified 0.3.0 is higher than every release of the branch",
+            "Verified push access to tag v0.3.0",
+            "Verified no GitHub rule blocks pushing tag v0.3.0",
+        ])
+    );
+
+    // A dry run needs the version too, and pushes nothing.
+    let host = fixture.temporary_directory().join("hosting");
+    let prepare = |version: Option<&str>| {
+        let mut command = process(binary, root);
+        command.arg("--test-host").arg(&host).arg("prepare");
+        if let Some(version) = version {
+            command.args(["--release-version", version]);
+        }
+        command.output()
+    };
+    refused(prepare(None)?, "needs an explicit version")?;
+    for increment in ["major", "minor", "patch"] {
+        let message = format!("cannot be the increment {increment:?}; give the exact version");
+        refused(prepare(Some(increment))?, &message)?;
+        refused(preflight(increment)?, &message)?;
+        refused(
+            process(binary, root)
+                .args(["set-version", increment])
+                .output()?,
+            &message,
+        )?;
+    }
+    refused(
+        process(binary, root)
+            .args(["set-version", "0.3.0+build.1"])
+            .output()?,
+        "build-metadata versions are unsupported",
+    )?;
+    assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
+    assert_eq!(git_text(root, &["rev-parse", "HEAD"])?, source);
+    let dry = success(prepare(Some("0.3.0-rc.1"))?)?;
+    assert_eq!(dry["version"], "0.3.0-rc.1");
+    assert_eq!(remote.remote_tag("v0.3.0-rc.1")?, None);
+    assert_eq!(remote.remote_head()?, source);
+    git_text(root, &["reset", "--hard", &source])?;
+    git_text(root, &["tag", "--delete", "v0.3.0-rc.1"])?;
+
+    let release = |version: &str| -> Result<Value> {
+        // Every run starts on a new runner, without the files of another one.
+        fs::remove_dir_all(root.join(".git/rcr"))?;
+        let prepared = success(action(version).args(["actions", "prepare"]).output()?)?;
+        assert_eq!(prepared["version"], version);
+        let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+            prepared["archive"].as_str().unwrap(),
+        ))?;
+        let directory = artifact.path().parent().unwrap();
+        let mut files = artifact.asset_bytes()?;
+        for name in [
+            format!("product-{version}.bundle"),
+            "source-inputs.json".into(),
+        ] {
+            files.push((name.clone(), fs::read(directory.join(name))?));
+        }
+        // A pull request is merged while the release runs.
+        let head = remote.remote_head()?;
+        let merged = git_text(
+            root,
+            &[
+                "commit-tree",
+                &format!("{head}^{{tree}}"),
+                "-p",
+                &head,
+                "-m",
+                "Merged",
+            ],
+        )?;
+        git_text(
+            root,
+            &["push", "origin", &format!("{merged}:refs/heads/master")],
+        )?;
+        let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+        success(
+            action(version)
+                .arg("--test-artifact-api")
+                .arg(&server.endpoint)
+                .env("RCR_ARTIFACT_ID", "123")
+                .args(["actions", "release"])
+                .output()?,
+        )
+    };
+    // Both versions are released from one source commit, although the manifest has another version.
+    for version in ["0.3.0-rc.1", "0.3.0"] {
+        let released = release(version)?;
+        let tag = format!("v{version}");
+        let tagged = released["commit"].as_str().unwrap();
+        assert_eq!(released["next_version"], Value::Null);
+        assert_eq!(remote.remote_tag(&tag)?.as_deref(), Some(tagged));
+        assert_eq!(
+            git_text(root, &["rev-parse", &format!("{tagged}^")])?,
+            source
+        );
+        assert!(
+            git_text(root, &["show", "-s", "--format=%B", tagged])?
+                .ends_with("\nBranch-Updates: none")
+        );
+        let head = remote.remote_head()?;
+        assert!(
+            git_text(root, &["show", &format!("{head}:product/Cargo.toml")])?
+                .contains("version = \"0.1.0\"")
+        );
+        assert!(host.join(&tag).join("release.json").is_file());
+        git_text(root, &["reset", "--hard", &source])?;
+    }
+
+    // A rerun from the source commit finds the same release, although the branch moved.
+    let tagged = remote.remote_tag("v0.3.0")?;
+    git_text(root, &["tag", "--delete", "v0.3.0"])?;
+    let references = git_text(root, &["for-each-ref"])?;
+    let checked = success(preflight("0.3.0")?)?;
+    assert_eq!(
+        checked["checks"][5],
+        "Reusing the existing release v0.3.0 of this commit"
+    );
+    // Preflight fetches no tag.
+    assert_eq!(git_text(root, &["for-each-ref"])?, references);
+    let again = success(prepare(Some("0.3.0"))?)?;
+    assert_eq!(again["commit"].as_str(), tagged.as_deref());
+
+    // From another commit the version is taken, and a lower one is refused.
+    git_text(root, &["reset", "--hard", &remote.remote_head()?])?;
+    refused(
+        preflight("0.3.0")?,
+        "v0.3.0 is already released from another commit",
+    )?;
+    refused(prepare(Some("0.2.0"))?, "0.2.0 is not higher than v0.3.0")?;
+    // Preflight refuses it too, and a commit that is only local.
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [0.4.0] - 2026-11-11\n\n- More.\n\n## [0.2.0] - 2026-11-01\n\n- Older.\n",
+    )?;
+    git_text(root, &["commit", "--all", "-m", "Date versions"])?;
+    refused(preflight("0.4.0")?, "must be on the remote release branch")?;
+    git_text(root, &["push", "origin", "HEAD:refs/heads/master"])?;
+    // Preflight fetches the missing commit of the higher release, without a tag or another reference.
+    git_text(root, &["tag", "--delete", "v0.3.0"])?;
+    git_text(root, &["reflog", "expire", "--expire=now", "--all"])?;
+    git_text(root, &["gc", "--quiet", "--prune=now"])?;
+    let missing = tagged.as_deref().unwrap();
+    let present = || git_text(root, &["cat-file", "-e", missing]).is_ok();
+    assert!(!present());
+    let references = git_text(root, &["for-each-ref"])?;
+    refused(preflight("0.2.0")?, "0.2.0 is not higher than v0.3.0")?;
+    assert!(present());
+    assert_eq!(git_text(root, &["for-each-ref"])?, references);
+    git_text(root, &["tag", "v0.4.0", &source])?;
+    refused(preflight("0.4.0")?, "tag v0.4.0 is only in this checkout")?;
+    git_text(root, &["tag", "--delete", "v0.4.0"])?;
+
+    // Rules for the tag still apply, and a semantic release has no version to give.
+    api.metadata.lock().unwrap()["reads"]["/repos/fixture/project/rulesets"] =
+        serde_json::json!([{"id": 8, "target": "tag"}]);
+    api.metadata.lock().unwrap()["reads"]["/repos/fixture/project/rulesets/8"] = serde_json::json!({
+        "name": "Tags", "enforcement": "active", "current_user_can_bypass": "never",
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+        "rules": [{"type": "creation"}],
+    });
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.4.0] - 2026-11-11\n\n- More.\n",
+    )?;
+    commit(root)?;
+    refused(preflight("0.4.0")?, "ruleset \"Tags\" requires creation")?;
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(
+        root.join("rcr.toml"),
+        format!("workflow = \"semantic\"\n{config}"),
+    )?;
+    commit(root)?;
+    let checked = success(preflight("")?)?;
+    assert!(
+        checked["checks"]
+            .as_array()
+            .unwrap()
+            .contains(&"Verified push access to release tags".into()),
+        "{checked}"
+    );
+    Ok(())
+}
+
+/// Jobs that build release files apply the version that a tag-only release is given.
+fn check_tag_only_set_version(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    let set_version = |version: &str| {
+        process(binary, root)
+            .args(["set-version", version])
+            .output()
+    };
+    let refused = set_version("0.3.0")?;
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success(),
+        "a pushed release sets its own version"
+    );
+    assert!(error.contains("0.3.0"), "{error}");
+    fs::create_dir_all(root.join(".github/workflows"))?;
+    fs::write(root.join(".github/workflows/use.yml"), "product@v0.3.0\n")?;
+    fs::write(root.join("README.md"), "product 0.1.0\n")?;
+    fs::write(root.join("version.txt"), "0.1.0\n")?;
+    fs::write(
+        root.join("rcr.toml"),
+        format!(
+            "branch-updates = \"none\"\n{config}[channels.next]\n[[version-references]]\nfile = \"version.txt\"\npattern = \"^(.+)$\"\n[[release-references]]\nfile = \"README.md\"\npattern = \"product (.+)\"\n[[release-references]]\nfile = \".github/workflows/use.yml\"\npattern = \"product@v(.+)\"\n"
+        ),
+    )?;
+    commit(root)?;
+    let applied = success(set_version("0.3.0")?)?;
+    assert_eq!(applied["operation"], "set-version");
+    assert_eq!(applied["version"], "0.3.0");
+    assert_eq!(applied["tag"], "v0.3.0");
+    assert_eq!(applied["applied"], true);
+    let read = |file: &str| fs::read_to_string(root.join(file));
+    assert!(read("product/Cargo.toml")?.contains("version = \"0.3.0\""));
+    assert!(read("Cargo.lock")?.contains("version = \"0.3.0\""));
+    assert_eq!(read("version.txt")?, "0.3.0\n");
+    assert_eq!(read("README.md")?, "product 0.3.0\n");
+    git_text(root, &["checkout", "--", "."])?;
+    // A prerelease leaves the release references alone, as its release does.
+    success(set_version("0.3.0-rc.1")?)?;
+    assert_eq!(read("version.txt")?, "0.3.0-rc.1\n");
+    assert_eq!(read("README.md")?, "product 0.1.0\n");
+    git_text(root, &["checkout", "--", "."])?;
+    // Channel builds are selected as before.
+    assert_eq!(
+        success(set_version("0.1.0-next.1")?)?["version"],
+        "0.1.0-next.1"
+    );
+    git_text(root, &["checkout", "--", "."])?;
+    // The release cannot change a workflow file, so the branch must have the version already.
+    for version in ["0.4.0", "0.3.0+build"] {
+        assert!(!set_version(version)?.status.success(), "{version}");
+        git_text(root, &["checkout", "--", "."])?;
+    }
+    Ok(())
+}
+
 /// A channel build of a crates.io project publishes only a GitHub prerelease of its source.
 fn check_crate_channel(binary: &Path) -> Result {
     let fixture = GitProject::cargo_library()?;
@@ -798,6 +1124,114 @@ fn check_missing_container_image(binary: &Path) -> Result {
         "{error}"
     );
     assert_eq!(git_text(root, &["tag", "--list"])?, "");
+    Ok(())
+}
+
+/// Assets and images are checked before the tag is pushed. An earlier release is finished with the patterns of its
+/// own commit, after the branch got another platform and a higher release.
+fn check_tag_only_images(binary: &Path) -> Result {
+    let (fixture, _) = container_project()?;
+    let root = fixture.root();
+    let config = format!(
+        "branch-updates = \"none\"\n{}",
+        fs::read_to_string(root.join("rcr.toml"))?
+    );
+    fs::write(root.join("rcr.toml"), &config)?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [0.3.0] - 2026-11-11\n\n- More.\n\n## [0.2.0] - 2026-11-10\n\n- Initial binary release.\n",
+    )?;
+    commit(root)?;
+    let earlier = git_text(root, &["rev-parse", "HEAD"])?;
+    let registry = registry::Registry::new()?;
+    let host = fixture.temporary_directory().join("hosting");
+    let run = |command: &str, commit: &str, version: &str| -> Result<Output> {
+        git_text(root, &["reset", "--hard", commit])?;
+        if root.join(".git/rcr").exists() {
+            fs::remove_dir_all(root.join(".git/rcr"))?;
+        }
+        // On Windows, Cargo gives the programs of every version the same path and can keep a newer one.
+        let cleaned = Command::new("cargo")
+            .args(["clean", "--offline", "--package", "product"])
+            .args(["--package", "xtask"])
+            .env_remove("CARGO_TARGET_DIR")
+            .current_dir(root)
+            .output()?;
+        assert!(
+            cleaned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cleaned.stderr)
+        );
+        Ok(process(binary, root)
+            .arg("--test-host")
+            .arg(&host)
+            .arg("--test-container-registry")
+            .arg(&registry.endpoint)
+            .env("FIXTURE_USER", "user")
+            .env("FIXTURE_TOKEN", "token")
+            .args([command, "--release-version", version])
+            .output()?)
+    };
+
+    // The first release stops after its tag was pushed.
+    let prepared = success(run("prepare", &earlier, "0.2.0")?)?;
+    git_text(root, &["push", "origin", "refs/tags/v0.2.0"])?;
+
+    git_text(root, &["reset", "--hard", &earlier])?;
+    let patterns = config.replace(
+        "\"widget-linux-*.tar\"",
+        "\"widget-linux-a*.tar\", \"widget-linux-riscv64.tar\"",
+    );
+    assert_ne!(patterns, config);
+    fs::write(root.join("rcr.toml"), patterns)?;
+    commit(root)?;
+    let incomplete = git_text(root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        root.join("images/widget-linux-riscv64.tar"),
+        image_file("riscv64")?,
+    )?;
+    commit(root)?;
+    let later = git_text(root, &["rev-parse", "HEAD"])?;
+    fs::write(root.join("images/My Image.tar"), "image")?;
+    commit(root)?;
+    let renamed = git_text(root, &["rev-parse", "HEAD"])?;
+    for (source, message) in [
+        (
+            &incomplete,
+            "image pattern widget-linux-riscv64.tar matches no release asset",
+        ),
+        (
+            &renamed,
+            "GitHub would change the release asset name \"My Image.tar\"",
+        ),
+    ] {
+        let failed = run("release", source, "0.3.0")?;
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && error.contains(message),
+            "{error}"
+        );
+        assert_eq!(
+            git_text(root, &["ls-remote", "--tags", "origin", "v0.3.0"])?,
+            ""
+        );
+        assert!(!host.join("v0.3.0").exists());
+        // A version that is tagged only in this checkout belongs to the commit it was made from.
+        if !git_text(root, &["tag", "--list", "v0.3.0"])?.is_empty() {
+            git_text(root, &["tag", "--delete", "v0.3.0"])?;
+        }
+    }
+
+    success(run("release", &later, "0.3.0")?)?;
+    let latest = registry.digest("fixture/widget/0.3.0");
+    assert!(latest.is_some());
+    assert_eq!(registry.digest("fixture/widget/0.2.0"), None);
+    let finished = success(run("release", &earlier, "0.2.0")?)?;
+    assert_eq!(finished["commit"], prepared["commit"]);
+    assert!(host.join("v0.2.0").join("release.json").is_file());
+    let image = registry.digest("fixture/widget/0.2.0");
+    assert!(image.is_some() && image != latest);
+    assert_eq!(registry.digest("fixture/widget/latest"), latest);
     Ok(())
 }
 
@@ -1957,7 +2391,7 @@ fn check_github_actions(binary: &Path) -> Result {
             "Skipped crates.io trusted publishing: GitHub-only publication",
             "Verified push access to master",
             "Verified no GitHub rule blocks pushing master and tag v0.1.0",
-            "Warning: master has branch protection, which needs admin access to read; confirm the release token may push to it",
+            "Warning: master has branch protection, which needs admin access to read; confirm the release token may push to it. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
         ])
     );
     let invalid = invoke()
@@ -2383,6 +2817,65 @@ fn check_pull_request_notes(binary: &Path) -> Result {
     assert_eq!(success(release().output()?)?["commit"], completed["commit"]);
     assert_eq!(api.requests.lock().unwrap().len(), 1);
     git.assert_clean()?;
+    Ok(())
+}
+
+/// GitHub release notes of releases that push only their tag, from one source commit.
+fn check_tag_only_pull_request_notes(binary: &Path) -> Result {
+    let fixture = github_project()?;
+    let root = fixture.root();
+    let git = Git::new(root, "master", "origin")?;
+    git.ensure_tag("v0.0.1", &git.inspect()?.head)?;
+    let config = root.join("rcr.toml");
+    fs::write(
+        &config,
+        format!(
+            "branch-updates = \"none\"\n{}\ngithub-repository = \"owner/repository\"\nchangelog-format = \"github-release-notes\"\n",
+            fs::read_to_string(&config)?,
+        ),
+    )?;
+    fs::remove_file(root.join("CHANGELOG.md"))?;
+    commit(root)?;
+    let source = git.inspect()?.head;
+    let api = artifacts::Server::new(Vec::new())?;
+    let host = fixture.temporary_directory().join("tag-only-notes-host");
+    let release = |version: &str| -> Result<Value> {
+        success(
+            process(binary, root)
+                .arg("--test-host")
+                .arg(&host)
+                .arg("--test-github-api")
+                .arg(&api.endpoint)
+                .args(["release", "--release-version", version])
+                .output()?,
+        )
+    };
+    for version in ["0.1.0", "0.2.0"] {
+        let notes = format!("## What's Changed\n\n* Changes of {version}\n");
+        api.metadata.lock().unwrap()["generated_notes"] = serde_json::json!({"body":notes});
+        let released = release(version)?;
+        assert_eq!(released["version"], version);
+        {
+            let requests = api.requests.lock().unwrap();
+            let request = requests.last().unwrap();
+            let parameters: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(parameters["tag_name"], format!("v{version}"));
+            assert_eq!(parameters["target_commitish"], source);
+            assert_eq!(parameters["previous_tag_name"], "v0.0.1");
+        }
+        // A rerun from a fresh checkout keeps the notes of the tag.
+        git_text(root, &["reset", "--hard", &source])?;
+        git_text(root, &["tag", "--delete", &format!("v{version}")])?;
+        let requests = api.requests.lock().unwrap().len();
+        assert_eq!(release(version)?["commit"], released["commit"]);
+        assert_eq!(api.requests.lock().unwrap().len(), requests);
+        let hosted: Value =
+            serde_json::from_slice(&fs::read(host.join(format!("v{version}/release.json")))?)?;
+        assert_eq!(hosted["notes"], notes);
+        git_text(root, &["reset", "--hard", &source])?;
+    }
+    assert_eq!(git.remote_head()?, source);
     Ok(())
 }
 

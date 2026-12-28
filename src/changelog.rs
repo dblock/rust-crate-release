@@ -85,6 +85,26 @@ pub trait Changelog: Send + Sync {
     }
 }
 
+/// Fails unless the changelog text `source` of `file` has a dated section for `version`. A release that never
+/// changes the branch cannot date it.
+pub(crate) fn check_dated(
+    changelog: &dyn Changelog,
+    source: &str,
+    file: &Path,
+    version: &Version,
+) -> Result {
+    // Releasing a dated section changes nothing, whatever its date is.
+    let undated = format!(
+        "{} has no dated section for {version}, and a release with branch-updates = \"none\" does not date it on the branch; date it in a pull request first",
+        file.display()
+    );
+    match changelog.release(source, version, "2000/01/01", None) {
+        Ok(edit) if edit.source == source => Ok(()),
+        Ok(_) => Err(Error::invalid(undated)),
+        Err(error) => Err(error.context(undated)),
+    }
+}
+
 /// Validated template configuration, copied into a changelog instance.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChangelogTemplate {

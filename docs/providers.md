@@ -14,7 +14,7 @@
 
 ## Semantic History
 
-`GitHistory::new(git)` implements `SemanticHistory`. It returns the commit messages since the highest stable `vX.Y.Z` tag reachable from a given commit. Other tags are ignored. Shallow clones fail.
+`GitHistory::new(git)` implements `SemanticHistory`. It returns the commit messages since the highest stable `vX.Y.Z` tag reachable from a given commit. Other tags are ignored. Shallow clones fail. With `branch-updates = "none"`, use `GitHistory::new(git).tag_only()`, which leaves out the releases made from the given commit itself, so that a rerun reads the same commits.
 
 ## Isolated Consumers
 

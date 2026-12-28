@@ -13,7 +13,16 @@ Then fix the reported problem. Do not delete published tags, force-push, discard
 
 To finish the release, run `rcr release --inputs PATH` with the original captured inputs. rcr checks what exists and completes the rest. Matching checksums and tags are reused, conflicts fail and the remote is never rewound. [Floating tags](cli.md#floating-tags) only move forward.
 
-In GitHub Actions, captured inputs belong to one run and attempt. A new dispatch or attempt captures its own, so it does not resume the failed one. It can still finish a release that pushed its release commit and tag. Run from the commit the release was made from, rcr finds that tagged release commit on the branch and continues from it, without a second release commit. It is refused after a higher version was released on the branch, and when the branch moved for another reason. If the next development commit was never pushed and other commits have landed since, the run still fails at that last push, so commit the next version by hand. See [Preservation and Failure Boundaries](actions.md#preservation-and-failure-boundaries) before you start another run.
+In GitHub Actions, captured inputs belong to one run and attempt. A new dispatch or attempt captures its own, so it does not resume the failed one. It can still finish a release that pushed its release commit and tag. Run from the commit the release was made from, rcr finds that tagged release commit on the branch and continues from it, without a second release commit. If the branch moved and has no such commit, the run is refused, unless it is a [tag-only release](cli.md#tag-only-releases) that pushed its tag, which can still be finished from its source commit. If the next development commit was never pushed and other commits have landed since, the run still fails at that last push, so commit the next version by hand. See [Preservation and Failure Boundaries](actions.md#preservation-and-failure-boundaries) before you start another run.
+
+After a higher version was released on the branch, what you can finish depends on what the failed run pushed:
+
+- A release that pushed its release commit to the branch cannot be finished by a new run from its source commit. rcr says so, and you finish it by hand or with the original captured inputs.
+- A [tag-only release](cli.md#tag-only-releases) that pushed its tag can be finished with the same version from its source commit, also after the branch moved. On GitHub, it does not take the latest flag from the higher version.
+- A release whose crate is published but whose tag was never pushed cannot be finished from a fresh clone, because nothing there shows that it was started. Use the original captured inputs in a checkout that has its tag, which the `.bundle` of the failed run holds.
+- A [semantic release](semantic.md) without a given version may choose another version from the same commits. When it is refused, use the original captured inputs, or release a new higher version.
+
+A tag that only your checkout has counts as an existing tag, such as one that `rcr prepare` left. To use the original inputs of a run in GitHub Actions, download `source-inputs.json` from the failed run and pass it with `--inputs`.
 
 ## Verify Without Publishing
 
