@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{RefUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -133,6 +133,8 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Tag-Only Release", check_tag_only),
         ("Tag-Only Set Version", check_tag_only_set_version),
         ("Tag-Only Container Images", check_tag_only_images),
+        ("Tag-Only Placeholder Version", check_tag_only_placeholder),
+        ("Tag-Only Channel Jobs", check_tag_only_channel_jobs),
     ];
     #[cfg(unix)]
     let checks = [
@@ -232,7 +234,12 @@ fn main() {
 }
 
 fn binary_command(binary: &Path, fixture: &GitProject) -> Command {
-    let mut command = process(binary, fixture.root());
+    binary_command_in(binary, fixture, fixture.root())
+}
+
+/// Runs in `root`, which can be another checkout of the fixture.
+fn binary_command_in(binary: &Path, fixture: &GitProject, root: &Path) -> Command {
+    let mut command = process(binary, root);
     command
         .arg("--test-host")
         .arg(fixture.temporary_directory().join("hosting"))
@@ -865,6 +872,338 @@ fn check_tag_only_set_version(binary: &Path) -> Result {
     Ok(())
 }
 
+/// Removes the built programs of the fixture. On Windows, Cargo gives the programs of every version the same
+/// path and can keep a newer one.
+fn clean_programs(root: &Path) -> Result {
+    let cleaned = Command::new("cargo")
+        .args(["clean", "--offline", "--package", "product"])
+        .args(["--package", "xtask"])
+        .env_remove("CARGO_TARGET_DIR")
+        .current_dir(root)
+        .output()?;
+    assert!(
+        cleaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    Ok(())
+}
+
+/// The manifest on the branch never has a version, which Cargo reads as 0.0.0. One job sets the version and
+/// builds files from that commit, and another job releases the same version, with the same files.
+fn check_tag_only_placeholder(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(
+        root.join("rcr.toml"),
+        format!(
+            "branch-updates = \"none\"\n{config}[channels.next]\n[[version-references]]\nfile = \"install.md\"\npattern = \"product (.+)\"\n[[release-references]]\nfile = \"stable.md\"\npattern = \"product (.+)\"\n"
+        ),
+    )?;
+    for file in ["Cargo.toml", "product/Cargo.toml", "Cargo.lock"] {
+        let path = root.join(file);
+        fs::write(&path, fs::read_to_string(&path)?.replace("0.1.0", "0.0.0"))?;
+    }
+    let manifest = root.join("product/Cargo.toml");
+    let text = fs::read_to_string(&manifest)?;
+    assert!(text.contains("version = \"0.0.0\"\n"));
+    fs::write(&manifest, text.replace("version = \"0.0.0\"\n", ""))?;
+    for file in ["install.md", "stable.md"] {
+        fs::write(root.join(file), "product 0.0.0\n")?;
+    }
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.4.0] - 2026-11-11\n\n- More.\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let remote = Git::new(root, "master", "origin")?;
+    let host = fixture.temporary_directory().join("hosting");
+    // Every job starts at the source commit, without the files of another one.
+    let start = |commit: &str| -> Result {
+        git_text(root, &["reset", "--hard", commit])?;
+        if root.join(".git/rcr").exists() {
+            fs::remove_dir_all(root.join(".git/rcr"))?;
+        }
+        clean_programs(root)
+    };
+    // The files of a commit or tree. The project runner has a hook that adds PROJECT_VERSION to a release, and
+    // `set-version` runs no hooks.
+    let tree = |object: &str| -> Result<String> {
+        Ok(git_text(root, &["ls-tree", "-r", object])?
+            .lines()
+            .filter(|line| !line.ends_with("\tPROJECT_VERSION"))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    // The version and the files that the first job builds from.
+    let set_version = |commit: &str, version: &str| -> Result<(String, String)> {
+        start(commit)?;
+        let applied = success(
+            process(binary, root)
+                .args(["set-version", version])
+                .output()?,
+        )?;
+        git_text(root, &["add", "--all"])?;
+        let built = tree(&git_text(root, &["write-tree"])?)?;
+        Ok((applied["version"].as_str().unwrap().into(), built))
+    };
+    let release = |commit: &str, version: &str| -> Result<String> {
+        start(commit)?;
+        let released = success(
+            process(binary, root)
+                .arg("--test-host")
+                .arg(&host)
+                .args(["release", "--release-version", version])
+                .output()?,
+        )?;
+        assert_eq!(released["version"], version);
+        Ok(released["commit"].as_str().unwrap().into())
+    };
+
+    // Before the first stable release, a build has the version of the branch.
+    let (version, built) = set_version(&source, "next")?;
+    assert_eq!(version, "0.0.0-next.1");
+    // The first stable release appears between the two jobs.
+    let (stable, stable_tree) = set_version(&source, "0.3.0")?;
+    let tagged = release(&source, &stable)?;
+    assert_eq!(tree(&tagged)?, stable_tree);
+    for file in ["install.md", "stable.md"] {
+        assert_eq!(
+            git_text(root, &["show", &format!("{tagged}:{file}")])?,
+            "product 0.3.0"
+        );
+    }
+    let first = release(&source, &version)?;
+    assert_eq!(tree(&first)?, built);
+    assert_eq!(
+        git_text(root, &["show", &format!("{first}:install.md")])?,
+        "product 0.0.0-next.1"
+    );
+    assert_eq!(
+        git_text(root, &["show", &format!("{first}:stable.md")])?,
+        "product 0.0.0"
+    );
+
+    // The next commit builds on the patch after the release, also when another release appears.
+    start(&source)?;
+    fs::write(root.join("more.txt"), "more\n")?;
+    commit(root)?;
+    let later = git_text(root, &["rev-parse", "HEAD"])?;
+    let (version, built) = set_version(&later, "next")?;
+    assert_eq!(version, "0.3.1-next.1");
+    release(&later, "0.4.0")?;
+    // Another job may check the version again before it builds.
+    assert_eq!(
+        set_version(&later, &version)?,
+        (version.clone(), built.clone())
+    );
+    let second = release(&later, &version)?;
+    assert_eq!(tree(&second)?, built);
+
+    // Running both jobs again finds the same build.
+    let again = set_version(&later, "next")?;
+    assert_eq!(again, (version.clone(), built));
+    // The archive of this fixture has file times, so only its preparation can be repeated without its files.
+    start(&later)?;
+    let prepared = success(
+        process(binary, root)
+            .arg("--test-host")
+            .arg(&host)
+            .args(["prepare", "--release-version", "next"])
+            .output()?,
+    )?;
+    assert_eq!(prepared["version"], version);
+    assert_eq!(prepared["commit"], second);
+    assert_eq!(remote.remote_head()?, later);
+    assert_eq!(
+        git_text(root, &["show", &format!("{later}:install.md")])?,
+        "product 0.0.0"
+    );
+    Ok(())
+}
+
+/// A project with a stable release and channel builds changes to `branch-updates = "none"` and a placeholder
+/// version. One job then selects the next build and commits it, and another job releases that exact version
+/// from its own checkout.
+fn check_tag_only_channel_jobs(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    let config = format!(
+        "{config}[channels.next]\nkeep = 2\n[[version-references]]\nfile = \"install.md\"\npattern = 'product (\\d+\\.\\d+\\.\\d+(?:-next\\.\\d+)?)'\n"
+    );
+    fs::write(root.join("rcr.toml"), &config)?;
+    fs::write(root.join("install.md"), "product 0.1.0\n")?;
+    commit(root)?;
+    let stable = success(
+        process(binary, root)
+            .arg("--test-host")
+            .arg(fixture.temporary_directory().join("hosting"))
+            .arg("release")
+            .output()?,
+    )?;
+    assert_eq!(stable["version"], "0.1.0");
+    assert_eq!(stable["next_version"], "0.1.1");
+    let remote = Git::new(root, "master", "origin")?;
+    // The branch had the version 0.1.1 when these builds were made.
+    for (number, parent) in [(9, "HEAD~1"), (174, "HEAD~1"), (175, "HEAD")] {
+        let message = format!("Build 0.1.1-next.{number}");
+        let build = git_text(
+            root,
+            &["commit-tree", "HEAD^{tree}", "-p", parent, "-m", &message],
+        )?;
+        let tag = format!("{build}:refs/tags/v0.1.1-next.{number}");
+        git_text(root, &["push", "origin", &tag])?;
+        let hosted = fixture
+            .temporary_directory()
+            .join(format!("hosting/v0.1.1-next.{number}"));
+        fs::create_dir(&hosted)?;
+        fs::write(hosted.join("release.json"), "{\"prerelease\":true}")?;
+    }
+
+    fs::write(
+        root.join("rcr.toml"),
+        format!("branch-updates = \"none\"\n{config}"),
+    )?;
+    for file in ["Cargo.toml", "product/Cargo.toml", "install.md"] {
+        let path = root.join(file);
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("0.1.1"), "{file}");
+        fs::write(&path, text.replace("0.1.1", "0.0.0"))?;
+    }
+    let locked = Command::new("cargo")
+        .args(["update", "--workspace", "--offline"])
+        .current_dir(root)
+        .output()?;
+    assert!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+
+    let event = fixture.temporary_directory().join("event.json");
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    // Every job has its own clone, at the tested commit and without a branch.
+    let checkout = |name: &str, commit: &str| -> Result<PathBuf> {
+        fs::write(
+            &event,
+            serde_json::to_vec(&serde_json::json!({"workflow_run": {
+                "conclusion": "success", "event": "push", "head_branch": "master", "head_sha": commit,
+                "head_repository": {"full_name": "fixture/project"},
+            }}))?,
+        )?;
+        let clone = fixture.temporary_directory().join(name);
+        git_text(
+            fixture.temporary_directory(),
+            &[
+                "clone",
+                "--quiet",
+                "--config",
+                "core.autocrlf=false",
+                fixture.remote().to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        )?;
+        for (key, value) in [
+            ("user.name", "Release Fixture"),
+            ("user.email", "fixture@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+        ] {
+            git_text(&clone, &["config", key, value])?;
+        }
+        git_text(&clone, &["checkout", "--quiet", "--detach", commit])?;
+        Ok(clone)
+    };
+    let action = |clone: &Path| {
+        let mut command = binary_command_in(binary, &fixture, clone);
+        command
+            .env("GITHUB_OUTPUT", &outputs)
+            .env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("GITHUB_EVENT_PATH", &event);
+        command
+    };
+
+    let first = checkout("first-job", &source)?;
+    let selected = success(action(&first).args(["set-version", "next"]).output()?)?;
+    assert_eq!(selected["version"], "0.1.1-next.176");
+    git_text(&first, &["commit", "--all", "-m", "Set the version"])?;
+    // The hook of the project runner adds PROJECT_VERSION to a release, and `set-version` runs no hooks.
+    let files = |clone: &Path, commit: &str| -> Result<Vec<String>> {
+        Ok(git_text(clone, &["ls-tree", "-r", commit])?
+            .lines()
+            .filter(|line| !line.ends_with("\tPROJECT_VERSION"))
+            .map(str::to_owned)
+            .collect())
+    };
+    let built = files(&first, "HEAD")?;
+
+    let second = checkout("second-job", &source)?;
+    let release = || {
+        let mut command = action(&second);
+        command.env("RCR_VERSION", "0.1.1-next.176");
+        command
+    };
+    success(release().args(["actions", "guard"]).output()?)?;
+    let prepared = success(release().args(["actions", "prepare"]).output()?)?;
+    assert_eq!(prepared["version"], "0.1.1-next.176");
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+        prepared["archive"].as_str().unwrap(),
+    ))?;
+    let directory = artifact.path().parent().unwrap();
+    let mut retained = artifact.asset_bytes()?;
+    for name in ["product-0.1.1-next.176.bundle", "source-inputs.json"] {
+        retained.push((name.into(), fs::read(directory.join(name))?));
+    }
+    let server = artifacts::Server::new(artifacts::zip_files(&retained)?)?;
+    let released = success(
+        release()
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"])
+            .output()?,
+    )?;
+    assert_eq!(released["version"], "0.1.1-next.176");
+    assert_eq!(released["next_version"], Value::Null);
+    assert_eq!(
+        released["removed"],
+        serde_json::json!(["v0.1.1-next.174", "v0.1.1-next.9"])
+    );
+    let commit_id = released["commit"].as_str().unwrap();
+    assert_eq!(files(&second, commit_id)?, built);
+    assert_eq!(
+        git_text(&second, &["show", &format!("{commit_id}:install.md")])?,
+        "product 0.1.1-next.176"
+    );
+    assert_eq!(
+        git_text(&second, &["rev-parse", &format!("{commit_id}^")])?,
+        source
+    );
+    assert_eq!(
+        remote.remote_tag("v0.1.1-next.176")?.as_deref(),
+        Some(commit_id)
+    );
+    assert_eq!(remote.remote_head()?, source);
+
+    // Both jobs of a rerun find the same build, and the next commit gets the next number.
+    let again = checkout("rerun", &source)?;
+    let found = success(action(&again).args(["channel", "next"]).output()?)?;
+    assert_eq!(found["version"], "0.1.1-next.176");
+    assert_eq!(found["existing"], true);
+    fs::write(root.join("more.txt"), "more\n")?;
+    commit(root)?;
+    let later = checkout("later", &git_text(root, &["rev-parse", "HEAD"])?)?;
+    let next = success(action(&later).args(["set-version", "next"]).output()?)?;
+    assert_eq!(next["version"], "0.1.1-next.177");
+    Ok(())
+}
+
 /// A channel build of a crates.io project publishes only a GitHub prerelease of its source.
 fn check_crate_channel(binary: &Path) -> Result {
     let fixture = GitProject::cargo_library()?;
@@ -1150,18 +1489,7 @@ fn check_tag_only_images(binary: &Path) -> Result {
         if root.join(".git/rcr").exists() {
             fs::remove_dir_all(root.join(".git/rcr"))?;
         }
-        // On Windows, Cargo gives the programs of every version the same path and can keep a newer one.
-        let cleaned = Command::new("cargo")
-            .args(["clean", "--offline", "--package", "product"])
-            .args(["--package", "xtask"])
-            .env_remove("CARGO_TARGET_DIR")
-            .current_dir(root)
-            .output()?;
-        assert!(
-            cleaned.status.success(),
-            "{}",
-            String::from_utf8_lossy(&cleaned.stderr)
-        );
+        clean_programs(root)?;
         Ok(process(binary, root)
             .arg("--test-host")
             .arg(&host)

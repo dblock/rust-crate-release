@@ -94,7 +94,7 @@ pub enum Command {
     },
     /// Print the version of the next build on a channel declared in rcr.toml, such as 0.2.0-next.14.
     ///
-    /// Pass the channel name, or a build version to check that it is still the next build.
+    /// Pass the channel name, or a build version to check that this commit can still have it.
     Channel { version: VersionRequest },
     /// Write the next channel build version into the manifest, Cargo.lock, and version references,
     /// so a job can build release files for it. With branch-updates = "none", also accept the version to release.
@@ -568,6 +568,47 @@ impl Configuration {
             }
         }
         Git::default_branch(root, &self.remote)
+    }
+
+    /// The branch whose releases number a channel build. With `branch-updates = "none"` and listed `branches`,
+    /// it is the branch that CI tested, the checked-out branch, or the branch that the run was started from.
+    fn channel_branch(
+        &self,
+        root: &Path,
+        values: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String> {
+        if self.branches.is_empty() || self.branch_updates == BranchUpdates::Push {
+            return self.branch(root, values);
+        }
+        let value = |key: &str| values(key).filter(|value| !value.is_empty());
+        let mut candidates = Vec::new();
+        if value("GITHUB_EVENT_NAME").as_deref() == Some("workflow_run") {
+            if let Some(path) = value("GITHUB_EVENT_PATH") {
+                let event: Value = serde_json::from_slice(&fs::read(path)?)?;
+                candidates.extend(
+                    event["workflow_run"]["head_branch"]
+                        .as_str()
+                        .map(str::to_owned),
+                );
+            }
+        } else {
+            // A detached checkout has no branch.
+            let head =
+                crate::command::run(root, "git", &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+            candidates.extend(head.and_then(crate::command::text).ok());
+            candidates.extend(
+                value("GITHUB_REF")
+                    .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned)),
+            );
+        }
+        candidates
+            .into_iter()
+            .find(|branch| self.branches.contains(branch))
+            .ok_or_else(|| {
+                Error::invalid(
+                    "a channel build requires a branch listed in branches; check it out first",
+                )
+            })
     }
 
     /// Selects the checked-out branch when it is listed; without a list, only the default branch.
@@ -2209,27 +2250,22 @@ pub(crate) fn channel_command(
         ))
     })?;
     let package = config.version_package(root)?;
-    let base = package.metadata()?.version;
-    let branch = config.branch(root, &|key| std::env::var(key).ok())?;
+    let manifest = package.metadata()?.version;
+    let branch = config.channel_branch(root, &|key| std::env::var(key).ok())?;
     let git = Git::new(root, branch, &config.remote)?;
-    let stable = format!("v{base}");
-    if git.remote_tag(&stable)?.is_some() {
-        return Err(Error::invalid(format!(
-            "{stable} is already released; set the manifest version to the next release before building on the {} channel",
-            channel.name()
-        )));
-    }
     let source = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
-    let selected = channel.select(
-        &base,
-        &git.channel_builds(&channel.tag_prefix(&base))?,
+    let selected = channel.next_build(
+        &git,
+        config.branch_updates,
+        &manifest,
         &source,
+        expected.as_ref(),
     )?;
     if let Some(expected) = expected
         && expected != selected.version
     {
         return Err(Error::invalid(format!(
-            "the next build on the {} channel is {}, not {expected}; another build was published meanwhile, or the manifest version changed",
+            "the next build on the {} channel is {}, not {expected}; another build or a new stable release was published meanwhile, or the manifest version changed",
             channel.name(),
             selected.version
         )));
@@ -3831,6 +3867,47 @@ mod tests {
         }
         fs::write(root.join("rcr.toml"), "branches = [\"1-2-stable\"]\n")?;
         assert_eq!(Configuration::load(root, None)?.branches, ["1-2-stable"]);
+        Ok(())
+    }
+
+    #[test]
+    fn channel_builds_use_the_releases_of_the_tested_branch_with_tag_only_releases() -> Result {
+        let project = GitProject::cargo_library()?;
+        let root = project.root();
+        let event = project.temporary_directory().join("event.json");
+        let tested = |branch: &str| {
+            let run = json!({"workflow_run": {"head_branch": branch}});
+            fs::write(&event, run.to_string())
+        };
+        let mut config = Configuration::load(root, None)?;
+        config.default_branch = "master".into();
+        let local = |_: &str| None;
+        let run = |key: &str| match key {
+            "GITHUB_EVENT_NAME" => Some("workflow_run".into()),
+            "GITHUB_EVENT_PATH" => Some(event.display().to_string()),
+            "GITHUB_REF" => Some("refs/heads/master".into()),
+            _ => None,
+        };
+        let dispatch = |key: &str| (key == "GITHUB_REF").then(|| "refs/heads/1-2-stable".into());
+        tested("1-2-stable")?;
+        crate::command::run(root, "git", &["switch", "--create", "1-2-stable"])?;
+        config.branches = vec!["master".into(), "1-2-stable".into()];
+        // A build that a release pushes to the branch takes nothing from the branch here.
+        assert_eq!(config.channel_branch(root, &run)?, "master");
+        config.branch_updates = BranchUpdates::None;
+        assert_eq!(config.channel_branch(root, &local)?, "1-2-stable");
+        crate::command::run(root, "git", &["switch", "--detach", "HEAD"])?;
+        assert_eq!(config.channel_branch(root, &run)?, "1-2-stable");
+        assert_eq!(config.channel_branch(root, &dispatch)?, "1-2-stable");
+        tested("topic")?;
+        for error in [
+            config.channel_branch(root, &run).unwrap_err(),
+            config.channel_branch(root, &local).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("listed in branches"), "{error}");
+        }
+        config.branches.clear();
+        assert_eq!(config.channel_branch(root, &run)?, "master");
         Ok(())
     }
 

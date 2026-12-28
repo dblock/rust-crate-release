@@ -1,4 +1,5 @@
 use crate::{Error, Result};
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -53,10 +54,37 @@ pub fn run_with_env_and_remove(
         command.env_remove(name);
     }
     apply_source_date(&mut command);
-    let output = command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(environment.iter().copied())
-        .output()?;
+    command.envs(environment.iter().copied());
+    finish(program, command)
+}
+
+/// Runs a command that reads `input`, which can be longer than a command line.
+pub(crate) fn run_with_input(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    input: &str,
+) -> Result<Output> {
+    // A file cannot block a command that writes output before it has read everything.
+    let mut file = tempfile::tempfile()?;
+    file.write_all(input.as_bytes())?;
+    file.rewind()?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(root).stdin(file);
+    apply_source_date(&mut command);
+    finish(program, command)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of commands that this thread has run.
+    pub(crate) static COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn finish(program: &str, mut command: Command) -> Result<Output> {
+    #[cfg(test)]
+    COMMANDS.set(COMMANDS.get() + 1);
+    let output = command.env("GIT_TERMINAL_PROMPT", "0").output()?;
     if !output.status.success() {
         return Err(Error::invalid(format!(
             "{program} failed ({}):\n{}{}",

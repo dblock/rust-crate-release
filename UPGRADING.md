@@ -35,6 +35,10 @@ generated-files = ["src/**", "data/**"]
 - In the Rust API, `Configuration` and `ReleaseComponents` have the new field `branch_updates`, so struct literals add it. `BranchUpdates::Push` keeps the behavior of 0.8.0.
 - `ReleaseRepository` has new methods with defaults that suit a repository without tag-only releases, so your own providers still compile.
 
+[#111](https://github.com/dblock/rust-crate-release/pull/111) changes a second run of a [channel build](docs/cli.md#pre-release-channels) on the same commit. It finishes the existing build and keeps its version, also after its base version was released. Before, it failed. In the Rust API, `PrereleaseChannel::select` returns that build too, whatever the base version is.
+
+A `ReleaseRepository` of your own numbers channel builds from releases, with `BranchUpdates::None`, only after you implement `highest_stable_release`. The default fails.
+
 ## 0.7.0 to 0.8.0
 
 [#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.

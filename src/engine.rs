@@ -1203,29 +1203,34 @@ fn tag_only_rerun(
 }
 
 /// Selects the channel build version once, before edits, and keeps it in the source inputs.
+///
+/// The second value is whether the version must still be compared with the stable releases of the branch.
+/// An existing build is finished whatever was released since. With `BranchUpdates::None`, the selection
+/// already follows the releases, and one made after it does not change the version.
 fn channel_version(
     components: &ReleaseComponents,
     channel: &PrereleaseChannel,
     inputs: &mut CapturedInputs,
-) -> Result<Version> {
-    let base = &inputs.manifest_version;
-    let version = if let Some(version) = &inputs.channel_version {
-        channel.check(base, version)?;
-        version.clone()
-    } else {
-        let stable = format!("v{base}");
-        if components.repository.remote_tag(&stable)?.is_some() {
-            return Err(Error::invalid(format!(
-                "{stable} is already released; set the manifest version to the next release before building on the {} channel",
-                channel.name()
-            )));
+) -> Result<(Version, bool)> {
+    let manifest = &inputs.manifest_version;
+    let updates = components.branch_updates;
+    let (version, existing) = if let Some(version) = &inputs.channel_version {
+        let tag = format!("v{version}");
+        let existing = components.repository.remote_tag(&tag)?.is_some();
+        let follows_manifest = updates == BranchUpdates::Push && !existing;
+        if follows_manifest || channel.parse_tag(&tag).is_none() {
+            channel.check(manifest, version)?;
         }
-        let builds = components
-            .repository
-            .channel_builds(&channel.tag_prefix(base))?;
-        channel
-            .select(base, &builds, &inputs.source_commit)?
-            .version
+        (version.clone(), existing)
+    } else {
+        let selected = channel.next_build(
+            components.repository.as_ref(),
+            updates,
+            manifest,
+            &inputs.source_commit,
+            inputs.version_override.as_ref(),
+        )?;
+        (selected.version, selected.existing)
     };
     if let Some(explicit) = &inputs.version_override
         && *explicit != version
@@ -1235,8 +1240,11 @@ fn channel_version(
             channel.name()
         )));
     }
+    if existing && inputs.channel_version.is_none() {
+        components.repository.fetch_build(&format!("v{version}"))?;
+    }
     inputs.channel_version = Some(version.clone());
-    Ok(version)
+    Ok((version, updates == BranchUpdates::Push && !existing))
 }
 
 /// Pushes a channel build's tag, unless the remote already has it at the build commit.
@@ -1254,9 +1262,12 @@ fn push_channel_tag(
     {
         return Ok(());
     }
-    // A release of the base may have been pushed since analysis, by a run in another group.
+    // A release of the base may have been pushed since analysis, by a run in another group. With
+    // `BranchUpdates::None`, the build keeps the version it was given, as `channel_version` explains.
     let stable = format!("v{}", data.capture.inputs.manifest_version);
-    if components.repository.remote_tag(&stable)?.is_some() {
+    if components.branch_updates == BranchUpdates::Push
+        && components.repository.remote_tag(&stable)?.is_some()
+    {
         return Err(Error::invalid(format!(
             "{stable} was released while this {} build ran; nothing was pushed or published",
             channel.name()
@@ -1324,6 +1335,7 @@ impl Step<Captured> for AnalyzeStep {
                 "captured source inputs of a channel build need its prerelease channel",
             ));
         }
+        let mut compare = true;
         let version = if let Some(semantic) = &components.semantic {
             let decision = if let Some(decision) = &capture.inputs.semantic {
                 decision.clone()
@@ -1347,7 +1359,11 @@ impl Step<Captured> for AnalyzeStep {
                 ));
             }
             match &components.channel {
-                Some(channel) => channel_version(components, channel, &mut capture.inputs)?,
+                Some(channel) => {
+                    let (version, new) = channel_version(components, channel, &mut capture.inputs)?;
+                    compare = new;
+                    version
+                }
                 None => capture
                     .inputs
                     .version_override
@@ -1386,7 +1402,7 @@ impl Step<Captured> for AnalyzeStep {
             )));
         }
         // A release that already has its tag is finished, also after a higher one.
-        if repeated.is_none() {
+        if compare && repeated.is_none() {
             components
                 .repository
                 .check_newer_than_releases(release.version(), base)?;

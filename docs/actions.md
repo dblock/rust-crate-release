@@ -233,6 +233,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0 # Finds the releases of the branch.
       - name: Install rcr
         run: cargo install --locked rust-crate-release --version 0.8.0
       - name: Select Build Version
@@ -249,6 +250,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0 # Finds the releases of the branch.
       - name: Install rcr
         run: cargo install --locked rust-crate-release --version 0.8.0
       - name: Set Build Version
@@ -276,6 +278,8 @@ jobs:
 ```
 
 Keep the checkout credentials in the version job, since `rcr channel next` reads tags from the remote. If another build is published meanwhile, `set-version` or the release job fails before publishing stale files. The release job [downloads](cli.md#download-files-built-elsewhere) the artifacts.
+
+With [`branch-updates = "none"`](cli.md#tag-only-releases), the version can come from the last stable release. rcr reads which releases belong to the branch, so the checkouts of the `version` and `build` jobs need `fetch-depth: 0`. Pass the build version to the other jobs, as above, and not `next`. A stable release of the same branch between two jobs changes the version that `next` selects, and an older exact build version stays accepted.
 
 ## Troubleshooting
 

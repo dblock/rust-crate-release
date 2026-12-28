@@ -7,6 +7,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - [#110](https://github.com/dblock/rust-crate-release/pull/110): Release without pushing to the branch with `branch-updates = "none"`, which pushes only the tag of a version that you give - [@dblock](https://github.com/dblock).
+- [#111](https://github.com/dblock/rust-crate-release/pull/111): With `branch-updates = "none"`, take the version of a channel build from the last stable release when the manifest has no higher one, so the manifest can hold a placeholder such as `0.0.0`, or no version in a GitHub-only release - [@dblock](https://github.com/dblock).
 
 ### Changed
 
@@ -18,6 +19,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#107](https://github.com/dblock/rust-crate-release/pull/107): Stop a release before it publishes anything when one of the `images` patterns of a container matches no file. The release published an image without that platform - [@dblock](https://github.com/dblock).
 - [#107](https://github.com/dblock/rust-crate-release/pull/107): Do not select the inventory or the SBOM of a release with an `images` pattern - [@dblock](https://github.com/dblock).
 - [#110](https://github.com/dblock/rust-crate-release/pull/110): Keep the latest flag on a higher version when an older release is finished after it - [@dblock](https://github.com/dblock).
+- [#111](https://github.com/dblock/rust-crate-release/pull/111): Finish an existing channel build when it runs again after a newer stable release - [@dblock](https://github.com/dblock).
 
 ## [0.8.0] - 2026-12-25
 
