@@ -27,6 +27,26 @@ fn regular(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
+/// Checks that GitHub keeps the name of a release asset as it is.
+///
+/// GitHub changes other names during the upload, when the tag and the release exist already. Two names that it keeps
+/// are different, so names cannot become equal either.
+pub(super) fn kept_by_github(name: &str) -> Result {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-+@".contains(&byte))
+    {
+        return Err(Error::invalid(format!(
+            "GitHub would change the release asset name {name:?}; use only ASCII letters, digits, dots, dashes, underscores, plus signs and at signs, without a dot at the start or end or two in a row"
+        )));
+    }
+    Ok(())
+}
+
 impl AssetManifest {
     pub(super) fn lists(&self, sbom: &Sbom) -> bool {
         self.assets
@@ -53,15 +73,11 @@ impl AssetManifest {
             .ok_or_else(|| Error::invalid("missing asset directory"))?;
         let mut names = BTreeSet::new();
         for asset in &self.assets {
-            if asset.filename.is_empty()
-                || asset.filename.contains(['/', '\\', '\r', '\n'])
-                || asset.filename.contains(':')
-                || matches!(asset.filename.as_str(), "." | "..")
-                || matches!(
-                    asset.filename.as_str(),
-                    "release.json" | "execution.json" | "source-inputs.json"
-                )
-                || asset.filename == format!("{}-{}.bundle", self.name, self.version)
+            kept_by_github(&asset.filename)?;
+            if matches!(
+                asset.filename.as_str(),
+                "release.json" | "execution.json" | "source-inputs.json"
+            ) || asset.filename == format!("{}-{}.bundle", self.name, self.version)
                 || asset.filename == format!("{}-{}.assets.json", self.name, self.version)
                 || !names.insert(&asset.filename)
             {
@@ -371,6 +387,7 @@ impl PackageProject for BinaryPackage {
         let inventory = self.artifact_filename(&metadata.name, &metadata.version);
         let mut names = BTreeSet::new();
         let mut retain = |filename: String, bytes: &[u8]| -> Result {
+            kept_by_github(&filename)?;
             if filename == inventory
                 || matches!(
                     filename.as_str(),

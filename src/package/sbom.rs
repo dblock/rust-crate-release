@@ -221,7 +221,7 @@ pub(crate) fn validate_path(path: &Path) -> Result {
             "sbom must be a path inside the repository, such as \"target/release.spdx.json\"",
         ));
     }
-    filename(path).map(drop)
+    super::binary::kept_by_github(filename(path)?)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {

@@ -1,5 +1,9 @@
 # Upgrading
 
+## 0.8.0 to 0.9.0
+
+[#106](https://github.com/dblock/rust-crate-release/pull/106) stops a release, a dry run and `rcr prepare` when GitHub would change the name of a release asset. Before, such a release failed after the upload, when its tag and its GitHub Release existed. Names have ASCII letters, digits, dots, dashes, underscores, plus signs and at signs. A dot cannot be first or last, or follow another dot. Name the file `My.App.zip` or `my-app.zip` instead of `My App.zip`, for example.
+
 ## 0.7.0 to 0.8.0
 
 [#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.

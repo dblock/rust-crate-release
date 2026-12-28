@@ -119,6 +119,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("GitHub-Only Actions", check_github_actions),
         ("GitHub-Only Binary Workspace", check_binary),
         ("GitHub-Only Binary Actions", check_binary_actions),
+        ("Renamed Binary Assets", check_renamed_assets),
         ("GitHub-Only Binary Downloads", check_binary_downloads),
         ("GitHub-Only Container Images", check_container_images),
         ("Generated Container SBOM", check_generated_container_sbom),
@@ -1339,6 +1340,42 @@ fn check_binary(binary: &Path) -> Result {
         b"conflicting published bytes"
     );
     repository.assert_clean()?;
+    Ok(())
+}
+
+/// GitHub renames some assets during the upload, so their names stop the release before it publishes anything.
+fn check_renamed_assets(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(
+        root.join("rcr.toml"),
+        config.replace("assets = [", "assets = [\"extra/*\", "),
+    )?;
+    fs::create_dir(root.join("extra"))?;
+    fs::write(root.join("extra/My App.zip"), "app")?;
+    commit(root)?;
+    let release = || {
+        binary_command(binary, &fixture)
+            .args(["release", "--save-inputs"])
+            .arg(root.join(".git/rcr/source-inputs.json"))
+            .output()
+    };
+    let failed = release()?;
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        error.contains("GitHub would change the release asset name \"My App.zip\""),
+        "{error}"
+    );
+    assert_eq!(git_text(root, &["tag", "--list"])?, "");
+    assert_eq!(git_text(root, &["ls-remote", "--tags", "origin"])?, "");
+    assert!(
+        !fixture
+            .temporary_directory()
+            .join("hosting/v0.1.0")
+            .exists()
+    );
     Ok(())
 }
 
