@@ -1540,8 +1540,8 @@ fn channel_builds_fail_clearly_on_taken_tags_wrong_versions_and_released_bases()
     );
     assert_eq!(fixture.git.remote_tag("v0.1.0-next.3")?, None);
 
-    // A released base needs the next version in the manifest first.
-    command::run(root, "git", &["reset", "--hard", &other])?;
+    // A released base needs the next version in the manifest first, for a commit without a build.
+    command::run(root, "git", &["reset", "--hard", &third])?;
     let error = engine
         .prepare(ReleaseRequest::default())
         .unwrap_err()
@@ -2831,17 +2831,298 @@ fn a_channel_build_is_the_same_with_tag_only_releases() -> Result {
         &["show", "-s", "--format=%B", output.commit().unwrap()],
     )?)?;
     assert!(!message.contains("Branch-Updates"), "{message}");
-    // It stops while the version on the branch is not higher than the last stable release.
+    // A rerun keeps the version after the release of its base. The next commit builds on the next patch.
+    push_tag(&fixture, &source, "v0.1.0")?;
     reset(&fixture, &source)?;
-    command::run(
+    let again = engine.release(ReleaseRequest::default())?;
+    assert_eq!(again.commit(), output.commit());
+    assert_eq!(fixture.host.publication_count(), 1);
+    reset(&fixture, &source)?;
+    push_change(fixture.project.root(), "later.txt")?;
+    let later = engine.release(ReleaseRequest::default())?;
+    assert_eq!(later.release().version(), &Version::parse("0.1.1-next.1")?);
+    Ok(())
+}
+
+fn push_tag(fixture: &Fixture, commit: &str, tag: &str) -> Result {
+    let target = format!("{commit}:refs/tags/{tag}");
+    command::run(fixture.project.root(), "git", &["push", "origin", &target])?;
+    Ok(())
+}
+
+/// Commits the manifest version on the branch, as a pull request would, and returns the commit.
+fn set_manifest(fixture: &Fixture, version: &str) -> Result<String> {
+    fixture.package.set_version(&Version::parse(version)?)?;
+    push_change(fixture.project.root(), &format!("manifest-{version}.txt"))
+}
+
+/// The commit of a tag-only release of `version` from `source`, tagged on the remote.
+fn push_tag_only_release(fixture: &Fixture, source: &str, version: &str) -> Result {
+    let tree = format!("{source}^{{tree}}");
+    let message = format!("Release {version}\n\nRelease-Source: {source}\nBranch-Updates: none");
+    let args = ["commit-tree", &tree, "-p", source, "-m", &message];
+    let commit = command::text(command::run(fixture.project.root(), "git", &args)?)?;
+    push_tag(fixture, &commit, &format!("v{version}"))
+}
+
+/// The version that `engine` selects at `source`, without keeping the build.
+fn selects(
+    fixture: &Fixture,
+    engine: &ReleaseWorkflow,
+    source: &str,
+    version: Option<&str>,
+) -> Result<String> {
+    reset(fixture, source)?;
+    let request = version.map(explicit).unwrap_or_default();
+    let prepared = engine.prepare(request);
+    reset(fixture, source)?;
+    let version = prepared?.release().version().to_string();
+    // The next job runs on a new runner, without the retained files. The engine still uses its own directory.
+    for entry in fs::read_dir(fixture.project.root().join(".git/rcr"))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(".tmp") {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let tag = format!("v{version}");
+    command::run(fixture.project.root(), "git", &["tag", "--delete", &tag])?;
+    Ok(version)
+}
+
+#[test]
+fn a_rerun_finishes_a_channel_build_after_a_newer_stable_release() -> Result {
+    let (fixture, engine) = channel_fixture()?;
+    let source = fixture.git.inspect()?.head;
+    let output = engine.release(ReleaseRequest::default())?;
+    push_tag(&fixture, &source, "v0.1.0")?;
+    push_tag(&fixture, &source, "v0.2.0")?;
+    for request in [ReleaseRequest::default(), explicit("0.1.0-next.1")] {
+        reset(&fixture, &source)?;
+        let again = engine.release(request)?;
+        assert_eq!(again.release().version(), output.release().version());
+        assert_eq!(again.commit(), output.commit());
+    }
+    assert_eq!(fixture.host.publication_count(), 1);
+    // The existing build is the only version of its commit.
+    let error = selects(&fixture, &engine, &source, Some("0.2.1-next.1")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("is not the next build on the next channel, 0.1.0-next.1"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn channel_builds_with_tag_only_releases_follow_the_stable_releases_of_their_branch() -> Result {
+    let (fixture, mut engine) = channel_fixture()?;
+    engine.components.branch_updates = BranchUpdates::None;
+    let placeholder = set_manifest(&fixture, "0.0.0")?;
+    let next = |source: &str| selects(&fixture, &engine, source, None);
+    assert_eq!(next(&placeholder)?, "0.0.0-next.1");
+    // Prereleases and releases of another line do not count.
+    push_tag(&fixture, &placeholder, "v0.5.0-rc.1")?;
+    let orphan = command::text(command::run(
         fixture.project.root(),
         "git",
-        &["push", "origin", "HEAD:refs/tags/v0.1.0"],
+        &["commit-tree", "HEAD^{tree}", "-m", "Another line"],
+    )?)?;
+    push_tag_only_release(&fixture, &orphan, "9.0.0")?;
+    assert_eq!(next(&placeholder)?, "0.0.0-next.1");
+    // A tag-only release belongs to the branch through its trailer.
+    push_tag_only_release(&fixture, &placeholder, "0.1.0")?;
+    assert_eq!(next(&placeholder)?, "0.1.1-next.1");
+    // The manifest counts only while it is higher.
+    let higher = set_manifest(&fixture, "0.2.0")?;
+    assert_eq!(next(&higher)?, "0.2.0-next.1");
+    push_tag_only_release(&fixture, &higher, "0.2.0")?;
+    assert_eq!(next(&higher)?, "0.2.1-next.1");
+    // Releases up to the tip of the branch count for an older commit too.
+    assert_eq!(next(&placeholder)?, "0.2.1-next.1");
+    // Another branch has released the version, so its builds would come after it.
+    push_tag(&fixture, &orphan, "v0.2.1")?;
+    let error = next(&higher).unwrap_err().to_string();
+    assert!(error.contains("v0.2.1 is already released"), "{error}");
+    let error = selects(&fixture, &engine, &higher, Some("0.2.1-next.1")).unwrap_err();
+    assert!(
+        error.to_string().contains("v0.2.1 is already released"),
+        "{error}"
+    );
+    let prerelease = set_manifest(&fixture, "0.3.0-rc.1")?;
+    let error = next(&prerelease).unwrap_err().to_string();
+    assert!(error.contains("needs a stable manifest version"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn other_local_tags_do_not_stop_a_channel_build() -> Result {
+    for updates in [BranchUpdates::Push, BranchUpdates::None] {
+        let (fixture, mut engine) = channel_fixture()?;
+        engine.components.branch_updates = updates;
+        let root = fixture.project.root();
+        let parent = fixture.git.inspect()?.head;
+        let source = push_change(root, "more.txt")?;
+        push_tag(&fixture, &parent, "v0.0.1-next.1")?;
+        command::run(root, "git", &["tag", "v0.0.1-next.1", &source])?;
+        let output = engine.release(ReleaseRequest::default())?;
+        assert_eq!(
+            output.release().version(),
+            &Version::parse("0.1.0-next.1")?,
+            "{updates:?}"
+        );
+        assert_eq!(
+            fixture.git.local_tag("v0.0.1-next.1")?,
+            Some(source.clone())
+        );
+
+        // On a new checkout, a rerun gets only the tag of its own build.
+        for tag in ["v0.0.1-next.1", "v0.1.0-next.1"] {
+            command::run(root, "git", &["tag", "--delete", tag])?;
+        }
+        reset(&fixture, &source)?;
+        let again = engine.release(ReleaseRequest::default())?;
+        assert_eq!(again.commit(), output.commit());
+        assert_eq!(fixture.git.local_tag("v0.0.1-next.1")?, None);
+
+        // A different local tag of that build is named.
+        reset(&fixture, &source)?;
+        command::run(root, "git", &["tag", "--force", "v0.1.0-next.1", &source])?;
+        let error = engine.release(ReleaseRequest::default()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("remove it with `git tag --delete v0.1.0-next.1`"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_build_tag_that_is_not_on_a_commit_takes_its_number() -> Result {
+    use crate::channel::ChannelBuild;
+
+    let (fixture, _) = channel_fixture()?;
+    let root = fixture.project.root();
+    let channel = crate::channel::PrereleaseChannel::new("next")?;
+    let source = fixture.git.inspect()?.head;
+    // Only the remote has this object at first.
+    let input = fixture.project.temporary_directory().join("blob");
+    fs::write(&input, "not a commit")?;
+    let args = ["hash-object", "-w", input.to_str().unwrap()];
+    let blob = command::text(command::run(fixture.project.remote(), "git", &args)?)?;
+    let args = ["update-ref", "refs/tags/v0.1.0-next.1", &blob];
+    command::run(fixture.project.remote(), "git", &args)?;
+    let builds = [ChannelBuild {
+        tag: "v0.1.0-next.1".into(),
+        commit: blob,
+        parent: None,
+    }];
+    let select = || -> Result<Version> {
+        assert_eq!(fixture.git.builds(&channel)?, builds);
+        let manifest = Version::new(0, 1, 0);
+        let next = channel.next_build(
+            fixture.git.as_ref(),
+            BranchUpdates::Push,
+            &manifest,
+            &source,
+            None,
+        );
+        Ok(next?.version)
+    };
+    assert_eq!(select()?, Version::parse("0.1.0-next.2")?);
+    assert_eq!(select()?, Version::parse("0.1.0-next.2")?);
+    command::run(root, "git", &["fetch", "--tags", "origin"])?;
+    assert_eq!(select()?, Version::parse("0.1.0-next.2")?);
+    Ok(())
+}
+
+#[test]
+fn a_channel_build_reads_many_tags_with_few_git_processes() -> Result {
+    let (fixture, _) = channel_fixture()?;
+    let root = fixture.project.root();
+    let source = fixture.git.inspect()?.head;
+    let mut refs = String::new();
+    for number in 1..=400 {
+        refs += &format!("create refs/tags/v0.1.0-next.{number} {source}\n");
+    }
+    for patch in 1..=60 {
+        refs += &format!("create refs/tags/v0.0.{patch} {source}\n");
+    }
+    for directory in [root, fixture.project.remote()] {
+        command::run_with_input(directory, "git", &["update-ref", "--stdin"], &refs)?;
+    }
+    let channel = crate::channel::PrereleaseChannel::new("next")?;
+    let before = command::COMMANDS.get();
+    let selected = channel.next_build(
+        fixture.git.as_ref(),
+        BranchUpdates::None,
+        &Version::new(0, 0, 0),
+        &source,
+        None,
     )?;
-    let error = engine
-        .prepare(ReleaseRequest::default())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("v0.1.0 is already released"), "{error}");
+    let commands = command::COMMANDS.get() - before;
+    assert_eq!(selected.version, Version::parse("0.0.61-next.1")?);
+    assert!(commands < 20, "{commands} commands for 460 tags");
+    Ok(())
+}
+
+#[test]
+fn a_channel_build_keeps_the_version_of_an_earlier_job_after_a_stable_release() -> Result {
+    let (fixture, mut engine) = channel_fixture()?;
+    engine.components.branch_updates = BranchUpdates::None;
+    let source = set_manifest(&fixture, "0.0.0")?;
+    let select = |version: &str| selects(&fixture, &engine, &source, Some(version));
+    push_tag(&fixture, &source, "v0.1.0")?;
+    // The earlier job selected a build of the manifest version, or of the next patch.
+    assert_eq!(select("0.0.0-next.1")?, "0.0.0-next.1");
+    assert_eq!(select("0.1.1-next.1")?, "0.1.1-next.1");
+    push_tag(&fixture, &source, "v0.1.1")?;
+    assert_eq!(select("0.1.1-next.1")?, "0.1.1-next.1");
+    push_tag(&fixture, &source, "v0.3.0")?;
+    assert_eq!(select("0.1.1-next.1")?, "0.1.1-next.1");
+    assert_eq!(select("0.1.2-next.1")?, "0.1.2-next.1");
+    assert_eq!(select("0.3.1-next.1")?, "0.3.1-next.1");
+    // No job could have selected these.
+    for version in [
+        "0.1.1-next.2",
+        "0.2.0-next.1",
+        "0.3.0-next.1",
+        "0.4.0-next.1",
+    ] {
+        let error = select(version).unwrap_err().to_string();
+        assert!(
+            error.contains("is not the next build on the next channel, 0.3.1-next.1"),
+            "{version}: {error}"
+        );
+    }
+    // The manifest comes first while it is higher, so no job could have selected a patch of 0.3.0.
+    let higher = set_manifest(&fixture, "0.4.0")?;
+    let error = selects(&fixture, &engine, &higher, Some("0.3.1-next.1")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("is not the next build on the next channel, 0.4.0-next.1"),
+        "{error}"
+    );
+    // A stable release between preparation and publication changes nothing either.
+    reset(&fixture, &source)?;
+    let prepared = engine.prepare(ReleaseRequest::default())?;
+    push_tag(&fixture, &source, "v0.3.1")?;
+    let released = engine.release(Fixture::request(&prepared))?;
+    assert_eq!(
+        released.release().version(),
+        &Version::parse("0.3.1-next.1")?
+    );
+    assert_eq!(
+        fixture.git.remote_tag("v0.3.1-next.1")?.as_deref(),
+        released.commit()
+    );
     Ok(())
 }

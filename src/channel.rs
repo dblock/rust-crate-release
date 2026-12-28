@@ -1,5 +1,6 @@
 //! Prerelease channels: an automatic build such as `0.2.0-next.14` from each passing default-branch commit.
 
+use crate::git::{BranchUpdates, ReleaseRepository};
 use crate::hosting::ReleaseNotes;
 use crate::semantic::SemanticHistory;
 use crate::{Error, Result};
@@ -117,40 +118,49 @@ impl PrereleaseChannel {
 
     /// The next build of `base` from `source`: one more than the highest build number on the remote,
     /// or the existing build of the same source commit, which a rerun reconciles instead of numbering again.
+    /// The existing build keeps its version, whatever `base` is now.
     pub fn select(
         &self,
         base: &Version,
         builds: &[ChannelBuild],
         source: &str,
     ) -> Result<ChannelVersion> {
+        match self.existing(builds, source)? {
+            Some(existing) => Ok(existing),
+            None => self.number(base, builds),
+        }
+    }
+
+    /// The highest build that was made from `source`, if any.
+    fn existing(&self, builds: &[ChannelBuild], source: &str) -> Result<Option<ChannelVersion>> {
+        builds
+            .iter()
+            .filter(|build| build.parent.as_deref() == Some(source))
+            .filter_map(|build| self.parse_tag(&build.tag))
+            .max()
+            .map(|(base, number)| {
+                Ok(ChannelVersion {
+                    version: self.version(&base, number)?,
+                    number,
+                    existing: true,
+                })
+            })
+            .transpose()
+    }
+
+    /// A new build of `base`, one more than its highest number.
+    fn number(&self, base: &Version, builds: &[ChannelBuild]) -> Result<ChannelVersion> {
         if !base.pre.is_empty() || !base.build.is_empty() {
             return Err(Error::invalid(format!(
                 "a {} build needs a stable manifest version to build on, not {base}; set the version of the next release",
                 self.name
             )));
         }
-        let numbered: Vec<_> = builds
+        let number = builds
             .iter()
-            .filter_map(|build| {
-                self.parse_tag(&build.tag)
-                    .filter(|(version, _)| version == base)
-                    .map(|(_, number)| (number, build))
-            })
-            .collect();
-        if let Some((number, _)) = numbered
-            .iter()
-            .filter(|(_, build)| build.parent.as_deref() == Some(source))
-            .max_by_key(|(number, _)| *number)
-        {
-            return Ok(ChannelVersion {
-                version: self.version(base, *number)?,
-                number: *number,
-                existing: true,
-            });
-        }
-        let number = numbered
-            .iter()
-            .map(|(number, _)| *number)
+            .filter_map(|build| self.parse_tag(&build.tag))
+            .filter(|(version, _)| version == base)
+            .map(|(_, number)| number)
             .max()
             .unwrap_or(0)
             .checked_add(1)
@@ -160,6 +170,50 @@ impl PrereleaseChannel {
             number,
             existing: false,
         })
+    }
+
+    /// The build of `source` that comes next on the remote of `repository`, when its manifest has `manifest`.
+    ///
+    /// `requested` is an exact version that an earlier job may have selected. A stable release made since then
+    /// changes the next version with `BranchUpdates::None`, so the earlier selection still counts.
+    pub(crate) fn next_build(
+        &self,
+        repository: &dyn ReleaseRepository,
+        updates: BranchUpdates,
+        manifest: &Version,
+        source: &str,
+        requested: Option<&Version>,
+    ) -> Result<ChannelVersion> {
+        let builds = repository.builds(self)?;
+        if let Some(existing) = self.existing(&builds, source)? {
+            return Ok(existing);
+        }
+        let base = match updates {
+            BranchUpdates::Push => manifest.clone(),
+            BranchUpdates::None => match repository.highest_stable_release(None)? {
+                Some(released) if *manifest <= released => next_patch(&released)?,
+                _ => manifest.clone(),
+            },
+        };
+        if updates == BranchUpdates::None
+            && let Some(requested) = requested
+            && let Some((earlier, _)) = self.parse_tag(&format!("v{requested}"))
+            && earlier != base
+            && was_next(repository, manifest, &earlier)?
+        {
+            let selected = self.number(&earlier, &builds)?;
+            if selected.version == *requested {
+                return Ok(selected);
+            }
+        }
+        let stable = format!("v{base}");
+        if repository.remote_tag(&stable)?.is_some() {
+            return Err(Error::invalid(format!(
+                "{stable} is already released; set the manifest version to the next release before building on the {} channel",
+                self.name
+            )));
+        }
+        self.number(&base, &builds)
     }
 
     /// Checks that `version` is a build of `base` on this channel.
@@ -172,6 +226,37 @@ impl PrereleaseChannel {
                 self.version(base, 1)?
             ))),
         }
+    }
+}
+
+fn next_patch(version: &Version) -> Result<Version> {
+    let patch = version.patch.checked_add(1);
+    let patch = patch.ok_or_else(|| Error::invalid("the next patch version overflows"))?;
+    Ok(Version::new(version.major, version.minor, patch))
+}
+
+/// Whether builds could have been numbered from `base` before the latest stable releases of the branch.
+fn was_next(
+    repository: &dyn ReleaseRepository,
+    manifest: &Version,
+    base: &Version,
+) -> Result<bool> {
+    // Another branch may have released it.
+    if repository.remote_tag(&format!("v{base}"))?.is_some()
+        && repository
+            .highest_stable_release(Some(&next_patch(base)?))?
+            .as_ref()
+            != Some(base)
+    {
+        return Ok(false);
+    }
+    if base == manifest {
+        return Ok(true);
+    }
+    // The manifest version comes first while it is higher than the release before.
+    match repository.highest_stable_release(Some(base))? {
+        Some(before) if *manifest <= before => Ok(next_patch(&before)? == *base),
+        _ => Ok(false),
     }
 }
 
@@ -366,11 +451,14 @@ mod tests {
                 existing: true
             }
         );
-        // A build of the same source with another base doesn't count.
-        assert_eq!(
-            select(&[build("v0.1.0-next.5", &source)]).version,
-            v("0.2.0-next.1")
-        );
+        // A build of the same source keeps its version after the base changes, and the highest one wins.
+        let released = [
+            build("v0.1.0-next.5", &source),
+            build("v0.1.0-next.12", &source),
+            build("v0.2.0-next.2", &other),
+        ];
+        assert_eq!(select(&released).version, v("0.1.0-next.12"));
+        assert!(select(&released).existing);
         let overflow = [build(&format!("v0.2.0-next.{}", u64::MAX), &other)];
         assert!(next.select(&v("0.2.0"), &overflow, &source).is_err());
     }

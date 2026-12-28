@@ -413,11 +413,21 @@ impl CargoPackage {
         Ok(artifacts)
     }
 
+    fn has_version(&self) -> Result<bool> {
+        let document = parse_document(&fs::read_to_string(&self.manifest)?)?;
+        Ok(document["package"].get("version").is_some())
+    }
+
     fn cargo_metadata(&self) -> Result<(Value, Value)> {
         let all = cargo_metadata(&self.manifest)?;
         let package = selected_package(&all, &self.manifest)?.clone();
         if self.registry {
-            validate_publish(&package)?;
+            validate_publish(&package).map_err(|error| match self.has_version() {
+                Ok(false) => Error::invalid(
+                    "Cargo does not publish a package without a version; add one, such as 0.0.0",
+                ),
+                _ => error,
+            })?;
         }
         Ok((all, package))
     }
@@ -699,15 +709,16 @@ impl PackageProject for CargoPackage {
             .and_then(Item::as_str)
             .ok_or_else(|| Error::invalid("missing package name"))?
             .to_owned();
-        let version_item = package
-            .get_mut("version")
-            .ok_or_else(|| Error::invalid("package must have an explicit local version"))?;
-        let previous = version_item
-            .as_str()
-            .ok_or_else(|| {
-                Error::invalid("workspace-inherited versions cannot be edited independently")
-            })?
-            .to_owned();
+        // Cargo gives a package without a version 0.0.0.
+        let previous = match package.get("version") {
+            None => "0.0.0".to_owned(),
+            Some(previous) => previous
+                .as_str()
+                .ok_or_else(|| {
+                    Error::invalid("workspace-inherited versions cannot be edited independently")
+                })?
+                .to_owned(),
+        };
         Version::parse(&previous)?;
         let (all, _) = self.cargo_metadata()?;
         let lock_path = Path::new(required_string(&all, "workspace_root")?).join("Cargo.lock");
@@ -735,7 +746,10 @@ impl PackageProject for CargoPackage {
             ));
         }
         if previous != version.to_string() {
-            replace_string(version_item, &version.to_string())?;
+            match package.get_mut("version") {
+                Some(item) if !item.is_none() => replace_string(item, &version.to_string())?,
+                _ => package["version"] = value(version.to_string()),
+            }
             replace_string(
                 &mut packages.get_mut(matches[0]).unwrap()["version"],
                 &version.to_string(),
@@ -1834,6 +1848,73 @@ pub(crate) mod tests {
             let unchanged = fs::read(&lock).unwrap();
             package.set_version(&Version::new(2, 0, 0)).unwrap();
             assert_eq!(unchanged, fs::read(&lock).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_missing_version_counts_as_zero_and_is_added() {
+        for newline in ["\n", "\r\n"] {
+            let fixture = tempfile::tempdir().unwrap();
+            fs::write(
+                fixture.path().join("Cargo.toml"),
+                "[workspace]\nmembers = [\"product\", \"helper\"]\nresolver = \"3\"\n",
+            )
+            .unwrap();
+            let manifest = |name: &str| fixture.path().join(name).join("Cargo.toml");
+            let source = |name: &str, version: &str| {
+                format!(
+                    "[package]\nname = \"{name}\"\nedition = \"2024\"\n{version}\n[package.metadata.note]\nkept = true\n"
+                )
+                .replace('\n', newline)
+            };
+            for name in ["product", "helper"] {
+                fs::create_dir_all(fixture.path().join(name).join("src")).unwrap();
+                fs::write(fixture.path().join(name).join("src/lib.rs"), "").unwrap();
+                fs::write(manifest(name), source(name, "")).unwrap();
+            }
+            run_cargo(
+                Command::new("cargo")
+                    .current_dir(fixture.path())
+                    .args(["generate-lockfile", "--offline"]),
+                "workspace fixture lockfile",
+            )
+            .unwrap();
+            // Cargo does not publish such a crate, so only a GitHub release supports it.
+            let error = CargoPackage::from_manifest(manifest("product"))
+                .unwrap()
+                .metadata()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("a package without a version"), "{error}");
+            let package =
+                CargoPackage::for_github_release(fixture.path(), manifest("product")).unwrap();
+            assert_eq!(package.metadata().unwrap().version, Version::new(0, 0, 0));
+            package.set_version(&Version::new(0, 0, 0)).unwrap();
+            assert_eq!(
+                fs::read_to_string(manifest("product")).unwrap(),
+                source("product", "")
+            );
+            package.set_version(&Version::new(0, 2, 0)).unwrap();
+            assert_eq!(
+                fs::read_to_string(manifest("product")).unwrap(),
+                source("product", "version = \"0.2.0\"\n")
+            );
+            assert_eq!(
+                fs::read_to_string(manifest("helper")).unwrap(),
+                source("helper", "")
+            );
+            assert_eq!(package.metadata().unwrap().version, Version::new(0, 2, 0));
+            run_cargo(
+                Command::new("cargo").current_dir(fixture.path()).args([
+                    "metadata",
+                    "--locked",
+                    "--offline",
+                    "--format-version",
+                    "1",
+                ]),
+                "locked metadata",
+            )
+            .unwrap();
         }
     }
 

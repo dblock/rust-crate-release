@@ -22,7 +22,7 @@ To install a reviewed checkout instead, run `cargo install --locked --path .`.
 | `rcr bootstrap`, `rcr reserve`, `rcr trust` | Set up a [new crate](#new-crate-setup). |
 | `rcr --version` | Prints the version of rcr. |
 
-`--release-version` selects your crate's version, or a [channel](#pre-release-channels) such as `next`. `channel` and `set-version` also accept a build version, such as `0.2.0-next.14`, and fail unless it is still the next build. With [`branch-updates = "none"`](#tag-only-releases), `set-version` also accepts the version to release, such as `1.2.0`.
+`--release-version` selects your crate's version, or a [channel](#pre-release-channels) such as `next`. `channel` and `set-version` also accept a build version, such as `0.2.0-next.14`, and fail unless it is the next build or the existing build of the commit. With [`branch-updates = "none"`](#tag-only-releases), `set-version` also accepts the version to release, such as `1.2.0`.
 
 Run commands from your project root, or set `--root PATH`. Paths are relative to that root unless absolute. `--config FILE` selects another configuration file, which must exist.
 
@@ -174,11 +174,12 @@ From 0.9.0, a release can push only its tag. Use this when the rules of the bran
 branch-updates = "none"
 ```
 
-Give the version for every release, with `rcr release --release-version 1.2.0` or the [`version` input](actions.md#add-the-release-workflow) in Actions. Without one, the release fails before it edits anything. A [semantic release](semantic.md) chooses its version from commits, and a [channel build](#pre-release-channels) works as before.
+Give the version for every release, with `rcr release --release-version 1.2.0` or the [`version` input](actions.md#add-the-release-workflow) in Actions. Without one, the release fails before it edits anything. A [semantic release](semantic.md) chooses its version from commits, and a [channel build](#pre-release-channels) needs none either.
 
 - rcr releases the given version, whatever the manifest on the branch says. It must be higher than every release of the branch, also those made from later commits. A rerun can still finish an earlier release whose tag exists, on the remote or in your checkout.
 - The version, [references](#version-and-release-references) and prepared files are committed on top of the source commit, and only the tag points to that commit. When nothing changes, the tag points to the source commit.
-- The branch keeps its version and changelog, and there is no next development version. A channel takes its version from the branch, so raise it in a pull request after a stable release.
+- The branch keeps its version and changelog, and there is no next development version. The version in the manifest can be a placeholder, such as `0.0.0`.
+- A [channel build](#pre-release-channels) uses the version in the manifest when it is higher than the highest stable release of the branch. Otherwise it uses the next patch after that release. Before the first stable release, it uses the version in the manifest.
 - The changelog needs a [dated section for the version](changelogs.md#tag-only-releases) first.
 - The branch may move before or during the release. The source commit only has to be in its history.
 - Several versions can be released from one commit, such as `1.2.0-rc.1` and then `1.2.0`. In a local checkout, run `git reset --keep` with the source commit between them, because a release leaves the checkout at its own commit.
@@ -186,7 +187,7 @@ Give the version for every release, with `rcr release --release-version 1.2.0` o
 
 The release commit has a `Branch-Updates: none` trailer. It tells rcr which branch the release belongs to, also after you change the setting.
 
-To build files in other jobs, run `rcr set-version` with the same version in each of them. It writes the version into the manifest, `Cargo.lock` and references, and commits nothing.
+To build files in other jobs, run `rcr set-version` with the same version in each of them. It writes the version into the manifest, `Cargo.lock` and references, and commits nothing. It runs no `prepare-command` and no hooks of a project runner, so their changes are only in the release commit.
 
 ### Prerelease Versions
 
@@ -222,14 +223,14 @@ crates.io versions are permanent, and nothing removes them. Prefer a GitHub-only
 
 What a build does:
 
-- Its version is the manifest version plus `-<channel>.<n>`, where `<n>` is one more than the highest such tag on the remote. The manifest version must be stable and not released yet.
+- Its version is the manifest version plus `-<channel>.<n>`, where `<n>` is one more than the highest such tag on the remote. The manifest version must be stable and not released yet. With [`branch-updates = "none"`](#tag-only-releases), it can be released or a placeholder, because the version can come from the last stable release.
 - It commits the version change on top of the tested commit and pushes only the tag. No branch, changelog or next version changes.
 - Its notes list the commits since the highest stable tag, or GitHub's notes with `github-release-notes`.
 - A [binary release](#github-only-binary-releases) attaches its assets as usual. Otherwise no files are attached and no crate is published, unless the channel lists `crates-io`. Then rcr pushes the tag, publishes the crate and attaches it.
 - The tested commit may be behind its branch. A branch other than the default must be in [`branches`](#patch-branches).
-- Running again on a commit with a build finishes that build. If another run takes the number first, the run fails and asks for a concurrency group. If the base version is released meanwhile, the build stops before it pushes or publishes.
+- Running again on a commit with a build finishes that build and keeps its version, even after a newer stable release or a change of the setting. If another run takes the number first, the run fails and asks for a concurrency group. If the base version is released while a new build runs, the build stops before it pushes or publishes. With `branch-updates = "none"`, it continues with the version it has.
 
-A version that names a build of a declared channel must be its next build. Any other prerelease, such as `0.2.0-rc.1`, is a [prerelease release](#prerelease-versions). To run a channel on every successful test run, see [Channel Builds](actions.md#pre-release-channel-builds).
+A version that names a build of a declared channel must be its next build, or the existing build of the commit. With `branch-updates = "none"`, a build version that an earlier job selected is still accepted after a newer stable release of the same branch. When another branch has released the build's base version, raise the version in the manifest. Any other prerelease, such as `0.2.0-rc.1`, is a [prerelease release](#prerelease-versions). To run a channel on every successful test run, see [Channel Builds](actions.md#pre-release-channel-builds).
 
 #### Using Pre-Release Builds
 
@@ -375,7 +376,7 @@ destinations = ["github"]
 manifest = "crates/widget/Cargo.toml"
 ```
 
-The manifest selects one package with an explicit version, even a `publish = false` member of a virtual workspace. The whole workspace must be inside the Git checkout, with `Cargo.lock` committed. Versions are not inherited from the workspace, and only this package is released. Path requirements on it may be full versions with an optional `=`, `^` or `~`. Other requirements stop the release before any edit.
+The manifest selects one package, even a `publish = false` member of a virtual workspace. A package without a version counts as `0.0.0`, and rcr adds the version when it releases. The whole workspace must be inside the Git checkout, with `Cargo.lock` committed. Versions are not inherited from the workspace, and only this package is released. Path requirements on it may be full versions with an optional `=`, `^` or `~`. Other requirements stop the release before any edit.
 
 No archive is built or uploaded unless you [add assets](#github-only-binary-releases). GitHub's source archives are unaffected. A GitHub Release is required, so set `github-repository` if it cannot be discovered. The output has a null `archive` and `checksum`, a `bundle` path, and a final `{"status":"hosted","commit":"..."}`.
 
