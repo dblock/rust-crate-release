@@ -1,8 +1,8 @@
 //! Data-only configuration and the built-in release commands.
 
 use crate::changelog::{
-    AutomaticChangelog, ChangelogTemplate, GeneratedChangelog, IntrideaChangelog, KeepAChangelog,
-    NoChangelog,
+    AutomaticChangelog, Changelog, ChangelogTemplate, GeneratedChangelog, IntrideaChangelog,
+    KeepAChangelog, NoChangelog,
 };
 use crate::channel::{CommitNotes, PrereleaseChannel};
 use crate::container::host::Unmatched;
@@ -12,7 +12,7 @@ use crate::engine::{
     RegistryVerifier, ReleaseRequest, ReleaseWorkflow, SystemClock,
 };
 use crate::execution::{ExecutionContext, execution_provider};
-use crate::git::{Git, GitHistory, ReleaseRepository};
+use crate::git::{BranchUpdates, Git, GitHistory, ReleaseRepository};
 use crate::globs;
 use crate::hooks::LifecycleHook;
 use crate::hosting::{GitHubReleaseHost, GitHubReleaseNotes};
@@ -97,7 +97,7 @@ pub enum Command {
     /// Pass the channel name, or a build version to check that it is still the next build.
     Channel { version: VersionRequest },
     /// Write the next channel build version into the manifest, Cargo.lock, and version references,
-    /// so a job can build release files for it.
+    /// so a job can build release files for it. With branch-updates = "none", also accept the version to release.
     SetVersion { version: VersionRequest },
     /// Reserve a new crate name with an empty, yanked 0.0.0 placeholder.
     Reserve(ReserveArgs),
@@ -212,6 +212,11 @@ impl std::str::FromStr for VersionRequest {
     fn from_str(value: &str) -> Result<Self> {
         if let Ok(version) = Version::parse(value) {
             return Ok(Self::Version(version));
+        }
+        if matches!(value, "major" | "minor" | "patch") {
+            return Err(Error::invalid(format!(
+                "the version input cannot be the increment {value:?}; give the exact version to release, such as 1.2.3"
+            )));
         }
         if PrereleaseChannel::new(value).is_ok() {
             return Ok(Self::Channel(value.into()));
@@ -483,6 +488,8 @@ pub struct Configuration {
     pub placeholder: Option<String>,
     pub sections: Vec<String>,
     pub next_version: Option<String>,
+    /// Whether a release pushes its commits to the branch, or only its tag.
+    pub branch_updates: BranchUpdates,
     pub validation: Vec<Vec<String>>,
     pub github_repository: Option<String>,
     pub artifact_directory: Option<PathBuf>,
@@ -525,6 +532,7 @@ impl Default for Configuration {
             placeholder: None,
             sections: Vec::new(),
             next_version: None,
+            branch_updates: BranchUpdates::Push,
             floating_tags: None,
             validation: CommandValidator::default().commands,
             github_repository: None,
@@ -833,6 +841,11 @@ impl Configuration {
                 "semantic releases do not accept branches; they run from the default branch",
             ));
         }
+        if config.branch_updates == BranchUpdates::None && config.next()? != NextVersion::Disabled {
+            return Err(Error::invalid(
+                "branch-updates = \"none\" never changes the branch, so next-version must be disabled, the default",
+            ));
+        }
         if matches!(config.workflow, Mode::Semantic)
             && let NextVersion::Exact(version) = config.next()?
             && !version.pre.is_empty()
@@ -1029,14 +1042,24 @@ impl Reference {
     /// Replaces the capture group of every match with `version`; a pattern that matches nothing fails.
     /// A glob skips the files that the pattern does not match, and reports both kinds on standard error.
     pub fn update(&self, root: &Path, version: &Version) -> Result {
+        self.update_with(root, version, BranchUpdates::Push)
+    }
+
+    fn update_with(&self, root: &Path, version: &Version, updates: BranchUpdates) -> Result {
         let regex = self.regex()?;
         match self.glob(root)? {
-            Some(glob) => self.update_matching(root, version, &regex, &glob),
-            None => self.update_file(root, version, &regex),
+            Some(glob) => self.update_matching(root, version, updates, &regex, &glob),
+            None => self.update_file(root, version, updates, &regex),
         }
     }
 
-    fn update_file(&self, root: &Path, version: &Version, regex: &regex::Regex) -> Result {
+    fn update_file(
+        &self,
+        root: &Path,
+        version: &Version,
+        updates: BranchUpdates,
+        regex: &regex::Regex,
+    ) -> Result {
         let file = self.file()?;
         require_regular(root, file)?;
         let tracked = crate::command::run(
@@ -1060,7 +1083,7 @@ impl Reference {
                     self.pattern
                 ))
             })?;
-        if is_workflow(file) {
+        if refused_workflow(file, &source, &updated, updates) {
             return Err(Error::invalid(format!(
                 "reference file {file} is a workflow, which the token of a workflow cannot push; remove the reference"
             )));
@@ -1072,6 +1095,7 @@ impl Reference {
         &self,
         root: &Path,
         version: &Version,
+        updates: BranchUpdates,
         regex: &regex::Regex,
         glob: &globs::Entry,
     ) -> Result {
@@ -1121,7 +1145,10 @@ impl Reference {
                 )
             }));
         }
-        if let Some((file, ..)) = edits.iter().find(|(file, ..)| is_workflow(file)) {
+        if let Some((file, ..)) = edits
+            .iter()
+            .find(|(file, source, updated)| refused_workflow(file, source, updated, updates))
+        {
             return Err(Error::invalid(format!(
                 "reference file {name} sets a version in {file}, which the token of a workflow cannot push; use a glob that does not match it"
             )));
@@ -1171,8 +1198,10 @@ impl Reference {
 
 /// GitHub refuses a push that changes a workflow with the token of a workflow.
 /// A reference to one stops also when it has the version already, because a later version would change it.
-fn is_workflow(file: &str) -> bool {
+/// A tag-only release accepts such a file, because its version is set on the branch before the release.
+fn refused_workflow(file: &str, source: &str, updated: &str, updates: BranchUpdates) -> bool {
     Path::new(file).starts_with(".github/workflows")
+        && (updates == BranchUpdates::Push || updated != source)
 }
 
 /// Writing through a link could change a file outside the release, which Git would never commit.
@@ -1197,6 +1226,7 @@ struct ReferenceEdits {
     root: PathBuf,
     version: Vec<Reference>,
     release: Vec<Reference>,
+    updates: BranchUpdates,
 }
 
 impl LifecycleHook<Analyzed, Edited> for ReferenceEdits {
@@ -1211,12 +1241,12 @@ impl LifecycleHook<Analyzed, Edited> for ReferenceEdits {
             _ => release,
         };
         for reference in &self.version {
-            reference.update(&self.root, current)?;
+            reference.update_with(&self.root, current, self.updates)?;
         }
         // A prerelease, such as a channel build, never changes what users get by default.
         if release.pre.is_empty() {
             for reference in &self.release {
-                reference.update(&self.root, release)?;
+                reference.update_with(&self.root, release, self.updates)?;
             }
         }
         Ok(())
@@ -1426,6 +1456,40 @@ impl Configuration {
         }
     }
 
+    pub(crate) fn changelog_provider(&self) -> Result<Arc<dyn Changelog>> {
+        let template = || ChangelogTemplate::new(self.placeholder.clone(), self.sections.clone());
+        Ok(match self.changelog_format() {
+            ChangelogFormat::Automatic => Arc::new(AutomaticChangelog::new(template()?)),
+            ChangelogFormat::Disabled | ChangelogFormat::GithubReleaseNotes => {
+                Arc::new(NoChangelog)
+            }
+            ChangelogFormat::Intridea => {
+                if !self.sections.is_empty() {
+                    return Err(Error::invalid("Intridea sections are not configurable"));
+                }
+                Arc::new(IntrideaChangelog::new(
+                    self.placeholder
+                        .clone()
+                        .unwrap_or_else(|| "- Your contribution here.".into()),
+                )?)
+            }
+            ChangelogFormat::Generated => Arc::new(GeneratedChangelog),
+            ChangelogFormat::KeepAChangelog => Arc::new(KeepAChangelog::new(template()?)),
+        })
+    }
+
+    /// Writes `version` into the manifest, `Cargo.lock` and the version references. A stable release version
+    /// also goes into the release references, as in its release commit.
+    fn write_version(&self, root: &Path, version: &Version) -> Result {
+        self.version_package(root)?.set_version(version)?;
+        let release = self.release_references.iter();
+        let release = release.filter(|_| version.pre.is_empty());
+        for reference in self.version_references.iter().chain(release) {
+            reference.update_with(root, version, self.branch_updates)?;
+        }
+        Ok(())
+    }
+
     fn verifier(&self) -> Result<RegistryVerifier> {
         RegistryVerifier::new(
             self.verification_attempts,
@@ -1442,7 +1506,11 @@ impl Configuration {
             Some(version) => NextVersion::Exact(Version::parse(version).map_err(|_| {
                 Error::invalid("next-version must be patch, minor, major, disabled, or SemVer")
             })?),
-            None if matches!(self.workflow, Mode::Semantic) => NextVersion::Disabled,
+            None if matches!(self.workflow, Mode::Semantic)
+                || self.branch_updates == BranchUpdates::None =>
+            {
+                NextVersion::Disabled
+            }
             None => NextVersion::Patch,
         })
     }
@@ -2100,6 +2168,33 @@ pub(crate) fn bootstrap_command(
     }))
 }
 
+/// Writes the version of a channel build, or of a release that pushes only its tag, into the checkout.
+fn set_version_command(
+    root: &Path,
+    config: &Configuration,
+    request: &VersionRequest,
+) -> Result<Value> {
+    let version = match config.resolve(Some(request))? {
+        (Some(version), None) if config.branch_updates == BranchUpdates::None => version,
+        _ => return channel_command(root, config, request, true),
+    };
+    if !version.build.is_empty() {
+        return Err(Error::invalid("build-metadata versions are unsupported"));
+    }
+    if matches!(config.workflow, Mode::Semantic) && !version.pre.is_empty() {
+        return Err(Error::invalid(format!(
+            "a semantic release needs a stable version, not {version}"
+        )));
+    }
+    config.write_version(root, &version)?;
+    Ok(json!({
+        "operation": "set-version",
+        "version": version,
+        "tag": format!("v{version}"),
+        "applied": true,
+    }))
+}
+
 /// Selects the next channel build without releasing it, and optionally applies its version to the checkout.
 pub(crate) fn channel_command(
     root: &Path,
@@ -2140,10 +2235,7 @@ pub(crate) fn channel_command(
         )));
     }
     if apply {
-        package.set_version(&selected.version)?;
-        for reference in &config.version_references {
-            reference.update(root, &selected.version)?;
-        }
+        config.write_version(root, &selected.version)?;
     }
     Ok(json!({
         "operation": "channel",
@@ -2255,7 +2347,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     let environment = |key: &str| std::env::var(key).ok();
     match &cli.command {
         Command::Channel { version } => return channel_command(&root, &config, version, false),
-        Command::SetVersion { version } => return channel_command(&root, &config, version, true),
+        Command::SetVersion { version } => return set_version_command(&root, &config, version),
         Command::Reserve(args) => {
             return reserve_command(
                 &root,
@@ -2540,8 +2632,12 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             store,
         )
     };
+    let mut history = GitHistory::new((*repository).clone());
+    if channel.is_none() && config.branch_updates == BranchUpdates::None {
+        history = history.tag_only();
+    }
     if matches!(config.workflow, Mode::Semantic) {
-        workflow = workflow.semantic(Arc::new(GitHistory::new((*repository).clone())));
+        workflow = workflow.semantic(Arc::new(history));
     } else if matches!(
         config.changelog_format(),
         ChangelogFormat::GithubReleaseNotes
@@ -2562,38 +2658,12 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         } else {
             GitHubReleaseHost::new(name)?
         };
-        workflow = workflow.release_notes(Arc::new(GitHubReleaseNotes::new(
-            Arc::new(GitHistory::new((*repository).clone())),
-            github,
-        )));
+        workflow =
+            workflow.release_notes(Arc::new(GitHubReleaseNotes::new(Arc::new(history), github)));
     } else if channel.is_some() {
-        workflow = workflow.release_notes(Arc::new(CommitNotes::new(Arc::new(GitHistory::new(
-            (*repository).clone(),
-        )))));
+        workflow = workflow.release_notes(Arc::new(CommitNotes::new(Arc::new(history))));
     }
-    workflow.components.changelog = match config.changelog_format() {
-        ChangelogFormat::Automatic => Arc::new(AutomaticChangelog::new(ChangelogTemplate::new(
-            config.placeholder.clone(),
-            config.sections.clone(),
-        )?)),
-        ChangelogFormat::Disabled | ChangelogFormat::GithubReleaseNotes => Arc::new(NoChangelog),
-        ChangelogFormat::Intridea => {
-            if !config.sections.is_empty() {
-                return Err(Error::invalid("Intridea sections are not configurable"));
-            }
-            Arc::new(IntrideaChangelog::new(
-                config
-                    .placeholder
-                    .clone()
-                    .unwrap_or_else(|| "- Your contribution here.".into()),
-            )?)
-        }
-        ChangelogFormat::Generated => Arc::new(GeneratedChangelog),
-        ChangelogFormat::KeepAChangelog => Arc::new(KeepAChangelog::new(ChangelogTemplate::new(
-            config.placeholder.clone(),
-            config.sections.clone(),
-        )?)),
-    };
+    workflow.components.changelog = config.changelog_provider()?;
     let next = config.next()?;
     let verifier = config.verifier()?;
     workflow.components.changelog_path = config.changelog;
@@ -2611,6 +2681,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     });
     workflow.components.next_version = Arc::new(next);
     workflow.components.verifier = Arc::new(verifier);
+    workflow.components.branch_updates = config.branch_updates;
     workflow.components.floating_tags = config.floating_tags.unwrap_or_default();
     if let Some(channel) = channel.clone() {
         workflow = workflow.prerelease_channel(channel);
@@ -2682,6 +2753,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             root: root.clone(),
             version: config.version_references.clone(),
             release: config.release_references.clone(),
+            updates: config.branch_updates,
         };
         workflow.hooks.prepare = workflow.hooks.prepare.with(references.clone());
         workflow.hooks.next = workflow.hooks.next.with(references);
@@ -3679,6 +3751,35 @@ mod tests {
         );
         config.destinations = vec![Destination::CratesIo];
         assert_eq!(config.hosting_repository(root, &|_| None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_updates_none_disables_the_next_version() -> Result {
+        let project = GitProject::cargo_library()?;
+        let load = |source: &str| -> Result<Configuration> {
+            fs::write(project.root().join("rcr.toml"), source)?;
+            Configuration::load(project.root(), None)
+        };
+        assert_eq!(load("")?.branch_updates, BranchUpdates::Push);
+        assert_eq!(
+            load("branch-updates = \"push\"\n")?.next()?,
+            NextVersion::Patch
+        );
+        for source in ["", "next-version = \"disabled\"\n"] {
+            let config = load(&format!("branch-updates = \"none\"\n{source}"))?;
+            assert_eq!(config.branch_updates, BranchUpdates::None);
+            assert_eq!(config.next()?, NextVersion::Disabled);
+        }
+        for next in ["patch", "minor", "0.2.0"] {
+            let error = load(&format!(
+                "branch-updates = \"none\"\nnext-version = \"{next}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("next-version must be disabled"), "{error}");
+        }
+        assert!(load("branch-updates = \"pull-request\"\n").is_err());
         Ok(())
     }
 

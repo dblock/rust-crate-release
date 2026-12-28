@@ -79,7 +79,7 @@ In your GitHub repository's **Settings > Environments**, create `release` and al
 
 Click **Add** to save. Enter `release` even though crates.io labels the environment optional. No Cargo token secret or authentication action is needed.
 
-The workflow pushes commits to your default branch and creates `vX.Y.Z` tags. **A rule requiring pull requests blocks these pushes**, even with `contents: write`, and a crate can be published before a blocked push fails. Check [branch rules](docs/actions.md#configure-github) before releasing.
+The workflow pushes commits to your default branch and creates `vX.Y.Z` tags. **A rule requiring pull requests blocks these pushes**, even with `contents: write`, and a crate can be published before a blocked push fails. Check [branch rules](docs/actions.md#configure-github) before releasing, or use a [tag-only release](docs/cli.md#tag-only-releases) from 0.9.0.
 
 ### 4. Update Changelog
 
@@ -130,6 +130,7 @@ See [CLI and Configuration](docs/cli.md#configuration) for all settings, includi
 - [Version and Release References](docs/cli.md#version-and-release-references) keep the version in other files current, from 0.8.0 also with globs.
 - [Markdown Section Editing](docs/changelogs.md#rust-api) changes one section of a file from Rust.
 - [Next Development Version](docs/cli.md#next-version) is set after a release, or turned off.
+- [Releases Through Tags and Pull Requests](docs/cli.md#tag-only-releases) do not push to the release branch. From 0.9.0, a release can push only its tag.
 - [Floating Tags](docs/cli.md#floating-tags), such as `v1` and `v1.2`, follow the latest release.
 - [Semantic Releases](docs/semantic.md) choose versions from commit messages.
 - [Maintenance Branches](docs/cli.md#patch-branches) release patches of older versions.

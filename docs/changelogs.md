@@ -56,6 +56,10 @@ Intridea:
 - `X.Y.Z (Next)` becomes `X.Y.Z (YYYY/MM/DD)`. The section needs at least one `- Your contribution here.` line, and `placeholder` selects other text.
 - The next section repeats the category headings, each with a placeholder.
 
+## Tag-Only Releases
+
+A [tag-only release](cli.md#tag-only-releases) does not change the changelog on the branch, so rcr stops before it edits anything when the version has no dated section. Date it in a pull request first, such as `## [1.2.0] - 2026-11-11`, and keep an empty `[Unreleased]` section above it. No dated section is needed with `github-release-notes`, `disabled`, no changelog file or a semantic release.
+
 ## Rust API
 
 Use `KeepAChangelog`, `IntrideaChangelog`, `GeneratedChangelog`, `AutomaticChangelog` or `NoChangelog`, or implement `Changelog`. `release` returns the new source and notes, and `next` prepares the next section. Both check everything before writing. Release dates use `YYYY/MM/DD`. Prerelease versions are accepted and build metadata is not.

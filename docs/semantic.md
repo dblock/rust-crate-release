@@ -18,6 +18,9 @@ workflow = "semantic"
 - Releases run only from the default branch. [`branches`](cli.md#patch-branches) is rejected.
 - There is no next development version. Set `next-version` to `patch`, `minor` or `major` to have one.
 - You can give a stable version yourself. It must be higher than the previous release.
+- A [tag-only release](cli.md#tag-only-releases) needs no version and no dated changelog section. Its notes go in the changelog of the tagged commit only.
+- Without a version, a tag-only release finishes the highest stable release that was already made from the same commit, instead of releasing the same changes again. With a version, only that version is a rerun, and any other version is a new release.
+- A partly finished release cannot be rerun after a higher version was released from an older commit. [Finish it with its original inputs](recovery.md#if-a-release-fails), or release a new higher version.
 - Notes go in the changelog. Set `changelog-format = "disabled"` to leave the file alone; see [Changelogs](changelogs.md).
 
 ## Commit Rules

@@ -5,7 +5,7 @@ use crate::container::archive::Document;
 use crate::container::registry::Registry;
 use crate::engine::ArtifactPreserver;
 use crate::execution::ExecutionProvider;
-use crate::git::{Git, ReleaseRepository};
+use crate::git::{BranchUpdates, Git, ReleaseRepository};
 use crate::package::{Artifact, checksum};
 use crate::{Error, Release, Result};
 use clap::Subcommand;
@@ -674,19 +674,33 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         });
         return channel_preflight(cli, root, config, &git, &channel, &request, checks);
     }
+    let explicit = std::env::var("RCR_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|version| {
+            version.parse::<semver::Version>().map_err(|error| {
+                Error::from(error)
+                    .context("the version input must be a SemVer version such as 1.2.3")
+            })
+        })
+        .transpose()?;
+    let tag_only = config.branch_updates == BranchUpdates::None;
+    if tag_only && matches!(config.workflow, Mode::Numeric) {
+        let version = explicit
+            .as_ref()
+            .ok_or_else(crate::engine::missing_version)?;
+        checks.extend(dated_changelog(root, config, version)?);
+    }
     checks.push(if config.github_only() {
         "Skipped crates.io trusted publishing: GitHub-only publication".to_owned()
     } else {
         trusted_publishing(cli, publish_command)?
     });
-    checks.push(git.check_push()?);
-    let version = match std::env::var("RCR_VERSION")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
-        Some(version) => Some(version.parse::<semver::Version>().map_err(|error| {
-            Error::from(error).context("the version input must be a SemVer version such as 1.2.3")
-        })?),
+    if !tag_only {
+        checks.push(git.check_push()?);
+    }
+    let version = match explicit {
+        Some(version) => Some(version),
         None if matches!(config.workflow, Mode::Numeric) => {
             let manifest = root.join(&config.manifest);
             let package = if config.github_only() {
@@ -716,8 +730,12 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
                 .map(move |kind| kind.name(version))
         })
         .collect();
-    let tag = version.map(|version| format!("v{version}"));
-    checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
+    let tag = version.as_ref().map(|version| format!("v{version}"));
+    if tag_only {
+        checks.extend(tag_only_checks(root, &git, &host, version.as_ref())?);
+    } else {
+        checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
+    }
     if !floating.is_empty() {
         checks.push(host.check_floating_tag_rules(&floating)?);
     }
@@ -728,6 +746,84 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         eprintln!("{check}");
     }
     Ok(json!({"operation":"actions-preflight","checks":checks}))
+}
+
+/// Checks that the changelog has the dated section that a release with `branch-updates = "none"` needs.
+fn dated_changelog(
+    root: &Path,
+    config: &crate::cli::Configuration,
+    version: &semver::Version,
+) -> Result<Option<String>> {
+    let path = root.join(&config.changelog);
+    let provider = config.changelog_provider()?;
+    let provider = provider.resolve_file(&path)?.unwrap_or(provider);
+    if !provider.enabled() {
+        return Ok(None);
+    }
+    let source = fs::read_to_string(&path).map_err(|error| {
+        Error::from(error).context(format!("cannot read {}", config.changelog.display()))
+    })?;
+    crate::changelog::check_dated(provider.as_ref(), &source, &config.changelog, version)?;
+    Ok(Some(format!(
+        "Verified the dated section for {version} in {}",
+        config.changelog.display()
+    )))
+}
+
+/// Checks the tag of a release with `branch-updates = "none"`, which pushes nothing else.
+fn tag_only_checks(
+    root: &Path,
+    git: &Git,
+    host: &crate::hosting::GitHubReleaseHost,
+    version: Option<&semver::Version>,
+) -> Result<Vec<String>> {
+    let mut checks = vec![
+        "Skipped branch checks: a release with branch-updates = \"none\" pushes only its tag"
+            .to_owned(),
+    ];
+    if crate::command::text(crate::command::run(
+        root,
+        "git",
+        &["rev-parse", "--is-shallow-repository"],
+    )?)? != "false"
+    {
+        return Err(Error::invalid("release requires full Git history"));
+    }
+    let head = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
+    let source = git.branch_commit(&head)?;
+    if !git.contains(&source, &git.remote_head()?)? {
+        return Err(crate::engine::source_not_on_branch());
+    }
+    checks.push("Verified the source commit is on the remote release branch".into());
+    let Some(version) = version else {
+        // The dry run pushes nothing, so any unused name checks access.
+        git.check_tag_push("v0.0.0-preflight")?;
+        checks.push("Verified push access to release tags".into());
+        return Ok(checks);
+    };
+    let tag = format!("v{version}");
+    // Nothing here changes the checkout, not even its tags.
+    let released = git.find_release(version, &source)?.is_some();
+    match git.remote_tag(&tag)? {
+        Some(_) if released => {
+            checks.push(format!("Reusing the existing release {tag} of this commit"));
+        }
+        Some(_) => return Err(crate::git::taken_release_tag(&tag)),
+        None if !released && git.local_tag(&tag)?.is_some() => {
+            return Err(crate::git::local_release_tag(&tag));
+        }
+        None => {
+            if !released {
+                git.check_newer_than_releases(version, None)?;
+                checks.push(format!(
+                    "Verified {version} is higher than every release of the branch"
+                ));
+            }
+            checks.push(git.check_tag_push(&tag)?);
+            checks.push(host.check_tag_rules(&tag)?);
+        }
+    }
+    Ok(checks)
 }
 
 /// Checks that the job may publish to crates.io with trusted publishing, unless something else uploads.

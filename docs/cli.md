@@ -22,7 +22,7 @@ To install a reviewed checkout instead, run `cargo install --locked --path .`.
 | `rcr bootstrap`, `rcr reserve`, `rcr trust` | Set up a [new crate](#new-crate-setup). |
 | `rcr --version` | Prints the version of rcr. |
 
-`--release-version` selects your crate's version, or a [channel](#pre-release-channels) such as `next`. `channel` and `set-version` also accept a build version, such as `0.2.0-next.14`, and fail unless it is still the next build.
+`--release-version` selects your crate's version, or a [channel](#pre-release-channels) such as `next`. `channel` and `set-version` also accept a build version, such as `0.2.0-next.14`, and fail unless it is still the next build. With [`branch-updates = "none"`](#tag-only-releases), `set-version` also accepts the version to release, such as `1.2.0`.
 
 Run commands from your project root, or set `--root PATH`. Paths are relative to that root unless absolute. `--config FILE` selects another configuration file, which must exist.
 
@@ -103,7 +103,8 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `destinations` | Choose the destinations: `crates-io`, `github` and `container`. The default is `["crates-io", "github"]`. `["github"]` makes a [GitHub-only release](#github-only-releases), and `["crates-io"]` skips the GitHub Release. |
 | `manifest` | Release another package, such as `"crates/widget/Cargo.toml"`. It needs an explicit version. |
 | `crates` | Release [several crates](#several-crates-per-release) together. |
-| `next-version` | Choose the next development version: `patch` (default), `minor`, `major`, `disabled` or a higher exact version. |
+| `next-version` | Choose the next development version: `patch` (default), `minor`, `major`, `disabled` or a higher exact version. With `branch-updates = "none"`, only `disabled`, its default. |
+| `branch-updates` | `push` (default) pushes the release commit and the next development version to the branch. `none` makes a [tag-only release](#tag-only-releases). |
 | `changelog` | Set the changelog path, inside the Git root and without symbolic links. |
 | `changelog-format` | `automatic` (default), `keep-a-changelog`, `intridea`, `disabled` or [`github-release-notes`](changelogs.md#github-release-notes). |
 | `placeholder`, `sections` | Customize the [changelog](changelogs.md) template. |
@@ -140,6 +141,7 @@ timezone = "UTC"
 changelog = "CHANGELOG.md"
 changelog-format = "automatic"
 next-version = "patch"
+branch-updates = "push"
 validation = [
   ["cargo", "fmt", "--all", "--", "--check"],
   ["cargo", "test", "--locked"],
@@ -162,7 +164,29 @@ No changelog is required. With `automatic`, rcr detects Keep a Changelog or Intr
 
 `next-version` accepts `patch`, `minor`, `major`, `disabled` or an exact higher version without build metadata. `minor` and `major` reset the lower parts, so after `1.2.4` or `1.2.0-rc.1` development starts at `1.3.0` or `2.0.0`. A numeric release cannot be lower than the manifest version.
 
-A new version must also be higher than every release tagged on the history of the checked-out branch, including prereleases, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a rerun of a release is allowed. A channel build is compared with stable releases only, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is allowed. It is compared with the releases on the history of the remote branch, also those made after the commit it builds. This needs full Git history.
+A new version must also be higher than every release on the history of the remote release branch, including prereleases and releases made after the commit that you release, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a [rerun of a release](recovery.md) whose tag exists is allowed. A tag that only your checkout has counts too, such as one that `rcr prepare` left. A channel build is compared with stable releases only, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is allowed. This needs full Git history.
+
+### Tag-Only Releases
+
+From 0.9.0, a release can push only its tag. Use this when the rules of the branch refuse a direct push, for example because they require pull requests:
+
+```toml
+branch-updates = "none"
+```
+
+Give the version for every release, with `rcr release --release-version 1.2.0` or the [`version` input](actions.md#add-the-release-workflow) in Actions. Without one, the release fails before it edits anything. A [semantic release](semantic.md) chooses its version from commits, and a [channel build](#pre-release-channels) works as before.
+
+- rcr releases the given version, whatever the manifest on the branch says. It must be higher than every release of the branch, also those made from later commits. A rerun can still finish an earlier release whose tag exists, on the remote or in your checkout.
+- The version, [references](#version-and-release-references) and prepared files are committed on top of the source commit, and only the tag points to that commit. When nothing changes, the tag points to the source commit.
+- The branch keeps its version and changelog, and there is no next development version. A channel takes its version from the branch, so raise it in a pull request after a stable release.
+- The changelog needs a [dated section for the version](changelogs.md#tag-only-releases) first.
+- The branch may move before or during the release. The source commit only has to be in its history.
+- Several versions can be released from one commit, such as `1.2.0-rc.1` and then `1.2.0`. In a local checkout, run `git reset --keep` with the source commit between them, because a release leaves the checkout at its own commit.
+- A reference to a file in `.github/workflows` must have the released version already.
+
+The release commit has a `Branch-Updates: none` trailer. It tells rcr which branch the release belongs to, also after you change the setting.
+
+To build files in other jobs, run `rcr set-version` with the same version in each of them. It writes the version into the manifest, `Cargo.lock` and references, and commits nothing.
 
 ### Prerelease Versions
 
@@ -302,7 +326,7 @@ pattern = 'widget = "([^"]+)"'
 - `version-references` follow the package version: the release version, then the next development version.
 - `release-references` are set to stable releases only. A prerelease or a channel build leaves them alone.
 
-A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. A match in a file in `.github/workflows` stops the release, also in a dry run, because the token of a workflow cannot push a change to it. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
+A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. A match in a file in `.github/workflows` stops the release, also in a dry run, because the token of a workflow cannot push a change to it. A [tag-only release](#tag-only-releases) accepts a match that has the released version already. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
 
 When the same version is in many files, `file` can be a [glob](#file-globs):
 

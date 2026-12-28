@@ -38,6 +38,10 @@ Tests prove this boundary against a local simulated registry: capture the reques
 
 Each workflow resolves one changelog provider for preparation and next development. The provider that writes [GitHub release notes](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#github-release-notes) is not GitHub-specific, so another generator can capture notes the same way. Generated notes and semantic decisions survive separate Actions preparation and publication commands, without analyzing again against a newly created tag. Generation uses the hosting client's credential, bounded responses, redirect and loopback-test policies, and creates no release or tag.
 
+## Tag-Only Releases
+
+[Tag-only releases](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#tag-only-releases) follow the common design. `ReleaseRepository::branch_commit` reads the `Branch-Updates` trailer and is the one place that decides where a release belongs. Version comparison, the start of notes and semantic commits, and reruns all use it. A tag-only release pushes its tag with the code of a channel build.
+
 ## Channel Builds
 
 [Channels](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prerelease-channels) follow the common design, including for builds that also go to crates.io. rcr commits the version edits on top of the tested commit, and a rerun finds the build whose parent is that commit.

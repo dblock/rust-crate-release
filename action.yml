@@ -33,7 +33,7 @@ inputs:
     description: Optional rcr.toml path relative to the project root
     default: ''
   version:
-    description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next
+    description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next; a tag-only release needs one, unless it is semantic
     default: ''
   runner-command:
     description: Optional trusted project runner as JSON argv

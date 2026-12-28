@@ -17,6 +17,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What to do when the branch refuses a direct push.
+const TAG_ONLY_ADVICE: &str =
+    "A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch";
+
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
 const TEST_TOKEN: &str = "rcr-loopback-test-token";
 /// Branch rule types that reject a direct release push unless the token can bypass them.
@@ -184,6 +188,11 @@ impl HostedRelease {
         Ok(())
     }
 
+    /// The version of a `vX.Y.Z` tag.
+    fn version(&self) -> Option<Version> {
+        Version::parse(self.tag_name.strip_prefix('v')?).ok()
+    }
+
     fn changes(&self, release: &Release, commit: &str, notes: &str) -> Value {
         let mut changes = serde_json::Map::new();
         if self.target_commitish != commit {
@@ -292,7 +301,7 @@ impl GitHubReleaseHost {
 
     /// Passing `false` sends `make_latest: "false"` so the release never becomes the latest.
     ///
-    /// The default leaves the choice to GitHub, which marks a new release as the latest.
+    /// By default GitHub marks a new release as the latest, unless the latest one has a higher version.
     /// A prerelease is created as a GitHub prerelease and never becomes the latest either way.
     pub fn latest(mut self, latest: bool) -> Self {
         self.latest = latest;
@@ -372,6 +381,17 @@ impl GitHubReleaseHost {
         Ok(Some(hosted))
     }
 
+    /// The release that GitHub lists as the latest, if the repository has one.
+    fn latest_release(&self, token: &SecretToken) -> Result<Option<HostedRelease>> {
+        let request = self.request(self.client.get(self.url("/latest")?), token)?;
+        let response = send(request, "GitHub latest release lookup")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        expect_status(&response, StatusCode::OK, "GitHub latest release lookup")?;
+        Ok(Some(decode(response, "GitHub latest release lookup")?))
+    }
+
     /// The `make_latest` value that corrects the latest flag of an existing hosted release.
     ///
     /// A prerelease, or a release this host never marks latest, must not be the latest one. Any other release must
@@ -382,14 +402,7 @@ impl GitHubReleaseHost {
         release: &Release,
         token: &SecretToken,
     ) -> Result<Option<&'static str>> {
-        let request = self.request(self.client.get(self.url("/latest")?), token)?;
-        let response = send(request, "GitHub latest release lookup")?;
-        let latest: Option<HostedRelease> = if response.status() == StatusCode::NOT_FOUND {
-            None
-        } else {
-            expect_status(&response, StatusCode::OK, "GitHub latest release lookup")?;
-            Some(decode(response, "GitHub latest release lookup")?)
-        };
+        let latest = self.latest_release(token)?;
         let ours = latest.as_ref().is_some_and(|latest| latest.id == hosted.id);
         // GitHub may mark a release latest when it stops being a draft or a prerelease, unless told not to.
         let published = hosted.draft || (hosted.prerelease && !release.is_prerelease());
@@ -398,9 +411,7 @@ impl GitHubReleaseHost {
         }
         let lower = latest.as_ref().is_none_or(|latest| {
             latest
-                .tag_name
-                .strip_prefix('v')
-                .and_then(|version| Version::parse(version).ok())
+                .version()
                 .is_some_and(|version| version < *release.version())
         });
         Ok(match (ours, lower) {
@@ -539,7 +550,14 @@ impl GitHubReleaseHost {
             "draft": false,
             "prerelease": release.is_prerelease(),
         });
-        if !self.latest || release.is_prerelease() {
+        // GitHub marks a new release as the latest by default, also one that is finished after a higher version.
+        let superseded = || -> Result<bool> {
+            Ok(self
+                .latest_release(token)?
+                .and_then(|latest| latest.version())
+                .is_some_and(|version| version > *release.version()))
+        };
+        if !self.latest || release.is_prerelease() || superseded()? {
             body["make_latest"] = json!("false");
         }
         let request = self.request(self.client.post(self.url("")?).json(&body), token)?;
@@ -749,12 +767,17 @@ impl GitHubReleaseHost {
                 ));
             }
         }
+        let advice = if failures.is_empty() {
+            String::new()
+        } else {
+            format!(". {TAG_ONLY_ADVICE}")
+        };
         if let Some(tag) = tag {
             failures.extend(self.tag_failures(tag, TAG_BLOCKERS, &token)?);
         }
         if !failures.is_empty() {
             return Err(Error::invalid(format!(
-                "GitHub rules would reject the release push: {}",
+                "GitHub rules would reject the release push: {}{advice}",
                 failures.join("; ")
             )));
         }
@@ -772,13 +795,14 @@ impl GitHubReleaseHost {
         expect_status(&response, StatusCode::OK, "GitHub branch lookup")?;
         if response_json(response, "GitHub branch lookup")?["protected"].as_bool() == Some(true) {
             report.push(format!(
-                "Warning: {branch} has branch protection, which needs admin access to read; confirm the release token may push to it"
+                "Warning: {branch} has branch protection, which needs admin access to read; confirm the release token may push to it. {TAG_ONLY_ADVICE}"
             ));
         }
         Ok(report)
     }
 
-    /// Reads the tag rulesets that would reject creating `tag`, for a channel build that pushes no branch.
+    /// Reads the tag rulesets that would reject creating `tag`, for a channel build or a tag-only release,
+    /// which push no branch.
     pub fn check_tag_rules(&self, tag: &str) -> Result<String> {
         let failures = self.tag_failures(tag, TAG_BLOCKERS, &self.token()?)?;
         if !failures.is_empty() {
@@ -1359,6 +1383,7 @@ mod tests {
 
     const REPOSITORY: &str = "owner/repository";
     const ASSET_NAME: &str = "release-fixture-0.1.0.crate";
+    const LATEST: &str = "/repos/owner/repository/releases/latest";
     const NOTES: &str = "## Changes\n\n- Retain the checked Cargo archive.\n";
 
     #[test]
@@ -1526,7 +1551,7 @@ mod tests {
             .to_string();
         assert_eq!(
             error,
-            "GitHub rules would reject the release push: branch release/1.x: ruleset \"Protect\" requires pull_request, required_status_checks; tag v1.2.3: ruleset \"Tags\" requires creation"
+            "GitHub rules would reject the release push: branch release/1.x: ruleset \"Protect\" requires pull_request, required_status_checks; tag v1.2.3: ruleset \"Tags\" requires creation. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
         );
         let queries = server.edit(|state| state.read_queries.clone());
         assert!(
@@ -1548,7 +1573,7 @@ mod tests {
                 .check_release_rules("release/1.x", Some("v0.9.0"))?,
             [
                 "Verified no GitHub rule blocks pushing release/1.x and tag v0.9.0",
-                "Warning: release/1.x has branch protection, which needs admin access to read; confirm the release token may push to it",
+                "Warning: release/1.x has branch protection, which needs admin access to read; confirm the release token may push to it. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
             ]
         );
         read(branch_rules, 404, json!({"message": "Not Found"}));
@@ -2292,6 +2317,110 @@ mod tests {
             let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
             assert_eq!(creation["make_latest"], "false");
         });
+    }
+
+    #[test]
+    fn a_new_release_leaves_the_latest_flag_to_a_higher_version() {
+        let (_project, artifact, release, commit) = fixture();
+        let (_binary_project, binary, binary_release, binary_commit) = binary_fixture();
+        for (latest, flag) in [
+            (None, None),
+            (Some("v0.0.1"), None),
+            (Some("nightly"), None),
+            (Some("v99.0.0"), Some("false")),
+        ] {
+            for kind in ["crate", "source", "binary"] {
+                let server = Server::new();
+                server.edit(|state| state.latest = Some(latest.map(|tag| (9, tag.to_owned()))));
+                let host = server.host();
+                match kind {
+                    "crate" => host.publish(&release, &commit, NOTES, &artifact),
+                    "source" => host.publish_source(&release, &commit, NOTES),
+                    _ => host.publish_binary(&binary_release, &binary_commit, NOTES, &binary),
+                }
+                .unwrap();
+                server.edit(|state| {
+                    assert_eq!(state.mutations[0].method, "POST");
+                    let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+                    assert_eq!(
+                        creation.get("make_latest").and_then(Value::as_str),
+                        flag,
+                        "{kind} after {latest:?}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_latest_lookup_stops_the_creation_and_a_rerun_finishes_it() {
+        let (_project, artifact, release, commit) = fixture();
+        let server = Server::new();
+        server.edit(|state| {
+            state
+                .reads
+                .insert(LATEST.to_owned(), (502, json!({"message": "Bad Gateway"})));
+        });
+        let host = server.host();
+        let error = host
+            .publish(&release, &commit, NOTES, &artifact)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("GitHub latest release lookup"), "{error}");
+        assert!(error.contains("502"), "{error}");
+        server.edit(|state| {
+            assert!(state.mutations.is_empty());
+            assert!(state.release.is_none());
+            state.reads.clear();
+            state.latest = Some(Some((9, "v99.0.0".to_owned())));
+        });
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        server.edit(|state| {
+            assert_eq!(state.mutations.len(), 2);
+            let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+            assert_eq!(creation["tag_name"], release.tag());
+            assert_eq!(creation["make_latest"], "false");
+            assert_eq!(state.assets[0]["name"], ASSET_NAME);
+        });
+        host.publish(&release, &commit, NOTES, &artifact).unwrap();
+        server.edit(|state| assert_eq!(state.mutations.len(), 2));
+    }
+
+    #[test]
+    fn releases_that_are_never_the_latest_are_created_without_a_lookup() {
+        // A prerelease, a channel build and a release from a maintenance branch.
+        for (version, latest) in [
+            ("0.2.0-rc.1", true),
+            ("0.2.0-next.3", true),
+            ("0.1.1", false),
+        ] {
+            let version: semver::Version = version.parse().unwrap();
+            let release = Release::new(
+                "release-test",
+                version.clone(),
+                version,
+                "a".repeat(40),
+                "2026/01/01",
+            )
+            .unwrap();
+            let server = Server::new();
+            server.edit(|state| {
+                state
+                    .reads
+                    .insert(LATEST.to_owned(), (502, json!({"message": "Bad Gateway"})));
+            });
+            server
+                .host()
+                .latest(latest)
+                .publish_source(&release, &"b".repeat(40), NOTES)
+                .unwrap();
+            server.edit(|state| {
+                assert!(state.read_queries.is_empty(), "{}", release.tag());
+                assert_eq!(state.mutations.len(), 1);
+                let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+                assert_eq!(creation["make_latest"], "false", "{}", release.tag());
+            });
+        }
     }
 
     #[test]

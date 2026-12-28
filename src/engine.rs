@@ -4,7 +4,7 @@ use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog, NoChan
 use crate::channel::PrereleaseChannel;
 use crate::command;
 use crate::execution::{ExecutionContext, ExecutionProvider, LocalExecutionProvider, StepOutcome};
-use crate::git::{FloatingTag, ReleaseRepository, RepositoryState};
+use crate::git::{BranchUpdates, FloatingTag, ReleaseRepository, RepositoryState};
 use crate::hooks::LifecycleHooks;
 use crate::hosting::{ReleaseHost, ReleaseNotes};
 use crate::package::{Artifact, PackageProject};
@@ -491,6 +491,15 @@ pub struct ReleaseComponents {
     pub channel: Option<PrereleaseChannel>,
     /// Tags moved to each stable release; empty moves none.
     pub floating_tags: Vec<FloatingTag>,
+    /// Whether a release pushes its commit to the branch, or only its tag. A channel build always pushes only its tag.
+    pub branch_updates: BranchUpdates,
+}
+
+impl ReleaseComponents {
+    /// Whether this release, which is not a channel build, pushes only its tag.
+    fn tag_only(&self) -> bool {
+        self.channel.is_none() && self.branch_updates == BranchUpdates::None
+    }
 }
 
 #[derive(Clone, Default)]
@@ -566,6 +575,7 @@ impl ReleaseWorkflow {
                 release_notes: None,
                 channel: None,
                 floating_tags: Vec::new(),
+                branch_updates: BranchUpdates::Push,
             },
             hooks: ReleaseHooks::default(),
             observers: Vec::new(),
@@ -987,6 +997,9 @@ impl Step<ReleaseRequest> for CaptureStep {
                 "GitHub-only releases require a host and do not accept crate archives",
             ));
         }
+        if components.tag_only() && components.semantic.is_none() && request.version.is_none() {
+            return Err(missing_version());
+        }
         components.repository.assert_clean()?;
         if components.changelog.enabled() {
             let changelog = changelog_path(components)?;
@@ -1031,6 +1044,12 @@ impl Step<ReleaseRequest> for CaptureStep {
             }
             inputs
         } else {
+            // A tag-only release leaves the checkout at its release commit, which is not on the branch.
+            let source_commit = if components.tag_only() {
+                components.repository.branch_commit(&repository.head)?
+            } else {
+                repository.head.clone()
+            };
             // A channel build may release a tested commit that the branch has since moved past.
             if components.channel.is_some() {
                 if !components
@@ -1040,6 +1059,13 @@ impl Step<ReleaseRequest> for CaptureStep {
                     return Err(Error::invalid(
                         "a channel build's source commit must be on the remote release branch",
                     ));
+                }
+            } else if components.tag_only() {
+                if !components
+                    .repository
+                    .contains(&source_commit, &repository.remote_head)?
+                {
+                    return Err(source_not_on_branch());
                 }
             } else if repository.head != repository.remote_head {
                 // A rerun from the source commit of a pushed release continues from its release commit.
@@ -1051,16 +1077,16 @@ impl Step<ReleaseRequest> for CaptureStep {
                 }
             }
             let inputs = CapturedInputs {
+                source_date_epoch: components.repository.timestamp(&source_commit)?,
                 name: package.name,
                 manifest_version: package.version.clone(),
-                source_commit: repository.head.clone(),
-                // A channel build pushes no branch, so its source is the remote state it depends on.
-                remote_source: if components.channel.is_some() {
-                    repository.head.clone()
+                source_commit: source_commit.clone(),
+                // Without a push to the branch, the source is the remote state that the release depends on.
+                remote_source: if components.channel.is_some() || components.tag_only() {
+                    source_commit
                 } else {
                     repository.remote_head.clone()
                 },
-                source_date_epoch: repository.timestamp,
                 date: components.clock.date()?,
                 version_override: request.version,
                 semantic: None,
@@ -1085,6 +1111,95 @@ impl Step<ReleaseRequest> for CaptureStep {
             archive,
         })
     }
+}
+
+/// The error for a release that pushes only its tag from a commit that the branch does not have.
+pub(crate) fn source_not_on_branch() -> Error {
+    Error::invalid(
+        "the source commit of a release that pushes only its tag must be on the remote release branch",
+    )
+}
+
+/// The error for a release that pushes only its tag and has no version to release.
+pub(crate) fn missing_version() -> Error {
+    Error::invalid(
+        "a release with branch-updates = \"none\" needs an explicit version, because the branch does not keep the released version; give the version to release",
+    )
+}
+
+/// Decides a semantic release. Without a given version, a tag-only release finishes the highest stable release
+/// that was already made from the source commit, because a new one would release the same changes again.
+fn semantic_decision(
+    components: &ReleaseComponents,
+    semantic: &SemanticRelease,
+    inputs: &CapturedInputs,
+) -> Result<SemanticDecision> {
+    let source = &inputs.source_commit;
+    let history = components
+        .history
+        .as_ref()
+        .ok_or_else(|| Error::invalid("semantic history provider is required"))?
+        .read(source)?;
+    let analyze = |version| semantic.analyze(source, &inputs.manifest_version, version, &history);
+    let given = inputs.version_override.as_ref();
+    if given.is_none()
+        && components.tag_only()
+        && let Some(released) = components.repository.latest_release_from(source)?
+    {
+        return match analyze(None) {
+            Ok(decision) if decision.version() == Some(&released) => Ok(decision),
+            _ => analyze(Some(&released)),
+        };
+    }
+    analyze(given)
+}
+
+/// The version that `decision` must have been given: that of the inputs, or of the existing release that a
+/// tag-only release finishes without a given version.
+fn decided_version(
+    components: &ReleaseComponents,
+    inputs: &CapturedInputs,
+    decision: &SemanticDecision,
+) -> Result<Option<Version>> {
+    if inputs.version_override.is_none()
+        && components.tag_only()
+        && let Some(version) = decision.input_override()
+        && components
+            .repository
+            .release_of(version, &inputs.source_commit)?
+            .is_some()
+    {
+        return Ok(Some(version.clone()));
+    }
+    Ok(inputs.version_override.clone())
+}
+
+/// Finds the tagged release of the same version that a tag-only release repeats, before anything is edited.
+/// Several versions can be released from one source commit, so any other version is a new release.
+fn tag_only_rerun(
+    components: &ReleaseComponents,
+    capture: &Captured,
+    release: &Release,
+) -> Result<Option<String>> {
+    let repository = &components.repository;
+    let head = &capture.repository.head;
+    let source = release.source_commit();
+    if head != source && repository.release_source(head, release.version())? != source {
+        return Err(Error::invalid(format!(
+            "the checkout is at the release commit of another version; run `git reset --keep {source}` before releasing {}",
+            release.version()
+        )));
+    }
+    let released = repository.release_of(release.version(), source)?;
+    if released.is_none() {
+        if repository.remote_tag(release.tag())?.is_some() {
+            return Err(crate::git::taken_release_tag(release.tag()));
+        }
+        if repository.local_tag(release.tag())?.is_some() {
+            return Err(crate::git::local_release_tag(release.tag()));
+        }
+    }
+    Ok(released)
 }
 
 /// Selects the channel build version once, before edits, and keeps it in the source inputs.
@@ -1213,16 +1328,7 @@ impl Step<Captured> for AnalyzeStep {
             let decision = if let Some(decision) = &capture.inputs.semantic {
                 decision.clone()
             } else {
-                semantic.analyze(
-                    &capture.inputs.source_commit,
-                    &capture.inputs.manifest_version,
-                    capture.inputs.version_override.as_ref(),
-                    &components
-                        .history
-                        .as_ref()
-                        .ok_or_else(|| Error::invalid("semantic history provider is required"))?
-                        .read(&capture.inputs.source_commit)?,
-                )?
+                semantic_decision(components, semantic, &capture.inputs)?
             };
             let (version, _) = decision.require_release()?;
             let version = version.clone();
@@ -1230,7 +1336,7 @@ impl Step<Captured> for AnalyzeStep {
                 &capture.inputs.source_commit,
                 &capture.inputs.manifest_version,
                 Some(&version),
-                capture.inputs.version_override.as_ref(),
+                decided_version(components, &capture.inputs, &decision)?.as_ref(),
             )?;
             capture.inputs.semantic = Some(decision);
             version
@@ -1261,9 +1367,42 @@ impl Step<Captured> for AnalyzeStep {
             .channel
             .is_some()
             .then_some(&capture.inputs.manifest_version);
-        components
-            .repository
-            .check_newer_than_releases(release.version(), base)?;
+        let repeated = if components.tag_only() {
+            tag_only_rerun(components, &capture, &release)?
+        } else if components.channel.is_none() {
+            components
+                .repository
+                .release_of(release.version(), release.source_commit())?
+        } else {
+            None
+        };
+        // Before the comparison with higher releases, which would not name the release commit.
+        if let Some(released) = &capture.released
+            && components.repository.local_tag(release.tag())?.as_ref() != Some(released)
+        {
+            return Err(Error::invalid(format!(
+                "the branch has release commit {released} of this source commit, which does not release {}; rerun with its version or release from the latest commit",
+                release.version()
+            )));
+        }
+        // A release that already has its tag is finished, also after a higher one.
+        if repeated.is_none() {
+            components
+                .repository
+                .check_newer_than_releases(release.version(), base)?;
+        }
+        if components.tag_only() {
+            capture.released = repeated.filter(|commit| *commit != capture.repository.head);
+            // Notes from commits take nothing from the changelog.
+            if components.semantic.is_none() && components.changelog.enabled() {
+                crate::changelog::check_dated(
+                    components.changelog.as_ref(),
+                    &read_changelog(components)?,
+                    &components.changelog_path,
+                    release.version(),
+                )?;
+            }
+        }
         let next = components.next_version.next(&release)?;
         if components.channel.is_some() && next.is_some() {
             return Err(Error::invalid(
@@ -1277,28 +1416,20 @@ impl Step<Captured> for AnalyzeStep {
                 .check_floating_tags(release.version(), &components.floating_tags)?;
         }
         let existing = components.repository.local_tag(release.tag())?;
-        if let Some(released) = &capture.released
-            && existing.as_ref() != Some(released)
-        {
-            return Err(Error::invalid(format!(
-                "the branch has release commit {released} of this source commit, which does not release {}; rerun with its version or release from the latest commit",
-                release.version()
-            )));
-        }
         if components
             .repository
             .remote_tag(release.tag())?
             .is_some_and(|remote| Some(remote) != existing)
         {
             if components.channel.is_some() {
-                return Err(crate::git::taken_channel_tag(release.tag()));
+                return Err(crate::git::taken_tag(release.tag()));
             }
             return Err(Error::invalid(
                 "remote release tag conflicts with local release identity",
             ));
         }
-        // A channel build commit is never on the branch, so only its source must stay there.
-        let contained = if components.channel.is_some() {
+        // The commit of a channel build or a tag-only release is never on the branch, so only its source must stay there.
+        let contained = if components.channel.is_some() || components.tag_only() {
             &capture.inputs.source_commit
         } else {
             existing.as_deref().unwrap_or(&capture.repository.head)
@@ -1386,8 +1517,10 @@ impl Step<Analyzed> for EditStep {
                 ));
             }
             // A channel build of 0.2.0, such as 0.2.0-next.1, precedes 0.2.0 by design.
+            // A tag-only release takes nothing from the version on the branch.
             if components.semantic.is_none()
                 && components.channel.is_none()
+                && !components.tag_only()
                 && data.release.version() < &data.capture.inputs.manifest_version
             {
                 return Err(Error::invalid(
@@ -1489,7 +1622,12 @@ impl Step<Analyzed> for PrepareStep {
         let existing = components.repository.local_tag(data.release.tag())?;
         let head = &data.capture.repository.head;
         let conflict = match &existing {
-            None => false,
+            // The checkout is at the untagged commit of this tag-only release, which must not get a second one.
+            None => {
+                components.tag_only()
+                    && head != data.release.source_commit()
+                    && data.tree.as_deref() != Some(&data.capture.repository.tree)
+            }
             // An existing channel build is either checked out already, or a child of this source that
             // the commit step adopts after checking its tree.
             Some(commit) if components.channel.is_some() => {
@@ -1573,14 +1711,19 @@ impl Step<Validated> for CommitStep {
                 }
                 existing
             } else {
-                components.repository.commit(
-                    data.tree.as_deref().unwrap(),
-                    &format!(
-                        "Release {}\n\nRelease-Source: {}",
-                        data.release.version(),
-                        data.release.source_commit()
-                    ),
-                )?
+                let tree = data.tree.as_deref().unwrap();
+                let message = format!(
+                    "Release {}\n\nRelease-Source: {}",
+                    data.release.version(),
+                    data.release.source_commit()
+                );
+                if components.tag_only() {
+                    components
+                        .repository
+                        .commit_for_tag(tree, &format!("{message}\nBranch-Updates: none"))?
+                } else {
+                    components.repository.commit(tree, &message)?
+                }
             },
         );
         data.persist(components, Phase::Commit)?;
@@ -1828,7 +1971,7 @@ impl Step<Preserved> for PublishStep {
             return Err(Error::invalid("release tag changed before publication"));
         }
         let remote = components.repository.inspect()?.remote_head;
-        let contained = if components.channel.is_some() {
+        let contained = if components.channel.is_some() || components.tag_only() {
             &data.capture.inputs.source_commit
         } else {
             data.release_commit()?
@@ -1933,6 +2076,10 @@ operation!(
     |components, data, _execution| {
         if let Some(channel) = &components.channel {
             push_channel_tag(components, channel, &data)?;
+        } else if components.tag_only() {
+            components
+                .repository
+                .push_tag(data.release_commit()?, data.release.tag())?;
         } else {
             components.repository.push_release(
                 data.release_commit()?,
