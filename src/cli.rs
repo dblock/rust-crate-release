@@ -2080,6 +2080,46 @@ pub(crate) fn trust_command(
     Ok(result)
 }
 
+/// Tells the person who set up trusted publishing when `branch-updates` does not fit the rules of the release branch.
+///
+/// This is only advice, so rules that cannot be read never fail the command.
+fn advise_branch_updates(cli: &Cli, config: &Configuration, result: &Value) {
+    // A dry run contacts nothing, a list has no publisher, and a release that pushes only its tag fits any rule.
+    let (Some(repository), None) = (
+        result["publisher"]["repository"].as_str(),
+        result.get("dry_run"),
+    ) else {
+        return;
+    };
+    if config.branch_updates == BranchUpdates::None {
+        return;
+    }
+    let host = match (&cli.test_github_api, &cli.test_crates_api) {
+        (Some(endpoint), _) => {
+            crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint)
+        }
+        // A simulated crates.io must not reach the real GitHub.
+        (None, Some(_)) => return,
+        (None, None) => crate::hosting::GitHubReleaseHost::new(repository),
+    };
+    let branches = if config.branches.is_empty() && !config.default_branch.is_empty() {
+        std::slice::from_ref(&config.default_branch)
+    } else {
+        &config.branches
+    };
+    match host.and_then(|host| host.branch_updates_advice(config.branch_updates, branches)) {
+        Ok(advice) => {
+            for advice in advice {
+                eprintln!("rcr: {advice}");
+            }
+        }
+        Err(error) => eprintln!(
+            "rcr: could not read whether the rules of {repository} let a release update its branch, so check them yourself. {}. {error}",
+            crate::hosting::TAG_ONLY_ADVICE
+        ),
+    }
+}
+
 fn reserver(test_api: Option<&str>) -> Result<crate::setup::Reserver> {
     match test_api {
         Some(endpoint) => crate::setup::Reserver::with_endpoint(endpoint),
@@ -2394,23 +2434,27 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             );
         }
         Command::Trust { action, args } => {
-            return trust_command(
+            let result = trust_command(
                 &root,
                 &config,
                 action.as_ref(),
                 args,
                 cli.test_crates_api.as_deref(),
                 &environment,
-            );
+            )?;
+            advise_branch_updates(&cli, &config, &result);
+            return Ok(result);
         }
         Command::Bootstrap(args) => {
-            return bootstrap_command(
+            let result = bootstrap_command(
                 &root,
                 &config,
                 args,
                 cli.test_crates_api.as_deref(),
                 &environment,
-            );
+            )?;
+            advise_branch_updates(&cli, &config, &result);
+            return Ok(result);
         }
         _ => {}
     }

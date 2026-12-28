@@ -1,5 +1,6 @@
 //! Idempotent GitHub Releases and retained Cargo archive assets.
 
+use crate::git::BranchUpdates;
 use crate::markdown::has_meaningful_notes;
 use crate::package::{Artifact, checksum};
 use crate::pull_request::{Proposal, PullRequest, PullRequestState, PullRequests};
@@ -33,6 +34,15 @@ const BRANCH_BLOCKERS: &[&str] = &[
     "required_deployments",
     "merge_queue",
 ];
+/// The blockers that only ask for a pull request, or for what one goes through before it merges.
+const PULL_REQUEST_SATISFIES: &[&str] = &[
+    "pull_request",
+    "required_status_checks",
+    "required_deployments",
+    "merge_queue",
+];
+/// Everything that releases through pull requests need.
+const PULL_REQUEST_SETUP: &str = "set branch-updates = \"pull-request\" in rcr.toml, grant pull-requests: write to the release job, and allow GitHub Actions to create pull requests in the Actions settings of the repository";
 /// Branch rule types that reject creating the branch of a release pull request, which needs no pull request itself.
 const NEW_BRANCH_BLOCKERS: &[&str] = &[
     "creation",
@@ -868,7 +878,7 @@ impl GitHubReleaseHost {
     /// Reads the rules that would reject creating the branch of a release pull request.
     pub(crate) fn check_pull_request_rules(&self, branch: &str) -> Result<String> {
         let token = self.token()?;
-        let failures = self.branch_failures(branch, NEW_BRANCH_BLOCKERS, &token)?;
+        let (failures, _) = self.branch_failures(branch, NEW_BRANCH_BLOCKERS, &token)?;
         if !failures.is_empty() {
             return Err(Error::invalid(format!(
                 "GitHub rules would reject the branch of the release pull request: {}. {TAG_ONLY_ADVICE}",
@@ -939,11 +949,14 @@ impl GitHubReleaseHost {
     /// Classic branch protection is readable only with admin access, so a protected branch adds a warning.
     pub fn check_release_rules(&self, branch: &str, tag: Option<&str>) -> Result<Vec<String>> {
         let token = self.token()?;
-        let mut failures = self.branch_failures(branch, BRANCH_BLOCKERS, &token)?;
-        let advice = if failures.is_empty() {
+        let (mut failures, kinds) = self.branch_failures(branch, BRANCH_BLOCKERS, &token)?;
+        let advice = if kinds.is_empty() {
             String::new()
         } else {
-            format!(". {TAG_ONLY_ADVICE}")
+            format!(
+                ". {}. {TAG_ONLY_ADVICE}",
+                self.pull_request_advice(branch, &kinds, tag, &token)
+            )
         };
         if let Some(tag) = tag {
             failures.extend(self.tag_failures(tag, TAG_BLOCKERS, &token)?);
@@ -968,19 +981,218 @@ impl GitHubReleaseHost {
         expect_status(&response, StatusCode::OK, "GitHub branch lookup")?;
         if response_json(response, "GitHub branch lookup")?["protected"].as_bool() == Some(true) {
             report.push(format!(
-                "Warning: {branch} has branch protection, which needs admin access to read; confirm the release token may push to it. {TAG_ONLY_ADVICE}"
+                "Warning: {branch} has branch protection, which needs admin access to read; confirm the release token may push to it, since a dry run cannot and a refused push fails after publication. If it requires pull requests or status checks, {PULL_REQUEST_SETUP}. {TAG_ONLY_ADVICE}"
             ));
         }
         Ok(report)
     }
 
-    /// The rulesets of `branch` with any of the rules `blockers` that the token cannot bypass.
-    fn branch_failures(
+    /// Whether a release through a pull request gets past the rules `kinds` that refuse a push to `branch`.
+    fn pull_request_advice(
+        &self,
+        branch: &str,
+        kinds: &[String],
+        tag: Option<&str>,
+        token: &SecretToken,
+    ) -> String {
+        let refused = refused_kinds(kinds);
+        if !refused.is_empty() {
+            return format!(
+                "A release with branch-updates = \"pull-request\" does not satisfy {} either",
+                refused.join(", ")
+            );
+        }
+        let head = format!("release/{}", tag.unwrap_or("v0.0.0-preflight"));
+        // This only words the advice, so a failed lookup must not hide the refusal.
+        let (head, _) = self
+            .branch_failures(&head, NEW_BRANCH_BLOCKERS, token)
+            .unwrap_or_default();
+        if !head.is_empty() {
+            return format!(
+                "A release with branch-updates = \"pull-request\" would not help, because GitHub rules would also reject the branch of its pull request: {}",
+                head.join("; ")
+            );
+        }
+        format!("A pull request satisfies the rules of {branch}: {PULL_REQUEST_SETUP}")
+    }
+
+    /// Recommends how releases update `branches`, or the default branch when there are none, to the person who
+    /// sets them up. Has nothing on a branch when the current setting `updates` fits the rules.
+    ///
+    /// The token is that person's, so what it bypasses says nothing about the release token.
+    pub(crate) fn branch_updates_advice(
+        &self,
+        updates: BranchUpdates,
+        branches: &[String],
+    ) -> Result<Vec<String>> {
+        // A release that never changes a branch fits any rule of it.
+        if updates == BranchUpdates::None {
+            return Ok(Vec::new());
+        }
+        let token = self.token()?;
+        let default;
+        let branches = if branches.is_empty() {
+            let repository =
+                self.read_object(&self.repository_url(&[], "")?, "repository", &token)?;
+            default = [repository["default_branch"]
+                .as_str()
+                .ok_or_else(|| Error::invalid("GitHub repository has no default branch"))?
+                .to_owned()];
+            &default
+        } else {
+            branches
+        };
+        branches
+            .iter()
+            .filter_map(|branch| self.advice_for(updates, branch, &token).transpose())
+            .collect()
+    }
+
+    fn advice_for(
+        &self,
+        updates: BranchUpdates,
+        branch: &str,
+        token: &SecretToken,
+    ) -> Result<Option<String>> {
+        let kinds_of = |branch: &str, blockers: &[&str]| -> Result<Vec<String>> {
+            Ok(unique(
+                self.blocking_rules(branch, blockers, token)?
+                    .into_values()
+                    .flatten(),
+            ))
+        };
+        let url = self.repository_url(&["branches"], branch)?;
+        let protected = self.read_object(&url, "branch", token)?["protected"].as_bool();
+        let rules = kinds_of(branch, BRANCH_BLOCKERS)?;
+        let classic = if protected == Some(true) {
+            self.classic_protection(branch, token)?
+        } else {
+            Some(Vec::new())
+        };
+        let new_branch = || kinds_of("release/v0.0.0-preflight", NEW_BRANCH_BLOCKERS);
+        if updates == BranchUpdates::PullRequest {
+            let kinds = unique(rules.into_iter().chain(classic.unwrap_or_default()));
+            let mut advice = Vec::new();
+            let refused = refused_kinds(&kinds);
+            if !refused.is_empty() {
+                advice.push(format!(
+                    "{branch} requires {}, which a release pull request does not satisfy.",
+                    refused.join(", ")
+                ));
+            }
+            let new_branch = new_branch()?;
+            if !new_branch.is_empty() {
+                advice.push(format!(
+                    "The rules of release/ branches require {}. Unless the release token bypasses that, they refuse the branch of the release pull request.",
+                    new_branch.join(", ")
+                ));
+            }
+            if advice.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(format!("{} {TAG_ONLY_ADVICE}.", advice.join(" "))));
+        }
+        if classic.is_none() && rules.is_empty() {
+            return Ok(Some(format!(
+                "{branch} has branch protection, which needs admin access to read. If it requires pull requests or status checks, {PULL_REQUEST_SETUP}. {TAG_ONLY_ADVICE}."
+            )));
+        }
+        let confirmed = match (
+            rules.is_empty(),
+            classic.as_ref().is_some_and(Vec::is_empty),
+        ) {
+            (_, true) => "The first dry run confirms it.",
+            (true, false) => {
+                "A dry run cannot confirm it, because the release token cannot read classic branch protection."
+            }
+            (false, false) => {
+                "The first dry run confirms it for rulesets, but not for classic branch protection."
+            }
+        };
+        let kinds = unique(rules.into_iter().chain(classic.unwrap_or_default()));
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        let refused = refused_kinds(&kinds);
+        let new_branch = new_branch()?;
+        let advice = if !refused.is_empty() {
+            format!(
+                "neither a push nor a pull request of a release satisfies {}",
+                refused.join(", ")
+            )
+        } else if !new_branch.is_empty() {
+            format!(
+                "{PULL_REQUEST_SETUP}. The rules of release/ branches must allow the branch of the pull request too, and they require {}",
+                new_branch.join(", ")
+            )
+        } else {
+            PULL_REQUEST_SETUP.into()
+        };
+        Ok(Some(format!(
+            "{branch} requires {}. Unless the release token bypasses that, {advice}. {confirmed} {TAG_ONLY_ADVICE}.",
+            kinds.join(", ")
+        )))
+    }
+
+    /// What classic protection requires of a push to `branch`, named as the rules of rulesets where there is one,
+    /// or `None` when the token may not read it.
+    fn classic_protection(&self, branch: &str, token: &SecretToken) -> Result<Option<Vec<String>>> {
+        let operation = "GitHub branch protection lookup";
+        let mut url = self.repository_url(&["branches"], branch)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::invalid("invalid GitHub API path"))?
+            .push("protection");
+        let response = send(self.request(self.client.get(url), token)?, operation)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            // Only an administrator learns that rulesets alone protect the branch.
+            let message = response_json(response, operation)?;
+            return Ok(
+                (message["message"].as_str() == Some("Branch not protected")).then(Vec::new),
+            );
+        }
+        if response.status() != StatusCode::OK {
+            return Ok(None);
+        }
+        let protection = response_json(response, operation)?;
+        let enabled = |key: &str| protection[key]["enabled"].as_bool() == Some(true);
+        Ok(Some(
+            [
+                (
+                    "pull_request",
+                    protection["required_pull_request_reviews"].is_object(),
+                ),
+                (
+                    "required_status_checks",
+                    protection["required_status_checks"].is_object(),
+                ),
+                ("required_signatures", enabled("required_signatures")),
+                ("push restrictions", protection["restrictions"].is_object()),
+                ("a locked branch", enabled("lock_branch")),
+            ]
+            .into_iter()
+            .filter(|(_, required)| *required)
+            .map(|(kind, _)| kind.into())
+            .collect(),
+        ))
+    }
+
+    fn read_object(&self, url: &Url, subject: &str, token: &SecretToken) -> Result<Value> {
+        let operation = format!("GitHub {subject} lookup");
+        let response = send(
+            self.request(self.client.get(url.clone()), token)?,
+            &operation,
+        )?;
+        expect_status(&response, StatusCode::OK, &operation)?;
+        response_json(response, &operation)
+    }
+
+    /// The rules of `branch` among `blockers`, by the ID of their ruleset.
+    fn blocking_rules(
         &self,
         branch: &str,
         blockers: &[&str],
         token: &SecretToken,
-    ) -> Result<Vec<String>> {
+    ) -> Result<std::collections::BTreeMap<u64, Vec<String>>> {
         let mut blocked = std::collections::BTreeMap::<u64, Vec<String>>::new();
         for rule in self.read_list(&["rules", "branches"], branch, "", token)? {
             let kind = rule["type"].as_str().unwrap_or_default();
@@ -997,8 +1209,19 @@ impl GitHubReleaseHost {
                 }
             }
         }
+        Ok(blocked)
+    }
+
+    /// The rulesets of `branch` with any of the rules `blockers` that the token cannot bypass, and those rules.
+    fn branch_failures(
+        &self,
+        branch: &str,
+        blockers: &[&str],
+        token: &SecretToken,
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let mut failures = Vec::new();
-        for (id, types) in blocked {
+        let mut kinds = Vec::new();
+        for (id, types) in self.blocking_rules(branch, blockers, token)? {
             let ruleset = self.ruleset(id, token)?;
             if !bypassed(&ruleset) {
                 failures.push(format!(
@@ -1006,9 +1229,10 @@ impl GitHubReleaseHost {
                     ruleset_name(&ruleset, id),
                     types.join(", ")
                 ));
+                kinds.extend(types);
             }
         }
-        Ok(failures)
+        Ok((failures, unique(kinds)))
     }
 
     /// Reads the tag rulesets that would reject creating `tag`, for a channel build or a tag-only release,
@@ -1139,6 +1363,27 @@ impl GitHubReleaseHost {
     }
 }
 
+/// The `kinds` in order, each once.
+fn unique(kinds: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut found = Vec::new();
+    for kind in kinds {
+        if !found.contains(&kind) {
+            found.push(kind);
+        }
+    }
+    found
+}
+
+/// The `kinds` that a release does not satisfy through a pull request either.
+fn refused_kinds(kinds: &[String]) -> Vec<&str> {
+    kinds
+        .iter()
+        .map(String::as_str)
+        .filter(|kind| !PULL_REQUEST_SATISFIES.contains(kind))
+        .collect()
+}
+
+/// A bypass that only applies to pull requests does not allow a direct push.
 fn bypassed(ruleset: &Value) -> bool {
     matches!(
         ruleset["current_user_can_bypass"].as_str(),
@@ -1778,6 +2023,287 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_push_recommends_pull_requests_only_when_they_help() -> Result {
+        let server = Server::new();
+        let read = |path: &str, status: u16, body: Value| {
+            server.edit(|state| state.reads.insert(path.into(), (status, body)));
+        };
+        let rules = |branch: &str, kinds: &[(&str, u64)]| {
+            let rules: Value = kinds
+                .iter()
+                .map(|(kind, id)| json!({"type": kind, "ruleset_id": id}))
+                .collect();
+            read(
+                &format!("/repos/owner/repository/rules/branches/{branch}"),
+                200,
+                rules,
+            );
+        };
+        let ruleset = |id: u64, bypass: &str| {
+            read(
+                &format!("/repos/owner/repository/rulesets/{id}"),
+                200,
+                json!({"name": format!("R{id}"), "current_user_can_bypass": bypass}),
+            );
+        };
+        read(
+            "/repos/owner/repository/branches/main",
+            200,
+            json!({"protected": false}),
+        );
+        let check = || server.host().check_release_rules("main", None);
+        let refused = || check().unwrap_err().to_string();
+        let setting =
+            "set branch-updates = \"pull-request\" in rcr.toml, grant pull-requests: write";
+        // Every refusal of the branch offers the setting that needs no push to it.
+        let none = format!(". {TAG_ONLY_ADVICE}");
+        ruleset(2, "never");
+        // A bypass for pull requests only does not allow a direct push.
+        for bypass in ["never", "pull_requests_only"] {
+            ruleset(1, bypass);
+            for kind in ["pull_request", "required_status_checks", "merge_queue"] {
+                rules("main", &[(kind, 1)]);
+                let error = refused();
+                assert!(error.contains(setting), "{error}");
+                assert!(error.ends_with(&none), "{error}");
+            }
+        }
+        // Other rules refuse the pull request too.
+        rules("main", &[("required_signatures", 1)]);
+        assert_eq!(
+            refused(),
+            "GitHub rules would reject the release push: branch main: ruleset \"R1\" requires required_signatures. A release with branch-updates = \"pull-request\" does not satisfy required_signatures either. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
+        );
+        rules("main", &[("pull_request", 1), ("update", 2)]);
+        let error = refused();
+        assert!(
+            error.ends_with(&format!("does not satisfy update either{none}")),
+            "{error}"
+        );
+        // Nor does it help when its own branch is refused.
+        rules("main", &[("pull_request", 1)]);
+        rules("release/v0.0.0-preflight", &[("creation", 2)]);
+        let error = refused();
+        assert!(
+            error.ends_with(&format!("would also reject the branch of its pull request: branch release/v0.0.0-preflight: ruleset \"R2\" requires creation{none}")),
+            "{error}"
+        );
+        // A failed lookup of it does not hide the refusal.
+        read(
+            "/repos/owner/repository/rules/branches/release/v0.0.0-preflight",
+            500,
+            json!({}),
+        );
+        let error = refused();
+        assert!(error.contains(setting), "{error}");
+        assert!(error.contains("\"R1\" requires pull_request"), "{error}");
+        rules("release/v0.0.0-preflight", &[]);
+        // A rule that the token bypasses needs no advice.
+        ruleset(1, "always");
+        assert_eq!(check()?, ["Verified no GitHub rule blocks pushing main"]);
+        rules("main", &[("pull_request", 1), ("required_signatures", 2)]);
+        assert!(refused().contains("does not satisfy required_signatures either"));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_advice_reads_rules_and_classic_protection_without_a_bypass() -> Result {
+        let server = Server::new();
+        let read = |path: &str, status: u16, body: Value| {
+            let path = format!("/repos/owner/repository{path}");
+            server.edit(|state| state.reads.insert(path, (status, body)));
+        };
+        let advice = || -> Result<Option<String>> {
+            Ok(server
+                .host()
+                .branch_updates_advice(BranchUpdates::Push, &[])?
+                .pop())
+        };
+        read("", 200, json!({"default_branch": "main"}));
+        read("/branches/main", 200, json!({"protected": false}));
+        read("/rules/branches/main", 200, json!([]));
+        assert_eq!(advice()?, None);
+
+        // Whether this person bypasses the ruleset does not matter, so it is not even read.
+        read(
+            "/rules/branches/main",
+            200,
+            json!([{"type": "pull_request", "ruleset_id": 1}]),
+        );
+        assert_eq!(
+            advice()?.unwrap(),
+            format!(
+                "main requires pull_request. Unless the release token bypasses that, {PULL_REQUEST_SETUP}. The first dry run confirms it. {TAG_ONLY_ADVICE}."
+            )
+        );
+        read(
+            "/rules/branches/release/v0.0.0-preflight",
+            200,
+            json!([{"type": "creation", "ruleset_id": 1}]),
+        );
+        let found = advice()?.unwrap();
+        assert!(
+            found.contains("The rules of release/ branches must allow the branch of the pull request too, and they require creation."),
+            "{found}"
+        );
+        read(
+            "/rules/branches/main",
+            200,
+            json!([{"type": "update", "ruleset_id": 1}]),
+        );
+        let found = advice()?.unwrap();
+        assert!(
+            found.contains("neither a push nor a pull request of a release satisfies update."),
+            "{found}"
+        );
+        assert!(!found.contains("pull-request"), "{found}");
+        assert!(found.ends_with(&format!("{TAG_ONLY_ADVICE}.")), "{found}");
+
+        // Classic protection, as an administrator and as someone else.
+        read("/rules/branches/main", 200, json!([]));
+        read("/rules/branches/release/v0.0.0-preflight", 200, json!([]));
+        read("/branches/main", 200, json!({"protected": true}));
+        let protection = "/branches/main/protection";
+        read(
+            protection,
+            200,
+            json!({
+                "required_pull_request_reviews": {"required_approving_review_count": 1},
+                "required_signatures": {"enabled": false},
+                "lock_branch": {"enabled": false},
+            }),
+        );
+        assert_eq!(
+            advice()?.unwrap(),
+            format!(
+                "main requires pull_request. Unless the release token bypasses that, {PULL_REQUEST_SETUP}. A dry run cannot confirm it, because the release token cannot read classic branch protection. {TAG_ONLY_ADVICE}."
+            )
+        );
+        read(
+            protection,
+            200,
+            json!({"restrictions": {"users": []}, "lock_branch": {"enabled": true}}),
+        );
+        let found = advice()?.unwrap();
+        assert!(
+            found.contains("satisfies push restrictions, a locked branch."),
+            "{found}"
+        );
+        read(
+            protection,
+            200,
+            json!({"enforce_admins": {"enabled": true}}),
+        );
+        assert_eq!(advice()?, None);
+        read(protection, 404, json!({"message": "Branch not protected"}));
+        assert_eq!(advice()?, None);
+        for (status, message) in [(404, "Not Found"), (403, "Forbidden")] {
+            read(protection, status, json!({"message": message}));
+            let found = advice()?.unwrap();
+            assert!(
+                found.starts_with("main has branch protection, which needs admin access to read. If it requires pull requests"),
+                "{found}"
+            );
+        }
+
+        // A rule that is known does not hide that the protection is not.
+        read(
+            "/rules/branches/main",
+            200,
+            json!([{"type": "pull_request", "ruleset_id": 1}]),
+        );
+        let found = advice()?.unwrap();
+        assert!(found.starts_with("main requires pull_request."), "{found}");
+        assert!(
+            found.contains(
+                "The first dry run confirms it for rulesets, but not for classic branch protection."
+            ),
+            "{found}"
+        );
+
+        // The listed release branches replace the default one.
+        read("/branches/1.x", 200, json!({"protected": false}));
+        let listed = ["1.x".to_owned()];
+        assert!(
+            server
+                .host()
+                .branch_updates_advice(BranchUpdates::Push, &listed)?
+                .is_empty()
+        );
+        let both = ["1.x".to_owned(), "main".to_owned(), "main".to_owned()];
+        assert_eq!(
+            server
+                .host()
+                .branch_updates_advice(BranchUpdates::Push, &both)?
+                .len(),
+            2
+        );
+        read("/rules/branches/1.x", 403, json!({"message": "Forbidden"}));
+        assert!(
+            server
+                .host()
+                .branch_updates_advice(BranchUpdates::Push, &listed)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_advice_depends_on_the_current_setting() -> Result {
+        let server = Server::new();
+        let read = |path: &str, body: Value| {
+            let path = format!("/repos/owner/repository{path}");
+            server.edit(|state| state.reads.insert(path, (200, body)));
+        };
+        let main = ["main".to_owned()];
+        // Nothing can be read, and `none` does not ask.
+        assert!(
+            server
+                .host()
+                .branch_updates_advice(BranchUpdates::None, &main)?
+                .is_empty()
+        );
+        let advice = || -> Result<Vec<String>> {
+            server
+                .host()
+                .branch_updates_advice(BranchUpdates::PullRequest, &main)
+        };
+        assert!(advice().is_err());
+        read("/branches/main", json!({"protected": false}));
+        read("/rules/branches/release/v0.0.0-preflight", json!([]));
+        read(
+            "/rules/branches/main",
+            json!([
+                {"type": "pull_request", "ruleset_id": 1},
+                {"type": "required_status_checks", "ruleset_id": 1},
+            ]),
+        );
+        assert!(advice()?.is_empty());
+        read(
+            "/rules/branches/main",
+            json!([{"type": "pull_request", "ruleset_id": 1}, {"type": "update", "ruleset_id": 1}]),
+        );
+        assert_eq!(
+            advice()?,
+            [format!(
+                "main requires update, which a release pull request does not satisfy. {TAG_ONLY_ADVICE}."
+            )]
+        );
+        read("/rules/branches/main", json!([]));
+        read(
+            "/rules/branches/release/v0.0.0-preflight",
+            json!([{"type": "creation", "ruleset_id": 1}]),
+        );
+        assert_eq!(
+            advice()?,
+            [format!(
+                "The rules of release/ branches require creation. Unless the release token bypasses that, they refuse the branch of the release pull request. {TAG_ONLY_ADVICE}."
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pull_request_checks_read_the_rules_and_permissions_that_apply() -> Result {
         let server = Server::new();
         let read = |path: &str, status: u16, body: Value| {
@@ -1941,7 +2467,7 @@ mod tests {
             .to_string();
         assert_eq!(
             error,
-            "GitHub rules would reject the release push: branch release/1.x: ruleset \"Protect\" requires pull_request, required_status_checks; tag v1.2.3: ruleset \"Tags\" requires creation. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
+            "GitHub rules would reject the release push: branch release/1.x: ruleset \"Protect\" requires pull_request, required_status_checks; tag v1.2.3: ruleset \"Tags\" requires creation. A pull request satisfies the rules of release/1.x: set branch-updates = \"pull-request\" in rcr.toml, grant pull-requests: write to the release job, and allow GitHub Actions to create pull requests in the Actions settings of the repository. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
         );
         let queries = server.edit(|state| state.read_queries.clone());
         assert!(
@@ -1963,7 +2489,7 @@ mod tests {
                 .check_release_rules("release/1.x", Some("v0.9.0"))?,
             [
                 "Verified no GitHub rule blocks pushing release/1.x and tag v0.9.0",
-                "Warning: release/1.x has branch protection, which needs admin access to read; confirm the release token may push to it. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
+                "Warning: release/1.x has branch protection, which needs admin access to read; confirm the release token may push to it, since a dry run cannot and a refused push fails after publication. If it requires pull requests or status checks, set branch-updates = \"pull-request\" in rcr.toml, grant pull-requests: write to the release job, and allow GitHub Actions to create pull requests in the Actions settings of the repository. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
             ]
         );
         read(branch_rules, 404, json!({"message": "Not Found"}));
