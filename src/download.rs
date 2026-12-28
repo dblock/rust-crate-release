@@ -1,5 +1,6 @@
 //! Files that binary packaging consumes: artifacts from this run, this repository's release assets, and SHA-256-pinned HTTPS files.
 
+use crate::globs::Entry;
 use crate::package::checksum;
 use crate::{Error, Result};
 use reqwest::blocking::Client;
@@ -85,15 +86,22 @@ pub trait Fetch: Send + Sync + fmt::Debug {
     fn url(&self, url: &Url) -> Result<Vec<u8>>;
 }
 
-fn pattern(value: &str, field: &str) -> Result<globset::GlobMatcher> {
+fn pattern(value: &str, field: &str) -> Result<Entry> {
     if value.is_empty() {
         return Err(Error::invalid(format!(
             "download {field} must not be empty"
         )));
     }
-    globset::Glob::new(value)
-        .map(|glob| glob.compile_matcher())
-        .map_err(|error| Error::invalid(format!("download {field} is not a valid glob: {error}")))
+    Entry::new(value)
+        .map_err(|error| error.context(format!("download {field} is not a valid glob")))
+}
+
+/// Keeps only the file that equals the entry, such as `[id].zip`, when there is one.
+fn exact(entry: &Entry, mut files: Vec<Fetched>) -> Vec<Fetched> {
+    if files.iter().any(|file| entry.is(&file.name)) {
+        files.retain(|file| entry.is(&file.name));
+    }
+    files
 }
 
 fn filename(value: &str) -> bool {
@@ -344,8 +352,10 @@ pub fn run(root: &Path, downloads: &[Download], fetch: &dyn Fetch) -> Result {
         match &download.source {
             Source::Artifact { pattern: glob } => {
                 let matcher = pattern(glob, "artifact")?;
-                let artifacts =
-                    fetch.artifacts(&|name| !reserved_artifact(name) && matcher.is_match(name))?;
+                let artifacts = exact(
+                    &matcher,
+                    fetch.artifacts(&|name| !reserved_artifact(name) && matcher.matches(name))?,
+                );
                 if artifacts.is_empty() {
                     return Err(Error::invalid(format!(
                         "no artifact of this run matches {glob}"
@@ -362,7 +372,10 @@ pub fn run(root: &Path, downloads: &[Download], fetch: &dyn Fetch) -> Result {
             }
             Source::Release { tag, pattern: glob } => {
                 let matcher = pattern(glob, "asset")?;
-                let assets = fetch.release_assets(tag, &|name| matcher.is_match(name))?;
+                let assets = exact(
+                    &matcher,
+                    fetch.release_assets(tag, &|name| matcher.matches(name))?,
+                );
                 if assets.is_empty() {
                     return Err(Error::invalid(format!(
                         "no asset of release {tag} matches {glob}"

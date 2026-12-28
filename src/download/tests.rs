@@ -88,6 +88,15 @@ fn entries_name_exactly_one_source_and_a_repository_directory() {
         ),
         ("artifact = \"\"\ninto = \"t\"", "must not be empty"),
         ("artifact = \"[\"\ninto = \"t\"", "not a valid glob"),
+        ("artifact = \"a**\"\ninto = \"t\"", "not a valid glob"),
+        (
+            "release = \"v1\"\nasset = 'a\\*'\ninto = \"t\"",
+            "not a valid glob: it has a backslash",
+        ),
+        (
+            "release = \"v1\"\nasset = \"../a\"\ninto = \"t\"",
+            "not a valid glob",
+        ),
         ("release = \"v1\"\ninto = \"t\"", "requires asset"),
         (
             "release = \"\"\nasset = \"a\"\ninto = \"t\"",
@@ -418,7 +427,7 @@ fn release_assets_and_pinned_urls_are_written_by_name() {
         .contains("no asset of release v1 matches none")
     );
     let unsafe_name = Fake {
-        assets: vec![("../x".into(), b"x".to_vec())],
+        assets: vec![("a:x".into(), b"x".to_vec())],
         ..Fake::default()
     };
     assert!(
@@ -863,4 +872,33 @@ fn unconfigured_sources_fail_when_an_entry_needs_them() {
             .contains("GitHub repository")
     );
     assert_eq!(format!("{fetch:?}"), "GitHubFetch");
+}
+
+#[test]
+fn an_entry_that_equals_a_name_downloads_only_that_file() {
+    let root = repository();
+    let fake = Fake {
+        artifacts: vec![
+            ("[ab]".into(), zip(&[("named", b"named")])),
+            ("a".into(), zip(&[("matched", b"matched")])),
+        ],
+        assets: vec![
+            ("[ab].txt".into(), b"named".to_vec()),
+            ("a.txt".into(), b"matched".to_vec()),
+        ],
+        ..Fake::default()
+    };
+    run(
+        root.path(),
+        &[
+            download("artifact = \"[ab]\"\ninto = \"target/artifact\""),
+            download("release = \"v1\"\nasset = \"[ab].txt\"\ninto = \"target/release\""),
+        ],
+        &fake,
+    )
+    .unwrap();
+    assert!(root.path().join("target/artifact/named").exists());
+    assert!(!root.path().join("target/artifact/matched").exists());
+    assert!(root.path().join("target/release/[ab].txt").exists());
+    assert!(!root.path().join("target/release/a.txt").exists());
 }

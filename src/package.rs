@@ -1,5 +1,6 @@
 //! Cargo projects and immutable, inspected Cargo archives.
 
+use crate::globs::Entry;
 use crate::{Error, Result};
 use flate2::bufread::GzDecoder;
 use semver::Version;
@@ -235,7 +236,7 @@ pub struct CargoPackage {
     root: PathBuf,
     manifest: PathBuf,
     registry: bool,
-    generated: Vec<String>,
+    generated: Vec<Entry>,
     sbom: Option<SbomSource>,
 }
 
@@ -286,10 +287,11 @@ impl CargoPackage {
 
     /// Allows archive files that a build generates or downloads instead of taking them from Git.
     ///
-    /// Patterns are globs relative to the package root, where `*` stops at `/` and `**` crosses it.
+    /// Patterns are names or globs relative to the package root, where `*` stops at `/` and `**` crosses it.
     pub fn generated_files(mut self, patterns: Vec<String>) -> Result<Self> {
-        generated_matcher(&patterns)?;
-        self.generated = patterns;
+        self.generated = Entry::all(&patterns).map_err(|error| {
+            error.context("generated-files entries must be relative glob patterns")
+        })?;
         Ok(self)
     }
 
@@ -419,27 +421,6 @@ impl CargoPackage {
         }
         Ok((all, package))
     }
-}
-
-fn generated_matcher(patterns: &[String]) -> Result<globset::GlobSet> {
-    let mut set = globset::GlobSetBuilder::new();
-    for pattern in patterns {
-        if pattern.is_empty() || pattern.starts_with('/') || pattern.contains('\\') {
-            return Err(Error::invalid(
-                "generated-files entries must be relative glob patterns",
-            ));
-        }
-        set.add(
-            globset::GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .map_err(|_| {
-                    Error::invalid(format!("invalid generated-files pattern {pattern:?}"))
-                })?,
-        );
-    }
-    set.build()
-        .map_err(|_| Error::invalid("invalid generated-files patterns"))
 }
 
 /// Relative `/`-separated paths of every regular file under `root`.
@@ -573,7 +554,6 @@ impl SourceTree {
 
 impl CargoPackage {
     fn audit(&self, artifact: &Artifact, commit: &str) -> Result {
-        let generated = generated_matcher(&self.generated)?;
         let bytes = artifact.validated_bytes()?;
         let extracted = extract(&bytes)?;
         let mut files = Vec::new();
@@ -599,28 +579,30 @@ impl CargoPackage {
                 outside.insert(name.to_owned(), path);
             }
         }
-        let mut matched = vec![false; self.generated.len()];
+        let names: Vec<_> = files.iter().map(String::as_str).collect();
+        let selections: Vec<_> = self
+            .generated
+            .iter()
+            .map(|entry| entry.select(&names))
+            .collect();
+        let allowed: BTreeSet<_> = selections.iter().flatten().copied().collect();
         let mut problems = Vec::new();
-        for file in files {
-            let allowances = generated.matches(&file);
-            for index in &allowances {
-                matched[*index] = true;
-            }
+        for file in &files {
             if CARGO_WRITTEN.contains(&file.as_str()) {
                 continue;
             }
-            let source = match (file.as_str(), outside.get(&file)) {
+            let source = match (file.as_str(), outside.get(file)) {
                 ("Cargo.toml.orig", _) => format!("{prefix}Cargo.toml"),
                 (_, Some(path)) => path.clone(),
                 _ => format!("{prefix}{file}"),
             };
             // An allowance covers only files that Git lacks; tracked files are always compared.
             match tree.bytes(&source, 0)? {
-                Ok(expected) if fs::read(extracted.root.join(&file))? != expected => {
+                Ok(expected) if fs::read(extracted.root.join(file))? != expected => {
                     problems.push(format!("{file} differs from Git"));
                 }
                 Ok(_) => {}
-                Err(_) if !allowances.is_empty() => {}
+                Err(_) if allowed.contains(file.as_str()) => {}
                 Err(reason) => problems.push(format!("{file} {reason}")),
             }
         }
@@ -630,10 +612,10 @@ impl CargoPackage {
                 problems.join(", ")
             )));
         }
-        if let Some(index) = matched.iter().position(|matched| !matched) {
+        if let Some(index) = selections.iter().position(Vec::is_empty) {
             return Err(Error::invalid(format!(
                 "generated-files pattern {:?} matches no file in the archive",
-                self.generated[index]
+                self.generated[index].text()
             )));
         }
         Ok(())
@@ -1553,7 +1535,29 @@ pub(crate) mod tests {
                 .to_string(),
             "generated-files pattern \"data/**\" matches no file in the archive"
         );
-        for invalid in ["", "/src/lib.rs", "src\\lib.rs", "src/[.rs"] {
+        // The archive has a file with exactly that name, so the entry does not cover the other one.
+        fs::write(root.join("src/[ab].rs"), "")?;
+        let bracketed = package.build(&project.temporary_directory().join("bracketed"), 0)?;
+        let named = CargoPackage::new(root)?
+            .generated_files(vec!["src/generated.rs".into(), "src/[ab].rs".into()])?;
+        named.audit_contents(&bracketed, &commit)?;
+        fs::write(root.join("src/a.rs"), "")?;
+        let both = package.build(&project.temporary_directory().join("both"), 0)?;
+        let error = named
+            .audit_contents(&both, &commit)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("src/a.rs is not in Git"), "{error}");
+        assert!(!error.contains("src/[ab].rs"), "{error}");
+
+        for invalid in [
+            "",
+            "/src/lib.rs",
+            "src\\lib.rs",
+            "src/[.rs",
+            "src/**.rs",
+            "../src/*.rs",
+        ] {
             assert!(
                 CargoPackage::new(root)?
                     .generated_files(vec![invalid.into()])

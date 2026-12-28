@@ -11,6 +11,7 @@ pub mod engine;
 mod error;
 pub mod execution;
 pub mod git;
+mod globs;
 pub mod hooks;
 pub mod hosting;
 mod http;

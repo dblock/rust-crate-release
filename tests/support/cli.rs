@@ -124,6 +124,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("GitHub-Only Container Images", check_container_images),
         ("Generated Container SBOM", check_generated_container_sbom),
         ("Missing Container Login", check_missing_container_login),
+        ("Missing Container Image", check_missing_container_image),
         ("Prerelease Channel Build", check_channel),
     ];
     #[cfg(unix)]
@@ -764,6 +765,42 @@ fn check_missing_container_login(binary: &Path) -> Result {
     Ok(())
 }
 
+/// A pattern without a file would publish an index that lacks a platform, under a permanent tag.
+fn check_missing_container_image(binary: &Path) -> Result {
+    let (fixture, _) = container_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(
+        root.join("rcr.toml"),
+        config.replace(
+            "\"widget-linux-*.tar\"",
+            "\"widget-linux-amd64.tar\", \"widget-linux-riscv64.tar\"",
+        ),
+    )?;
+    commit(root)?;
+    let registry = registry::Registry::new()?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let output = binary_command(binary, &fixture)
+        .arg("--test-container-registry")
+        .arg(&registry.endpoint)
+        .env("FIXTURE_USER", "user")
+        .env("FIXTURE_TOKEN", "token")
+        .env("GITHUB_OUTPUT", &outputs)
+        .args(["actions", "prepare"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(
+            "container registry.example/fixture/widget image pattern widget-linux-riscv64.tar matches no release asset"
+        ),
+        "{error}"
+    );
+    assert_eq!(git_text(root, &["tag", "--list"])?, "");
+    Ok(())
+}
+
 /// Attests container images by the digest that the registry then holds, and verifies them by it.
 fn check_container_images(binary: &Path) -> Result {
     let (fixture, digest) = container_project()?;
@@ -897,6 +934,29 @@ fn check_container_images(binary: &Path) -> Result {
             ),
             "{error}"
         );
+        // A pattern that is newer than the release is ignored, unless no other one matches.
+        let config = fs::read_to_string(fixture.root().join("rcr.toml"))?;
+        let images = |patterns: &str| {
+            fs::write(
+                fixture.root().join("rcr.toml"),
+                config.replace("\"widget-linux-*.tar\"", patterns),
+            )
+        };
+        images("\"widget-linux-*.tar\", \"widget-windows-*.tar\"")?;
+        success(verify("", "")?)?;
+        images("\"widget-windows-*.tar\"")?;
+        let error = failure(verify("", "")?);
+        assert!(
+            error.contains("image pattern widget-windows-*.tar matches no release asset"),
+            "{error}"
+        );
+        images("\"widget-linux-amd64.tar\", \"widget-windows-*.tar\"")?;
+        let error = failure(verify("", "")?);
+        assert!(
+            error.contains("registry.example/fixture/widget:0.1.0 holds sha256:"),
+            "{error}"
+        );
+        fs::write(fixture.root().join("rcr.toml"), &config)?;
         registry.replace("fixture/widget/0.1.0", b"{}");
         let error = failure(verify("", "")?);
         assert!(
