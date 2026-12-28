@@ -58,6 +58,8 @@ rcr bootstrap [--name NAME] [--license SPDX] [--repo OWNER/REPO] [--file release
 
 The placeholder takes `repository` from the manifest, if set. `reserve` runs `cargo publish` and `cargo yank` in your terminal, so without `--token-file` your `cargo login` or `CARGO_REGISTRY_TOKEN` also works. `CRATES_IO_TOKEN` overrides `CARGO_REGISTRY_TOKEN`. `trust` and `bootstrap` call the crates.io API themselves, so they need a token that rcr can read. A new crate needs no lockfile, `rcr.toml` or commit for these commands.
 
+`trust` and `bootstrap` also read the rules of your release branch on GitHub, with `GH_TOKEN`, `GITHUB_TOKEN` or your `gh` login. If [`branch-updates`](#configuration) does not fit them, they print whether `pull-request` helps, and offer `none`. With a token of an administrator, they also read classic branch protection. This is only advice: it never changes the setting or fails the command, and a dry run skips it. The command runs as you and not as the workflow, so it cannot tell whether the release token bypasses a rule. The first [dry run](actions.md#dry-run-a-release) of the workflow confirms it for rulesets, but not for classic branch protection.
+
 The Rust API is the `setup` module: `Placeholder`, `Reserver` and `TrustedPublishers`.
 
 ## Local Publication
@@ -173,6 +175,8 @@ From 0.9.0, a release can bring its commits to the branch with a pull request. U
 ```toml
 branch-updates = "pull-request"
 ```
+
+[Preflight](actions.md#release-prerequisites) and the [setup commands](#new-crate-setup) say when your rules need this, but rcr never changes the setting by itself. It does not help with rules that refuse the pull request too, such as signed commits. A [tag-only release](#tag-only-releases) does.
 
 rcr makes the release commit and the tag as usual, but pushes only the tag, and publishes from the tagged commit. After verification, it opens one pull request, `Release X.Y.Z`, with the release commit and the next development version. Review and merge it like any other, with a merge commit, a squash or a rebase. [Actions needs permission to open it](actions.md#release-through-a-pull-request).
 

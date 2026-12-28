@@ -597,7 +597,7 @@ fn check_tag_only(binary: &Path) -> Result {
     // The error for a protected branch names the setting that needs no push to it.
     refused(
         preflight("")?,
-        "requires pull_request. A release with branch-updates = \"none\" pushes only its tag",
+        "to create pull requests in the Actions settings of the repository. A release with branch-updates = \"none\" pushes only its tag",
     )?;
 
     fs::write(
@@ -2720,7 +2720,7 @@ fn check_github_actions(binary: &Path) -> Result {
             "Skipped crates.io trusted publishing: GitHub-only publication",
             "Verified push access to master",
             "Verified no GitHub rule blocks pushing master and tag v0.1.0",
-            "Warning: master has branch protection, which needs admin access to read; confirm the release token may push to it. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
+            "Warning: master has branch protection, which needs admin access to read; confirm the release token may push to it, since a dry run cannot and a refused push fails after publication. If it requires pull requests or status checks, set branch-updates = \"pull-request\" in rcr.toml, grant pull-requests: write to the release job, and allow GitHub Actions to create pull requests in the Actions settings of the repository. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch",
         ])
     );
     let invalid = invoke()
@@ -3615,6 +3615,10 @@ fn check_action(binary: &Path) -> Result {
     let stderr = String::from_utf8_lossy(&blocked.stderr);
     assert!(
         stderr.contains("branch main: ruleset \"Main\" requires pull_request"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("A pull request satisfies the rules of main: set branch-updates = \"pull-request\" in rcr.toml"),
         "{stderr}"
     );
     assert!(
@@ -4942,6 +4946,8 @@ fn check_setup(binary: &Path) -> Result {
     assert_eq!(trusted["created"], false);
     assert_eq!(trusted["publishers"].as_array().unwrap().len(), 1);
 
+    check_branch_updates_advice(binary, root, &server.endpoint, &token)?;
+
     let sticky = success(run(&["reserve", "--name", "sticky", "--license", "MIT"])?)?;
     assert_eq!(sticky["yanked"], false);
     let message = failure(&[
@@ -5015,6 +5021,79 @@ fn check_setup(binary: &Path) -> Result {
     let message = failure(&["reserve", "--root", at, "--dry-run"])?;
     assert!(message.contains("exclude crates.io"), "{message}");
     fixture_is_unchanged(root)
+}
+
+/// Setting up trusted publishing recommends a pull request when the rules ask for one, and never fails on them.
+fn check_branch_updates_advice(binary: &Path, root: &Path, crates: &str, token: &Path) -> Result {
+    let api = artifacts::Server::new(Vec::new())?;
+    let config = token.with_file_name("branch-updates.toml");
+    let run = |args: &[&str], setting: &str| -> Result<String> {
+        fs::write(&config, format!("branch-updates = \"{setting}\"\n"))?;
+        let output = process(binary, root)
+            .arg("--config")
+            .arg(&config)
+            .args(["--test-crates-api", crates])
+            .args(["--test-github-api", &api.endpoint])
+            .args(args)
+            .arg("--token-file")
+            .arg(token)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        success(output)?;
+        Ok(stderr)
+    };
+    let add = [
+        "trust",
+        "add",
+        "--name",
+        "advised",
+        "--repo",
+        "dblock/advised",
+    ];
+    let unread =
+        "rcr: could not read whether the rules of dblock/advised let a release update its branch";
+    let stderr = run(&add, "push")?;
+    assert!(stderr.contains(unread), "{stderr}");
+    api.metadata.lock().unwrap()["reads"] = serde_json::json!({
+        "/repos/dblock/advised": {"default_branch": "main"},
+        "/repos/dblock/advised/branches/main": {"protected": false},
+        "/repos/dblock/advised/rules/branches/main": [{"type": "pull_request", "ruleset_id": 7}],
+    });
+    let advice = "rcr: main requires pull_request. Unless the release token bypasses that, set branch-updates = \"pull-request\" in rcr.toml";
+    let bootstrap = [
+        "bootstrap",
+        "--name",
+        "advised-too",
+        "--license",
+        "MIT",
+        "--repo",
+        "dblock/advised",
+    ];
+    for command in [&add[..], &bootstrap] {
+        let stderr = run(command, "push")?;
+        assert!(stderr.contains(advice), "{stderr}");
+        assert!(
+            stderr.contains(
+                "The first dry run confirms it. A release with branch-updates = \"none\" pushes only its tag"
+            ),
+            "{stderr}"
+        );
+    }
+    // A pull request satisfies this rule.
+    let stderr = run(&add, "pull-request")?;
+    assert!(!stderr.contains("rcr: "), "{stderr}");
+    // Nothing to say, so nothing to ask GitHub.
+    let asked = api.requests.lock().unwrap().len();
+    let dry_run = [&add[..], &["--dry-run"]].concat();
+    let list = ["trust", "list", "--name", "advised"];
+    for (command, setting) in [(&add[..], "none"), (&dry_run, "push"), (&list, "push")] {
+        let stderr = run(command, setting)?;
+        assert!(!stderr.contains("branch-updates"), "{stderr}");
+    }
+    let requests = api.requests.lock().unwrap();
+    assert_eq!(requests.len(), asked, "{requests:?}");
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    Ok(())
 }
 
 fn fixture_is_unchanged(root: &Path) -> Result {

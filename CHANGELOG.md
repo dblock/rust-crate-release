@@ -9,6 +9,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [#110](https://github.com/dblock/rust-crate-release/pull/110): Release without pushing to the branch with `branch-updates = "none"`, which pushes only the tag of a version that you give - [@dblock](https://github.com/dblock).
 - [#111](https://github.com/dblock/rust-crate-release/pull/111): With `branch-updates = "none"`, take the version of a channel build from the last stable release when the manifest has no higher one, so the manifest can hold a placeholder such as `0.0.0`, or no version in a GitHub-only release - [@dblock](https://github.com/dblock).
 - [#103](https://github.com/dblock/rust-crate-release/pull/103): Release through a pull request with `branch-updates = "pull-request"`, for a branch that does not allow direct pushes. The release pushes only its tag, and opens a pull request with the release commit and the next development version - [@dblock](https://github.com/dblock).
+- [#104](https://github.com/dblock/rust-crate-release/pull/104): Recommend `branch-updates = "pull-request"` or `"none"` when the rules of the release branch refuse a direct push. Preflight does so in its error, and `rcr trust` and `rcr bootstrap` do so at setup - [@dblock](https://github.com/dblock).
 
 ### Changed
 
