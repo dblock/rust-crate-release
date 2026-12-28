@@ -2669,7 +2669,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         )
     };
     let mut history = GitHistory::new((*repository).clone());
-    if channel.is_none() && config.branch_updates == BranchUpdates::None {
+    if channel.is_none() && config.branch_updates != BranchUpdates::Push {
         history = history.tag_only();
     }
     if matches!(config.workflow, Mode::Semantic) {
@@ -2698,6 +2698,26 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             workflow.release_notes(Arc::new(GitHubReleaseNotes::new(Arc::new(history), github)));
     } else if channel.is_some() {
         workflow = workflow.release_notes(Arc::new(CommitNotes::new(Arc::new(history))));
+    }
+    if config.branch_updates == BranchUpdates::PullRequest {
+        let name = config.github_repository_of(&root, &values)?.ok_or_else(|| {
+            Error::invalid(
+                "branch-updates = \"pull-request\" requires github-repository or a GitHub remote",
+            )
+        })?;
+        let provider = match &cli.test_github_api {
+            Some(endpoint) => GitHubReleaseHost::for_test_server(name, endpoint)?,
+            None if cli.test_host.is_some() || cli.test_registry.is_some() => {
+                return Err(Error::invalid(
+                    "simulated publication requires a loopback GitHub API for pull requests",
+                ));
+            }
+            None => GitHubReleaseHost::new(name)?,
+        };
+        workflow = workflow.pull_requests(crate::pull_request::ReleasePullRequests {
+            provider: Arc::new(provider),
+            base: branch.clone(),
+        });
     }
     workflow.components.changelog = config.changelog_provider()?;
     let next = config.next()?;
@@ -2853,6 +2873,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
         ($output:expr) => {{
             let output = $output?;
             let archive = output.artifact();
+            let pull_request = output.pull_request().map(|found| found.url.clone());
             let crates = match archive {
                 Some(_) => workflow
                     .components
@@ -2863,7 +2884,7 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     .collect(),
                 None => Vec::new(),
             };
-            Ok::<Value, Error>(json!({
+            let mut result = json!({
                 "crates":crates,
                 "operation":operation,"name":output.release().name(),"version":output.release().version(),
                 "commit":output.commit(),"archive":archive.map(Artifact::path),"checksum":archive.map(Artifact::checksum),
@@ -2872,7 +2893,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                 "captured":output.captured(),"next_version":output.next_version(),
                 "development_commit":output.development_commit(),"verification":output.verification(),
                 "floating_tags":output.floating_tags(),
-            }))
+            });
+            if workflow.components.pull_requests.is_some() {
+                result["pull_request"] = json!(pull_request);
+            }
+            Ok::<Value, Error>(result)
         }}
     }
     if operation == "prepare" {
@@ -3791,7 +3816,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_updates_none_disables_the_next_version() -> Result {
+    fn branch_updates_select_a_mode_and_none_disables_the_next_version() -> Result {
         let project = GitProject::cargo_library()?;
         let load = |source: &str| -> Result<Configuration> {
             fs::write(project.root().join("rcr.toml"), source)?;
@@ -3815,7 +3840,12 @@ mod tests {
             .to_string();
             assert!(error.contains("next-version must be disabled"), "{error}");
         }
-        assert!(load("branch-updates = \"pull-request\"\n").is_err());
+        let config = load("branch-updates = \"pull-request\"\n")?;
+        assert_eq!(config.branch_updates, BranchUpdates::PullRequest);
+        assert_eq!(config.next()?, NextVersion::Patch);
+        for source in ["branch-updates = \"pr\"\n", "branch-updates = true\n"] {
+            assert!(load(source).is_err(), "{source}");
+        }
         Ok(())
     }
 

@@ -39,6 +39,7 @@ GitHub [generates the notes](https://docs.github.com/en/repositories/releasing-p
 - An API error or empty notes stops the release.
 - The notes are saved in an annotated release tag, so retries reuse them. That needs a Git `user.name` and `user.email`, and Git signs the tag if `tag.gpgSign` is set.
 - A lightweight tag from an earlier rcr version has no notes, so they are generated again. An annotated tag with another message fails, and so do `--inputs` with other notes than the tag.
+- [Release pull requests](cli.md#releases-through-pull-requests) are left out, and do not count when the notes are empty otherwise.
 - It does not accept `placeholder` or `sections`, or work with semantic releases.
 
 ## Handwritten Changelogs

@@ -8,6 +8,7 @@ use crate::git::{BranchUpdates, FloatingTag, ReleaseRepository, RepositoryState}
 use crate::hooks::LifecycleHooks;
 use crate::hosting::{ReleaseHost, ReleaseNotes};
 use crate::package::{Artifact, PackageProject};
+use crate::pull_request::{Proposal, PullRequest, ReleasePullRequests, release_branch};
 use crate::registry::PackagePublisher;
 use crate::semantic::{SemanticDecision, SemanticHistory, SemanticRelease};
 use crate::store::{Phase, ReleaseReceipt, ReleaseStore, Verification};
@@ -408,6 +409,8 @@ pub struct Captured {
     /// The release commit of a rerun from its source commit, which the checkout moves to after analysis.
     released: Option<String>,
     archive: Option<PathBuf>,
+    /// The commit that the run started at, which a release through a pull request returns to.
+    start: String,
 }
 
 impl Captured {
@@ -430,6 +433,7 @@ struct RunData {
     verification: Verification,
     development: bool,
     floating_tags: Vec<String>,
+    pull_request: Option<PullRequest>,
 }
 
 macro_rules! states {
@@ -446,6 +450,8 @@ macro_rules! states {
             pub fn development_commit(&self) -> Option<&str> { self.0.development_commit.as_deref() }
             /// The floating tags that this run left at the release commit.
             pub fn floating_tags(&self) -> &[String] { &self.0.floating_tags }
+            /// The pull request that brings this release to its branch, if one is open or was before.
+            pub fn pull_request(&self) -> Option<&PullRequest> { self.0.pull_request.as_ref() }
             pub fn next_version(&self) -> Option<&Version> { self.0.next.as_ref() }
             /// Whether the checkout already holds the next development version of this existing release.
             pub fn development(&self) -> bool { self.0.development }
@@ -493,12 +499,27 @@ pub struct ReleaseComponents {
     pub floating_tags: Vec<FloatingTag>,
     /// Whether a release pushes its commit to the branch, or only its tag. A channel build always pushes only its tag.
     pub branch_updates: BranchUpdates,
+    /// The pull requests of `BranchUpdates::PullRequest`; see `ReleaseWorkflow::pull_requests`.
+    pub pull_requests: Option<ReleasePullRequests>,
 }
 
 impl ReleaseComponents {
-    /// Whether this release, which is not a channel build, pushes only its tag.
+    /// Whether this release, which is not a channel build, pushes only its tag, so that only its source commit
+    /// has to be on the branch.
     fn tag_only(&self) -> bool {
+        self.channel.is_none() && self.branch_updates != BranchUpdates::Push
+    }
+
+    /// Whether the branch never gets this release.
+    fn leaves_branch(&self) -> bool {
         self.channel.is_none() && self.branch_updates == BranchUpdates::None
+    }
+
+    /// The pull requests that bring this release to its branch. A channel build never reaches a branch.
+    fn branch_pull_requests(&self) -> Option<&ReleasePullRequests> {
+        self.pull_requests
+            .as_ref()
+            .filter(|_| self.channel.is_none() && self.branch_updates == BranchUpdates::PullRequest)
     }
 }
 
@@ -576,6 +597,7 @@ impl ReleaseWorkflow {
                 channel: None,
                 floating_tags: Vec::new(),
                 branch_updates: BranchUpdates::Push,
+                pull_requests: None,
             },
             hooks: ReleaseHooks::default(),
             observers: Vec::new(),
@@ -609,12 +631,29 @@ impl ReleaseWorkflow {
         self
     }
 
+    /// Pushes only the tag of a release, and opens one pull request after publication that brings the release
+    /// commit and the next development version to the branch.
+    ///
+    /// The `push_next` hooks do not run, because nothing is pushed to the branch.
+    pub fn pull_requests(mut self, pull_requests: ReleasePullRequests) -> Self {
+        self.components.branch_updates = BranchUpdates::PullRequest;
+        self.components.pull_requests = Some(pull_requests);
+        self
+    }
+
     pub fn prepare_workflow(&self) -> Result<Workflow<ReleaseRequest, Packaged>> {
         self.prepare_with_components(self.resolved_components()?)
     }
 
     fn resolved_components(&self) -> Result<Arc<ReleaseComponents>> {
         let mut components = self.components.clone();
+        if components.branch_updates == BranchUpdates::PullRequest
+            && components.pull_requests.is_none()
+        {
+            return Err(Error::invalid(
+                "a release through a pull request needs a pull request provider",
+            ));
+        }
         if components.changelog.enabled()
             && let Some(changelog) = components
                 .changelog
@@ -690,14 +729,24 @@ impl ReleaseWorkflow {
                     .wrap(FloatingTagsStep(components.clone())),
             )?
         };
-        hosted
+        let completed = hosted
             .then(NextStep {
                 components: components.clone(),
                 hooks: self.hooks.next.clone(),
                 commit_hooks: self.hooks.commit_next.clone(),
                 push_hooks: self.hooks.push_next.clone(),
             })?
-            .then(self.hooks.verify.clone().wrap(VerifyStep(components)))
+            .then(
+                self.hooks
+                    .verify
+                    .clone()
+                    .wrap(VerifyStep(components.clone())),
+            )?;
+        if components.branch_pull_requests().is_some() {
+            completed.then(PullRequestStep(components))
+        } else {
+            Ok(completed)
+        }
     }
 
     fn options(&self) -> RunOptions {
@@ -710,6 +759,12 @@ impl ReleaseWorkflow {
                 head: Mutex::default(),
             }),
         ];
+        if self.components.branch_pull_requests().is_some() {
+            observers.push(Arc::new(RestoreCheckout {
+                repository: self.components.repository.clone(),
+                start: Mutex::default(),
+            }));
+        }
         observers.extend(self.observers.iter().cloned());
         RunOptions {
             metadata: self.components.execution.metadata(),
@@ -740,6 +795,7 @@ fn phase(execution: &ExecutionContext) -> Phase {
         Some("floating-tags") => Phase::FloatingTags,
         Some("next") => Phase::Next,
         Some("verify") => Phase::Verify,
+        Some("pull-request") => Phase::PullRequest,
         _ => Phase::Capture,
     }
 }
@@ -826,6 +882,34 @@ impl WorkflowObserver for RestoreEdits {
     }
 }
 
+/// Returns the checkout of a failed release through a pull request to the commit that the run started at.
+///
+/// The release commit stays in its tag, where a rerun finds it, and the branch still matches its remote.
+struct RestoreCheckout {
+    repository: Arc<dyn ReleaseRepository>,
+    start: Mutex<String>,
+}
+
+impl WorkflowObserver for RestoreCheckout {
+    fn before(&self, execution: &ExecutionContext) -> Result {
+        if phase(execution) == Phase::Capture {
+            *self.start.lock().unwrap() = self.repository.inspect()?.head;
+        }
+        Ok(())
+    }
+
+    fn on_failure(&self, _: &ExecutionContext, _: &Error) -> Result {
+        let start = self.start.lock().unwrap().clone();
+        if !start.is_empty()
+            && self.repository.assert_clean().is_ok()
+            && self.repository.inspect()?.head != start
+        {
+            self.repository.fast_forward(&start)?;
+        }
+        Ok(())
+    }
+}
+
 struct Diagnostics(ReleaseComponents);
 
 impl WorkflowObserver for Diagnostics {
@@ -895,6 +979,16 @@ impl RunData {
         self.artifact
             .as_ref()
             .ok_or_else(|| Error::invalid("release archive was not built"))
+    }
+
+    /// Where a release through a pull request leaves the checkout: the commit that the run started at, or the
+    /// source when it started at a prepared release commit, which the branch does not have.
+    fn branch_commit(&self) -> Result<&str> {
+        Ok(if self.capture.start == self.release_commit()? {
+            &self.capture.inputs.source_commit
+        } else {
+            &self.capture.start
+        })
     }
 
     fn release_commit(&self) -> Result<&str> {
@@ -983,7 +1077,7 @@ impl Step<ReleaseRequest> for CaptureStep {
     fn id(&self) -> &str {
         "capture"
     }
-    fn run(&self, request: ReleaseRequest, _: &ExecutionContext) -> Result<Captured> {
+    fn run(&self, request: ReleaseRequest, execution: &ExecutionContext) -> Result<Captured> {
         let components = &self.0;
         components.execution.validate()?;
         if components.publisher.is_none()
@@ -997,7 +1091,8 @@ impl Step<ReleaseRequest> for CaptureStep {
                 "GitHub-only releases require a host and do not accept crate archives",
             ));
         }
-        if components.tag_only() && components.semantic.is_none() && request.version.is_none() {
+        if components.leaves_branch() && components.semantic.is_none() && request.version.is_none()
+        {
             return Err(missing_version());
         }
         components.repository.assert_clean()?;
@@ -1007,11 +1102,11 @@ impl Step<ReleaseRequest> for CaptureStep {
                 return Err(Error::invalid("handwritten changelog file is missing"));
             }
         }
-        let repository = components.repository.inspect()?;
+        let mut repository = components.repository.inspect()?;
         if repository.shallow {
             return Err(Error::invalid("release requires full Git history"));
         }
-        let package = components.package.metadata()?;
+        let mut package = components.package.metadata()?;
         if components.publisher.is_none()
             && !dunce::canonicalize(&package.manifest_path)?
                 .starts_with(dunce::canonicalize(components.repository.root())?)
@@ -1020,6 +1115,7 @@ impl Step<ReleaseRequest> for CaptureStep {
                 "source release manifest must be inside the Git root",
             ));
         }
+        let start = repository.head.clone();
         let mut released = None;
         let inputs = if let Some(inputs) = request.captured {
             if components.release_notes.is_some() && inputs.release_notes.is_none() {
@@ -1044,8 +1140,28 @@ impl Step<ReleaseRequest> for CaptureStep {
             }
             inputs
         } else {
-            // A tag-only release leaves the checkout at its release commit, which is not on the branch.
-            let source_commit = if components.tag_only() {
+            if components.branch_pull_requests().is_some() {
+                let existing = released_through_pull_request(
+                    components.repository.as_ref(),
+                    request.version.as_ref(),
+                    components.semantic.is_none().then_some(&package.version),
+                    &repository,
+                )?;
+                if let Some((commit, source)) = existing {
+                    eprintln!("rcr: finishing the release at {commit}");
+                    if repository.head != source {
+                        components.repository.fast_forward(&source)?;
+                        repository = components.repository.inspect()?;
+                        package = components.package.metadata()?;
+                    }
+                } else if repository.head != repository.remote_head && !rerun(execution) {
+                    return Err(Error::invalid(
+                        "release checkout must match its remote before preparation",
+                    ));
+                }
+            }
+            // A release that the branch never gets leaves the checkout at its release commit.
+            let source_commit = if components.leaves_branch() {
                 components.repository.branch_commit(&repository.head)?
             } else {
                 repository.head.clone()
@@ -1109,6 +1225,7 @@ impl Step<ReleaseRequest> for CaptureStep {
             actual_version: package.version,
             released,
             archive,
+            start,
         })
     }
 }
@@ -1192,6 +1309,9 @@ fn tag_only_rerun(
     }
     let released = repository.release_of(release.version(), source)?;
     if released.is_none() {
+        if let Some(pull_requests) = components.branch_pull_requests() {
+            pull_requests.check_merged(repository.as_ref())?;
+        }
         if repository.remote_tag(release.tag())?.is_some() {
             return Err(crate::git::taken_release_tag(release.tag()));
         }
@@ -1200,6 +1320,39 @@ fn tag_only_rerun(
         }
     }
     Ok(released)
+}
+
+/// Whether this is a later attempt of the same GitHub Actions run.
+fn rerun(execution: &ExecutionContext) -> bool {
+    execution
+        .run
+        .attempt
+        .as_ref()
+        .and_then(|attempt| attempt.parse::<u64>().ok())
+        .is_some_and(|attempt| attempt > 1)
+}
+
+/// The commit and the source of the existing release that this run finishes, if there is one. `version` is the one
+/// that a numeric release has without an explicit version.
+pub(crate) fn released_through_pull_request(
+    repository: &dyn ReleaseRepository,
+    explicit: Option<&Version>,
+    version: Option<&Version>,
+    state: &RepositoryState,
+) -> Result<Option<(String, String)>> {
+    let version = match explicit.or(version) {
+        Some(version) => Some(version.clone()),
+        None => repository.latest_release_from(&repository.branch_commit(&state.head)?)?,
+    };
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let found = repository.released(&version)?;
+    // Without an explicit version, a run from a later commit is a new release, although the branch still has the
+    // version of the last one.
+    Ok(found.filter(|(commit, source)| {
+        explicit.is_some() || state.head == *commit || state.head == *source
+    }))
 }
 
 /// Selects the channel build version once, before edits, and keeps it in the source inputs.
@@ -1217,7 +1370,7 @@ fn channel_version(
     let (version, existing) = if let Some(version) = &inputs.channel_version {
         let tag = format!("v{version}");
         let existing = components.repository.remote_tag(&tag)?.is_some();
-        let follows_manifest = updates == BranchUpdates::Push && !existing;
+        let follows_manifest = updates != BranchUpdates::None && !existing;
         if follows_manifest || channel.parse_tag(&tag).is_none() {
             channel.check(manifest, version)?;
         }
@@ -1229,7 +1382,16 @@ fn channel_version(
             manifest,
             &inputs.source_commit,
             inputs.version_override.as_ref(),
-        )?;
+        );
+        // The branch still has the released version while the pull request of the last release is open, so name
+        // that pull request first. An existing build needs no new version.
+        if updates == BranchUpdates::PullRequest
+            && !selected.as_ref().is_ok_and(|selected| selected.existing)
+            && let Some(pull_requests) = &components.pull_requests
+        {
+            pull_requests.check_channel(components.repository.as_ref())?;
+        }
+        let selected = selected?;
         (selected.version, selected.existing)
     };
     if let Some(explicit) = &inputs.version_override
@@ -1244,7 +1406,7 @@ fn channel_version(
         components.repository.fetch_build(&format!("v{version}"))?;
     }
     inputs.channel_version = Some(version.clone());
-    Ok((version, updates == BranchUpdates::Push && !existing))
+    Ok((version, updates != BranchUpdates::None && !existing))
 }
 
 /// Pushes a channel build's tag, unless the remote already has it at the build commit.
@@ -1265,7 +1427,7 @@ fn push_channel_tag(
     // A release of the base may have been pushed since analysis, by a run in another group. With
     // `BranchUpdates::None`, the build keeps the version it was given, as `channel_version` explains.
     let stable = format!("v{}", data.capture.inputs.manifest_version);
-    if components.branch_updates == BranchUpdates::Push
+    if components.branch_updates != BranchUpdates::None
         && components.repository.remote_tag(&stable)?.is_some()
     {
         return Err(Error::invalid(format!(
@@ -1410,7 +1572,10 @@ impl Step<Captured> for AnalyzeStep {
         if components.tag_only() {
             capture.released = repeated.filter(|commit| *commit != capture.repository.head);
             // Notes from commits take nothing from the changelog.
-            if components.semantic.is_none() && components.changelog.enabled() {
+            if components.leaves_branch()
+                && components.semantic.is_none()
+                && components.changelog.enabled()
+            {
                 crate::changelog::check_dated(
                     components.changelog.as_ref(),
                     &read_changelog(components)?,
@@ -1444,7 +1609,20 @@ impl Step<Captured> for AnalyzeStep {
                 "remote release tag conflicts with local release identity",
             ));
         }
-        // The commit of a channel build or a tag-only release is never on the branch, so only its source must stay there.
+        if existing.is_none() && components.branch_pull_requests().is_some() {
+            let branch = release_branch(release.version());
+            if components
+                .repository
+                .pull_request_branch(&branch)?
+                .is_some()
+            {
+                return Err(Error::invalid(format!(
+                    "the branch {branch} exists, but {} is not released; delete the branch before the release",
+                    release.version()
+                )));
+            }
+        }
+        // The commit of a channel build or a tag-only release may never be on the branch, so only its source must stay there.
         let contained = if components.channel.is_some() || components.tag_only() {
             &capture.inputs.source_commit
         } else {
@@ -1504,6 +1682,7 @@ impl Step<Captured> for AnalyzeStep {
             development_commit: None,
             verification: Verification::Pending,
             development: false,
+            pull_request: None,
         };
         data.persist(components, Phase::Analyze)?;
         Ok(Analyzed(data))
@@ -1533,10 +1712,10 @@ impl Step<Analyzed> for EditStep {
                 ));
             }
             // A channel build of 0.2.0, such as 0.2.0-next.1, precedes 0.2.0 by design.
-            // A tag-only release takes nothing from the version on the branch.
+            // A release that the branch never gets takes nothing from the version on the branch.
             if components.semantic.is_none()
                 && components.channel.is_none()
-                && !components.tag_only()
+                && !components.leaves_branch()
                 && data.release.version() < &data.capture.inputs.manifest_version
             {
                 return Err(Error::invalid(
@@ -1733,12 +1912,15 @@ impl Step<Validated> for CommitStep {
                     data.release.version(),
                     data.release.source_commit()
                 );
-                if components.tag_only() {
-                    components
+                match components
+                    .branch_updates
+                    .trailer()
+                    .filter(|_| components.tag_only())
+                {
+                    Some(updates) => components
                         .repository
-                        .commit_for_tag(tree, &format!("{message}\nBranch-Updates: none"))?
-                } else {
-                    components.repository.commit(tree, &message)?
+                        .commit_for_tag(tree, &format!("{message}\nBranch-Updates: {updates}"))?,
+                    None => components.repository.commit(tree, &message)?,
                 }
             },
         );
@@ -2219,7 +2401,7 @@ impl Step<Hosted> for NextStep {
         "next"
     }
     fn outcome(&self, output: &Development) -> StepOutcome {
-        if output.0.next.is_none() {
+        if output.0.next.is_none() || output.0.development_commit.is_none() {
             StepOutcome::Skipped
         } else {
             StepOutcome::Success
@@ -2228,6 +2410,35 @@ impl Step<Hosted> for NextStep {
     fn run(&self, input: Hosted, execution: &ExecutionContext) -> Result<Development> {
         let components = &self.components;
         components.repository.assert_clean()?;
+        let pull_requests = components.branch_pull_requests();
+        if let Some(pull_requests) = pull_requests {
+            let mut data = input.0;
+            let version = data.release.version();
+            data.pull_request = pull_requests.of(version).map_err(|error| {
+                crate::pull_request::not_opened(&format!("Release {version}"), &error)
+            })?;
+            let commit = data.release_commit()?;
+            // A release that its branch already has, or was asked to merge, prepares nothing again.
+            if data.pull_request.is_some()
+                || (commit != data.capture.inputs.source_commit
+                    && components
+                        .repository
+                        .contains(commit, &components.repository.inspect()?.remote_head)?)
+            {
+                data.persist(components, Phase::Next)?;
+                components.repository.fast_forward(data.branch_commit()?)?;
+                return Ok(Development(data));
+            }
+            return self.next(Hosted(data), execution);
+        }
+        self.next(input, execution)
+    }
+}
+
+impl NextStep {
+    fn next(&self, input: Hosted, execution: &ExecutionContext) -> Result<Development> {
+        let components = &self.components;
+        let pull_requests = components.branch_pull_requests();
         let head = components.repository.inspect()?.head;
         let mut data = self
             .hooks
@@ -2278,28 +2489,150 @@ impl Step<Hosted> for NextStep {
             let state = NextEdited(data);
             self.commit_hooks.before(&state, execution, "commit_next")?;
             components.repository.assert_prepared(&tree)?;
-            let commit = components.repository.commit(&tree, &message)?;
+            // The branch of an earlier attempt has this commit with another time.
+            let existing = match pull_requests {
+                Some(_) => components
+                    .repository
+                    .pull_request_branch(&release_branch(state.0.release.version()))?,
+                None => None,
+            };
+            let commit = match existing {
+                Some(existing)
+                    if components
+                        .repository
+                        .reuse_commit(&existing, &tree, &message)? =>
+                {
+                    existing
+                }
+                // The branch may have a rebased copy of an earlier attempt, which is not this commit.
+                _ if pull_requests.is_some() => {
+                    components.repository.commit_for_tag(&tree, &message)?
+                }
+                _ => components.repository.commit(&tree, &message)?,
+            };
             data = state.0;
             data.development_commit = Some(commit.clone());
             data.persist(components, Phase::Next)?;
             let state = Development(data);
             self.commit_hooks.after(&state, execution, "commit_next")?;
-            self.push_hooks.before(&state, execution, "push_next")?;
+            if pull_requests.is_none() {
+                self.push_hooks.before(&state, execution, "push_next")?;
+            }
             components.repository.assert_clean()?;
             if components.repository.inspect()?.head != commit {
                 return Err(Error::invalid("development hooks must not move HEAD"));
             }
-            components
-                .repository
-                .push_development(&commit, state.0.release_commit()?)?;
-            self.push_hooks.after(&state, execution, "push_next")?;
-            components.repository.assert_clean()?;
+            if pull_requests.is_none() {
+                components
+                    .repository
+                    .push_development(&commit, state.0.release_commit()?)?;
+                self.push_hooks.after(&state, execution, "push_next")?;
+                components.repository.assert_clean()?;
+            }
             data = state.0;
         } else {
             components.repository.assert_clean()?;
         }
         data.persist(components, Phase::Next)?;
+        if pull_requests.is_some() {
+            components.repository.fast_forward(data.branch_commit()?)?;
+        }
         Ok(Development(data))
+    }
+}
+
+/// Opens the pull request that brings the published release to its branch.
+#[derive(Clone)]
+struct PullRequestStep(Arc<ReleaseComponents>);
+
+impl PullRequestStep {
+    /// The pull request of the release, or `None` when its branch already has every commit.
+    fn proposal(
+        &self,
+        data: &RunData,
+        pull_requests: &ReleasePullRequests,
+    ) -> Result<Option<Proposal>> {
+        let components = &self.0;
+        let repository = &components.repository;
+        let version = data.release.version();
+        let base = &pull_requests.base;
+        let source = &data.capture.inputs.source_commit;
+        let release = data.release_commit()?;
+        let commit = data.development_commit.as_deref().unwrap_or(release);
+        if repository.contains(commit, &repository.inspect()?.remote_head)? {
+            return Ok(None);
+        }
+        let mut body = format!(
+            "This pull request brings release {version} to `{base}`. The release is already published.\n\n"
+        );
+        if release != source {
+            body.push_str(&format!(
+                "- {release} is the release commit, tagged `{}`.\n",
+                data.release.tag()
+            ));
+        }
+        if let (Some(development), Some(next)) = (&data.development_commit, &data.next) {
+            body.push_str(&format!("- {development} prepares {next} development.\n"));
+        }
+        body.push_str("\nMerge it before the next release. Any merge method works.\n");
+        if components.changelog.enabled()
+            && repository.changed_since(source, &components.changelog_path)?
+        {
+            let path = components.changelog_path.display();
+            eprintln!(
+                "rcr: warning: {path} changed on {base} after the source commit of the release; move any entry that merges into the {version} section before merging the pull request"
+            );
+            body.push_str(&format!(
+                "\n> [!WARNING]\n> `{path}` changed on `{base}` after the source commit of this release. An entry that was added since then can merge into the {version} section without a conflict. Move such an entry to the unreleased section before merging.\n"
+            ));
+        }
+        Ok(Some(Proposal {
+            branch: release_branch(version),
+            base: base.clone(),
+            commit: commit.into(),
+            title: format!("Release {version}"),
+            body,
+        }))
+    }
+}
+
+impl Step<Completed> for PullRequestStep {
+    type Output = Completed;
+    fn id(&self) -> &str {
+        "pull-request"
+    }
+    fn outcome(&self, output: &Completed) -> StepOutcome {
+        if output.pull_request().is_some() {
+            StepOutcome::Success
+        } else {
+            StepOutcome::Skipped
+        }
+    }
+    fn run(&self, input: Completed, _: &ExecutionContext) -> Result<Completed> {
+        let mut data = input.0;
+        let components = &self.0;
+        let pull_requests = components
+            .branch_pull_requests()
+            .ok_or_else(|| Error::invalid("release pull requests are not configured"))?;
+        if data.pull_request.is_none()
+            && let Some(proposal) = self.proposal(&data, pull_requests)?
+        {
+            data.pull_request = Some(
+                crate::pull_request::open(
+                    components.repository.as_ref(),
+                    pull_requests.provider.as_ref(),
+                    &proposal,
+                )
+                .map_err(|error| crate::pull_request::not_opened(&proposal.title, &error))?,
+            );
+        }
+        if let Some(found) = &data.pull_request {
+            components
+                .execution
+                .summary(&format!("Pull request: {}", found.url))?;
+        }
+        data.persist(components, Phase::PullRequest)?;
+        Ok(Completed(data))
     }
 }
 

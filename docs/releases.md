@@ -54,6 +54,8 @@ The defaults are numeric releases, automatic changelog detection, UTC dates, `ca
 
 `prepare` and `release` also run diagnostics and configured observers. Each step implements `Step<Input>` with its own output marker type. `components.floating_tags` selects the [floating tags](cli.md#floating-tags) and adds a `floating-tags` step after hosting. A disabled host or next version is recorded as `Skipped`.
 
+`pull_requests(...)` takes a `ReleasePullRequests` and makes a release [through a pull request](cli.md#releases-through-pull-requests). It sets `components.pull_requests` and sets `components.branch_updates` to `BranchUpdates::PullRequest`.
+
 ## Custom Hooks
 
 Use a hook for project work, such as updating a `VERSION` file. Start with the [example](#edit-a-file-in-a-hook). `ReleaseHooks` has a typed list of hooks for every step, and hooks receive read-only input, output and execution data.
@@ -173,7 +175,7 @@ These hooks observe and must not edit source or move refs. A hook error stops la
 | `commit_next: LifecycleHooks<NextEdited, Development>` | The development commit. |
 | `push_next: LifecycleHooks<Development, Development>` | The development push. |
 
-If an `authenticate` after hook fails, the short-lived token is revoked and nothing is uploaded. `commit_next` and `push_next` do not run without a next version. Custom publishers can override `publish_with_authentication` to mark where they authenticate.
+If an `authenticate` after hook fails, the short-lived token is revoked and nothing is uploaded. `commit_next` and `push_next` do not run without a next version, and `push_next` does not run with a release pull request. Custom publishers can override `publish_with_authentication` to mark where they authenticate.
 
 ## Test a Consumer Release
 

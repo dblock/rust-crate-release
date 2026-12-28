@@ -9,6 +9,7 @@
 - `ensure_tag_with_message` creates an annotated tag, and `tag_message` reads it without its signature. A custom provider that keeps the default methods creates lightweight tags, so reruns generate notes again.
 - `preserve_bundle` writes a recovery bundle. Recovery files go in `git rev-parse --git-path rcr`, so your checkout stays clean.
 - Pushes send the branch and tag atomically and read them back. A remote that already contains the release is kept, and diverged history fails.
+- A [release pull request](cli.md#releases-through-pull-requests) uses `push_tag` and `push_pull_request_branch`, which never force. A custom provider that keeps the default methods fails before it publishes.
 - Only [floating tags](cli.md#floating-tags) are force-pushed, with a lease, and never backwards. A tag that rcr cannot move fails before publication.
 - Nothing resets your branch or discards your own changes. A release that fails before its commit puts back the files it edited. A custom provider does this through `edited_files` and `restore_files`, which restore nothing by default.
 

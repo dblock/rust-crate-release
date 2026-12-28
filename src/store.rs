@@ -24,6 +24,8 @@ pub enum Phase {
     FloatingTags,
     Next,
     Verify,
+    #[serde(rename = "pull-request")]
+    PullRequest,
     Complete,
 }
 
@@ -43,6 +45,7 @@ impl Phase {
             Self::FloatingTags => "floating-tags",
             Self::Next => "next",
             Self::Verify => "verify",
+            Self::PullRequest => "pull-request",
             Self::Complete => "complete",
         }
     }

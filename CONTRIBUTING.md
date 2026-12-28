@@ -52,7 +52,7 @@ The CLI fixtures use hidden options that never read production credentials and a
 - `--test-host DIRECTORY` hosts releases in a directory. GitHub-only fixtures need it without a registry.
 - `--test-artifact-api URL` needs the test registry, or GitHub-only mode with the test host.
 - `--test-container-registry URL` replaces the registry of every `[[containers]]` table and sends no credentials. It needs the test host.
-- `--test-github-api URL` is required for simulated GitHub release notes, with `github-repository` configured.
+- `--test-github-api URL` is required for simulated GitHub release notes and release pull requests, with `github-repository` configured.
 
 The URL options accept only a loopback IP address and use a fixed dummy token, except for the container registry, which gets none.
 

@@ -26,6 +26,10 @@ A missing release is created with the tag as its title, your notes, `draft: fals
 
 The asset is `{name}-{version}.crate`. An asset with the same size and checksum is reused. A different one with that name is replaced, and other assets are kept. Duplicates of that name fail.
 
+## Pull Requests
+
+`GitHubReleaseHost` also implements `pull_request::PullRequests`, which finds and opens the pull requests of [releases through tags and pull requests](cli.md#releases-through-pull-requests). It needs `pull-requests: write`. Only branches of the same repository count, never a fork.
+
 ## Recovery
 
 GitHub changes are not retried or rolled back. A failure can leave a new release, updated notes, a removed old asset or an uploaded asset with a lost response. Publish again to reconcile. Only a `404` with `Not Found` counts as a missing release, and other errors stop.
