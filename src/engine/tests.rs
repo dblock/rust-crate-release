@@ -8,6 +8,8 @@ use crate::testing::{GitProject, SimulatedRegistry, SimulatedReleaseHost};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod pull_requests;
+
 struct FixedClock;
 impl ReleaseClock for FixedClock {
     fn date(&self) -> Result<String> {

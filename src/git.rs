@@ -25,8 +25,23 @@ pub enum BranchUpdates {
     /// Pushes the release commit, and the next development commit, to the branch.
     #[default]
     Push,
+    /// Pushes only the release tag, and brings the release commit and the next development commit to the branch
+    /// through a pull request.
+    PullRequest,
     /// Pushes only the release tag. The branch never gets the release commit.
     None,
+}
+
+impl BranchUpdates {
+    /// The value of the `Branch-Updates` trailer of a release commit that only its tag brings to the remote.
+    /// A pushed release commit has no trailer.
+    pub(crate) fn trailer(self) -> Option<&'static str> {
+        match self {
+            Self::Push => None,
+            Self::PullRequest => Some("pull-request"),
+            Self::None => Some("none"),
+        }
+    }
 }
 
 /// A tag that moves to each release: `major` is `vX`, and `minor` is `vX.Y`.
@@ -131,7 +146,7 @@ pub trait ReleaseRepository: Send + Sync {
         Ok(commit.to_owned())
     }
     /// The commit that places `commit` in the history of the branch: the source commit of a release commit
-    /// whose `Branch-Updates: none` trailer says that only its tag was pushed, and `commit` itself otherwise.
+    /// whose `Branch-Updates` trailer says that only its tag was pushed, and `commit` itself otherwise.
     ///
     /// The default returns `commit`.
     fn branch_commit(&self, commit: &str) -> Result<String> {
@@ -266,10 +281,48 @@ pub trait ReleaseRepository: Send + Sync {
             "this repository provider cannot push only a release tag",
         ))
     }
+    /// The commit of the release `version` of this branch and the source commit that it was made from, if it
+    /// exists. A tag that only this checkout has counts when the checkout is at that release or its source.
+    /// It creates no tag in the checkout.
+    ///
+    /// The default does not support releases through pull requests, as for the methods below.
+    fn released(&self, version: &Version) -> Result<Option<(String, String)>> {
+        let _ = version;
+        Err(unsupported_pull_requests())
+    }
+    /// The last release of the remote branch, when it was made with `branch-updates = "pull-request"` and its
+    /// commit is not in the history.
+    fn unmerged_release(&self) -> Result<Option<Version>> {
+        Err(unsupported_pull_requests())
+    }
+    /// The commit of the remote branch of a release pull request, which is fetched, if the branch exists.
+    fn pull_request_branch(&self, branch: &str) -> Result<Option<String>> {
+        let _ = branch;
+        Err(unsupported_pull_requests())
+    }
+    /// Moves to `existing` if it has the prepared `tree`, the `message` and HEAD as its only parent.
+    fn reuse_commit(&self, existing: &str, tree: &str, message: &str) -> Result<bool> {
+        let _ = (existing, tree, message);
+        Err(unsupported_pull_requests())
+    }
+    /// Pushes the branch of a release pull request, never by force. A branch at another commit is an error.
+    fn push_pull_request_branch(&self, branch: &str, commit: &str) -> Result {
+        let _ = (branch, commit);
+        Err(unsupported_pull_requests())
+    }
+    /// Whether the file at `path` on the remote branch differs from the one of `commit`.
+    fn changed_since(&self, commit: &str, path: &Path) -> Result<bool> {
+        let _ = (commit, path);
+        Err(unsupported_pull_requests())
+    }
 }
 
 fn unsupported_floating_tags() -> Error {
     Error::invalid("this repository provider does not support floating tags")
+}
+
+fn unsupported_pull_requests() -> Error {
+    Error::invalid("this repository provider does not support releases through pull requests")
 }
 
 fn unsupported_channels() -> Error {
@@ -375,21 +428,11 @@ impl Git {
     /// Fails when a higher version was released after the release `commit` on the branch at `head`.
     /// Repeating the older release would take its place as the latest one.
     fn check_no_later_release(&self, version: &Version, commit: &str, head: &str) -> Result {
-        for (tag, remote) in self.remote_tags()? {
-            let Some(found) = tag
-                .strip_prefix('v')
-                .and_then(|found| Version::parse(found).ok())
-                .filter(|found| found.build.is_empty() && found > version)
-            else {
-                continue;
-            };
-            let present = self
-                .git(&["cat-file", "-e", &format!("{}^{{commit}}", remote.commit)])
-                .is_ok();
-            if present
-                && self.is_ancestor(commit, &remote.commit)?
-                && self.is_ancestor(&remote.commit, head)?
-            {
+        let later =
+            self.release_commits(false, |found| found.build.is_empty() && found > version)?;
+        for (found, later) in later {
+            let placed = self.branch_commit(&later)?;
+            if self.is_ancestor(commit, &placed)? && self.is_ancestor(&placed, head)? {
                 return Err(Error::invalid(format!(
                     "v{found} was released after v{version} on this branch, so {version} cannot be released again; finish it by hand"
                 )));
@@ -656,6 +699,31 @@ impl Git {
         Ok(releases)
     }
 
+    /// How the release at `commit` updates its branch and the source commit that it was made from, when only its
+    /// tag was pushed. The commit says so itself, so this holds after the setting changes.
+    fn tag_only_release(&self, commit: &str) -> Result<Option<(BranchUpdates, String)>> {
+        Self::object_id(commit)?;
+        let output = self.git(&[
+            "show",
+            "-s",
+            "--format=%s%x00%(trailers:key=Branch-Updates,valueonly)",
+            commit,
+        ])?;
+        let Some((subject, trailer)) = output.split_once('\0') else {
+            return Ok(None);
+        };
+        let updates = [BranchUpdates::PullRequest, BranchUpdates::None]
+            .into_iter()
+            .find(|updates| updates.trailer() == Some(trailer.trim()));
+        let version = subject
+            .strip_prefix("Release ")
+            .and_then(|version| Version::parse(version).ok());
+        let (Some(updates), Some(version)) = (updates, version) else {
+            return Ok(None);
+        };
+        Ok(Some((updates, self.release_source(commit, &version)?)))
+    }
+
     /// Whether the release of `version` at `commit` was made from `source` and belongs to the branch.
     fn made_from(&self, commit: &str, version: &Version, source: &str) -> Result<bool> {
         Ok(self.branch_commit(commit)? == source
@@ -803,6 +871,27 @@ impl Git {
             .map(|line| line.trim_start_matches('!').trim().to_owned())
     }
 
+    /// Asks the remote to accept the branch of a pull request without sending objects or changing refs.
+    pub(crate) fn check_pull_request_push(&self, branch: &str) -> Result<String> {
+        // Git cannot have both `release` and `release/v1.2.3`.
+        for (index, _) in branch.match_indices('/') {
+            let parent = &branch[..index];
+            if self.remote_ref(&format!("refs/heads/{parent}"))?.is_some() {
+                return Err(Error::invalid(format!(
+                    "the branch {parent} leaves no room for the branch {branch} of the release pull request; rename or delete it"
+                )));
+            }
+        }
+        let source = self.pull_request_branch(branch)?;
+        let spec = format!(
+            "{}:refs/heads/{branch}",
+            source.as_deref().unwrap_or("HEAD")
+        );
+        self.git(&["push", "--dry-run", "--porcelain", &self.remote, &spec])
+            .map_err(|error| push_refused(branch, &error))?;
+        Ok(format!("Verified push access to {branch}"))
+    }
+
     /// Asks the remote to accept the new release `tag` of a channel build or a tag-only release at HEAD, without
     /// sending objects or changing refs.
     pub fn check_tag_push(&self, tag: &str) -> Result<String> {
@@ -897,6 +986,37 @@ impl Git {
     }
 }
 
+fn push_refused(branch: &str, error: &Error) -> Error {
+    Error::invalid(format!(
+        "the release cannot push the branch {branch}; grant contents: write: {error}"
+    ))
+}
+
+/// Whether a commit `subject` is of a release pull request, as merged, squashed or rebased by GitHub.
+fn is_release_commit(subject: &str) -> bool {
+    let version = |text: &str| Version::parse(text).is_ok();
+    if let Some(branch) = subject.strip_prefix("Merge pull request #") {
+        return branch
+            .rsplit_once("/release/v")
+            .is_some_and(|(_, number)| version(number));
+    }
+    let subject = match subject.rsplit_once(" (#") {
+        Some((title, number))
+            if number.strip_suffix(')').is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }) =>
+        {
+            title
+        }
+        _ => subject,
+    };
+    subject.strip_prefix("Release ").is_some_and(version)
+        || subject
+            .strip_prefix("Prepare ")
+            .and_then(|rest| rest.strip_suffix(" development"))
+            .is_some_and(version)
+}
+
 /// An anchored `.gitignore` line that matches exactly one untracked path, escaping pattern characters.
 fn ignore_line(path: &str) -> String {
     let mut line = String::from("/");
@@ -926,7 +1046,7 @@ impl GitHistory {
         }
     }
 
-    /// For releases with `branch-updates = "none"`: every release made from the commit that is read is left out,
+    /// For releases that push only their tag: every release made from the commit that is read is left out,
     /// also one whose tag is directly on that commit.
     pub fn tag_only(self) -> Self {
         Self {
@@ -1004,6 +1124,9 @@ impl SemanticHistory for GitHistory {
             let message = fields
                 .next()
                 .ok_or_else(|| Error::invalid("malformed Git history"))?;
+            if is_release_commit(message.lines().next().unwrap_or_default()) {
+                continue;
+            }
             commits.push(SemanticCommit {
                 sha: sha.into(),
                 message: message.trim_end().into(),
@@ -1064,21 +1187,9 @@ impl ReleaseRepository for Git {
     }
 
     fn branch_commit(&self, commit: &str) -> Result<String> {
-        Self::object_id(commit)?;
-        let output = self.git(&[
-            "show",
-            "-s",
-            "--format=%s%x00%(trailers:key=Branch-Updates,valueonly)",
-            commit,
-        ])?;
-        let version = output
-            .split_once('\0')
-            .filter(|(_, updates)| updates.trim() == "none")
-            .and_then(|(subject, _)| Version::parse(subject.strip_prefix("Release ")?).ok());
-        match version {
-            Some(version) => self.release_source(commit, &version),
-            None => Ok(commit.to_owned()),
-        }
+        Ok(self
+            .tag_only_release(commit)?
+            .map_or_else(|| commit.to_owned(), |(_, source)| source))
     }
 
     fn release_of(&self, version: &Version, source: &str) -> Result<Option<String>> {
@@ -1570,6 +1681,131 @@ impl ReleaseRepository for Git {
         Ok(())
     }
 
+    fn released(&self, version: &Version) -> Result<Option<(String, String)>> {
+        let tag = format!("v{version}");
+        let head = self.remote_head()?;
+        let remote = self.remote_tag(&tag)?;
+        let pushed = remote.is_some();
+        let Some(commit) = remote.or(self.local_tag(&tag)?) else {
+            return Ok(None);
+        };
+        if !self.has_commit(&commit) {
+            self.fetch_objects(&[&commit])?;
+        }
+        let placed = self.branch_commit(&commit)?;
+        let source = self.release_source(&commit, version)?;
+        if !pushed {
+            // A run stopped between its tag and its push. An unrelated checkout does not take its tag over.
+            let checkout = self.git(&["rev-parse", "HEAD"])?;
+            let repeated = placed != commit
+                && (checkout == commit || checkout == source)
+                && self.remote_contains(&source, &head)?;
+            return Ok(repeated.then_some((commit, source)));
+        }
+        if !self.remote_contains(&placed, &head)? {
+            return Err(Error::invalid(format!(
+                "{tag} is already released, but not from the branch {}",
+                self.branch
+            )));
+        }
+        Ok(Some((commit, source)))
+    }
+
+    fn unmerged_release(&self) -> Result<Option<Version>> {
+        let head = self.remote_head()?;
+        if !self.has_commit(&head) {
+            self.fetch_objects(&[&head])?;
+        }
+        // A tag that only this checkout has is no release yet.
+        for (found, commit) in self.release_commits(false, |_| true)?.into_iter().rev() {
+            if self.is_ancestor(&commit, &head)? {
+                return Ok(None);
+            }
+            // A channel build says nothing about its branch, so it is no release of the branch.
+            if let Some((updates, source)) = self.tag_only_release(&commit)?
+                && self.is_ancestor(&source, &head)?
+            {
+                return Ok((updates == BranchUpdates::PullRequest).then_some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn pull_request_branch(&self, branch: &str) -> Result<Option<String>> {
+        let reference = format!("refs/heads/{branch}");
+        self.git(&["check-ref-format", &reference])?;
+        let commit = self.remote_ref(&reference)?;
+        if let Some(commit) = &commit {
+            self.git(&["fetch", "--no-tags", "--quiet", &self.remote, commit])?;
+        }
+        Ok(commit)
+    }
+
+    fn reuse_commit(&self, existing: &str, tree: &str, message: &str) -> Result<bool> {
+        Self::object_id(existing)?;
+        self.assert_prepared(tree)?;
+        let head = self.git(&["rev-parse", "HEAD"])?;
+        let found = self.git(&["show", "-s", "--format=%T %P%n%B", existing])?;
+        if found.trim_end() != format!("{tree} {head}\n{message}") {
+            return Ok(false);
+        }
+        self.adopt(existing, tree)?;
+        Ok(true)
+    }
+
+    fn push_pull_request_branch(&self, branch: &str, commit: &str) -> Result {
+        Self::object_id(commit)?;
+        if branch == self.branch {
+            return Err(Error::invalid(
+                "a release pull request needs a branch of its own",
+            ));
+        }
+        let reference = format!("refs/heads/{branch}");
+        self.git(&["check-ref-format", &reference])?;
+        if let Some(existing) = self.remote_ref(&reference)? {
+            return if existing == commit {
+                Ok(())
+            } else {
+                Err(Error::invalid(format!(
+                    "the branch {branch} has commits that this release did not make; delete it, and run the release again to open its pull request"
+                )))
+            };
+        }
+        // Without force, a branch that appeared meanwhile only moves forward, and only from this release.
+        let lease = format!("--force-with-lease={reference}:");
+        let spec = format!("{commit}:{reference}");
+        let pushed = self.git(&["push", &lease, &self.remote, &spec]);
+        if self.remote_ref(&reference)?.as_deref() != Some(commit) {
+            return Err(match pushed {
+                Err(error) => push_refused(branch, &error),
+                Ok(_) => Error::invalid(format!(
+                    "the branch {branch} changed while it was pushed; run the release again"
+                )),
+            });
+        }
+        Ok(())
+    }
+
+    fn changed_since(&self, commit: &str, path: &Path) -> Result<bool> {
+        Self::object_id(commit)?;
+        let head = self.remote_head()?;
+        self.git(&["fetch", "--no-tags", "--quiet", &self.remote, &head])?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| Error::invalid("release paths must be UTF-8"))?;
+        Ok(!self
+            .git(&[
+                "--literal-pathspecs",
+                "diff",
+                "--name-only",
+                commit,
+                &head,
+                "--",
+                path,
+            ])?
+            .is_empty())
+    }
+
     fn check_floating_tags(&self, version: &Version, floating: &[FloatingTag]) -> Result {
         let tags = self.remote_tags()?;
         for name in floating.iter().map(|kind| kind.name(version)) {
@@ -1799,6 +2035,95 @@ mod tests {
             "{error}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn pull_request_branches_are_checked_and_pushed_without_force() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let git = repository(&project)?;
+        let before = git.remote_head()?;
+        let commit = edit_commit(&git, "README.md", "Changed\n", "Change")?;
+        let branch = "release/v1.2.0";
+        assert_eq!(
+            git.check_pull_request_push(branch)?,
+            "Verified push access to release/v1.2.0"
+        );
+        assert_eq!(git.pull_request_branch(branch)?, None);
+        assert_eq!(
+            git.check_tag_push("v1.2.0")?,
+            "Verified push access to tag v1.2.0"
+        );
+        assert!(git.push_pull_request_branch("master", &commit).is_err());
+        git.push_pull_request_branch(branch, &commit)?;
+        git.push_pull_request_branch(branch, &commit)?;
+        git.check_pull_request_push(branch)?;
+        assert_eq!(git.pull_request_branch(branch)?, Some(commit));
+        assert_eq!(git.remote_head()?, before);
+        // Not even a fast-forward changes a branch that is there.
+        let later = edit_commit(&git, "README.md", "Later\n", "Later")?;
+        let error = git
+            .push_pull_request_branch(branch, &later)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("has commits that this release did not make"),
+            "{error}"
+        );
+
+        command::run(project.remote(), "git", &["branch", "-D", branch])?;
+        command::run(project.remote(), "git", &["branch", "release", &before])?;
+        let error = git.check_pull_request_push(branch).unwrap_err().to_string();
+        assert!(
+            error.contains("the branch release leaves no room for the branch release/v1.2.0"),
+            "{error}"
+        );
+        command::run(project.remote(), "git", &["branch", "-D", "release"])?;
+        let missing = project.temporary_directory().join("missing.git");
+        command::run(
+            project.root(),
+            "git",
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                missing.to_str().unwrap(),
+            ],
+        )?;
+        for error in [
+            git.check_pull_request_push(branch).map(|_| ()),
+            git.push_pull_request_branch(branch, &later),
+        ] {
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("cannot push the branch release/v1.2.0; grant contents: write"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_commits_are_recognized_by_their_subjects() {
+        for subject in [
+            "Release 1.2.0",
+            "Release 1.2.0 (#12)",
+            "Release 1.2.0-rc.1",
+            "Prepare 1.2.1 development",
+            "Merge pull request #12 from owner/release/v1.2.0",
+        ] {
+            assert!(is_release_commit(subject), "{subject}");
+        }
+        for subject in [
+            "Release 1.2",
+            "Release notes (#12)",
+            "feat: release 1.2.0",
+            "Prepare development",
+            "Merge pull request #12 from owner/release/notes",
+            "Merge branch 'release/v1.2.0'",
+        ] {
+            assert!(!is_release_commit(subject), "{subject}");
+        }
     }
 
     #[test]

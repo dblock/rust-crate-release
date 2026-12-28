@@ -66,6 +66,9 @@ outputs:
   verification:
     description: JSON verification result
     value: ${{ steps.release.outputs.verification }}
+  pull-request:
+    description: URL of the pull request that brings the release to its branch, with branch-updates = "pull-request"
+    value: ${{ steps.release.outputs.pull-request }}
 runs:
   using: composite
   steps:

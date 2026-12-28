@@ -2,6 +2,7 @@
 
 use crate::markdown::has_meaningful_notes;
 use crate::package::{Artifact, checksum};
+use crate::pull_request::{Proposal, PullRequest, PullRequestState, PullRequests};
 use crate::semantic::SemanticHistory;
 use crate::{Error, Release, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// What to do when the branch refuses a direct push.
-const TAG_ONLY_ADVICE: &str =
+pub(crate) const TAG_ONLY_ADVICE: &str =
     "A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch";
 
 const JSON_LIMIT: u64 = 2 * 1024 * 1024;
@@ -31,6 +32,13 @@ const BRANCH_BLOCKERS: &[&str] = &[
     "update",
     "required_deployments",
     "merge_queue",
+];
+/// Branch rule types that reject creating the branch of a release pull request, which needs no pull request itself.
+const NEW_BRANCH_BLOCKERS: &[&str] = &[
+    "creation",
+    "required_signatures",
+    "required_status_checks",
+    "required_deployments",
 ];
 /// Tag rule types that reject creating an unsigned release tag unless the token can bypass them.
 const TAG_BLOCKERS: &[&str] = &["creation", "required_signatures"];
@@ -64,6 +72,48 @@ impl GitHubReleaseNotes {
     }
 }
 
+/// Removes the generated entries of release pull requests, and the headings that they leave empty.
+fn without_release_pull_requests(notes: &str) -> String {
+    let entry = |line: &str| {
+        line.trim_start()
+            .strip_prefix("* Release ")
+            .and_then(|line| line.split_once(" by @"))
+            .filter(|(version, _)| semver::Version::parse(version).is_ok())
+            .and_then(|(_, line)| line.rsplit_once(" in "))
+            .map(|(_, url)| url.trim().to_string())
+    };
+    let releases: Vec<_> = notes.lines().filter_map(entry).collect();
+    if releases.is_empty() {
+        return notes.into();
+    }
+    let lines: Vec<_> = notes
+        .lines()
+        .filter(|line| {
+            // Also the entry that welcomes the author of its first pull request.
+            !(line.trim_start().starts_with("* ")
+                && line
+                    .rsplit_once(" in ")
+                    .is_some_and(|(_, url)| releases.iter().any(|release| release == url.trim())))
+        })
+        .collect();
+    let mut kept = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let level = |line: &str| line.bytes().take_while(|byte| *byte == b'#').count();
+        let empty = level(line) > 0
+            && lines[index + 1..]
+                .iter()
+                .find(|next| !next.trim().is_empty())
+                .is_none_or(|next| {
+                    next.starts_with("**Full Changelog**")
+                        || (1..=level(line)).contains(&level(next))
+                });
+        if !empty {
+            kept.push(*line);
+        }
+    }
+    kept.join("\n").trim().into()
+}
+
 impl ReleaseNotes for GitHubReleaseNotes {
     fn generate(&self, source_commit: &str, version: &semver::Version) -> Result<String> {
         let history = self.history.read(source_commit)?;
@@ -85,7 +135,8 @@ impl ReleaseNotes for GitHubReleaseNotes {
         )?;
         let response = send(request, "GitHub release notes generation")?;
         expect_status(&response, StatusCode::OK, "GitHub release notes generation")?;
-        let notes: GeneratedNotes = decode(response, "GitHub release notes generation")?;
+        let mut notes: GeneratedNotes = decode(response, "GitHub release notes generation")?;
+        notes.body = without_release_pull_requests(&notes.body);
         // GitHub always appends a comparison link, even when no PR was merged.
         let content = notes
             .body
@@ -736,6 +787,151 @@ impl GitHubReleaseHost {
     }
 }
 
+#[derive(Deserialize)]
+struct PullRequestResponse {
+    number: u64,
+    html_url: String,
+    state: String,
+    merged_at: Option<String>,
+    head: PullRequestHead,
+}
+
+#[derive(Deserialize)]
+struct PullRequestHead {
+    #[serde(rename = "ref")]
+    branch: String,
+    /// Missing when the fork was deleted.
+    repo: Option<PullRequestRepository>,
+}
+
+#[derive(Deserialize)]
+struct PullRequestRepository {
+    full_name: String,
+}
+
+impl From<PullRequestResponse> for PullRequest {
+    fn from(response: PullRequestResponse) -> Self {
+        Self {
+            number: response.number,
+            url: response.html_url,
+            state: match (response.merged_at, response.state.as_str()) {
+                (Some(_), _) => PullRequestState::Merged,
+                (None, "open") => PullRequestState::Open,
+                (None, _) => PullRequestState::Closed,
+            },
+        }
+    }
+}
+
+impl GitHubReleaseHost {
+    /// The reason that GitHub gives for a refused pull request, and the setting that allows it.
+    fn pull_request_refused(response: Response, operation: &str) -> Error {
+        let error = status_error(&response, operation);
+        let message = response_json(response, operation)
+            .map(|response| {
+                let mut reasons =
+                    vec![response["message"].as_str().unwrap_or_default().to_string()];
+                reasons.extend(
+                    response["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|error| error["message"].as_str().map(Into::into)),
+                );
+                reasons.join(": ")
+            })
+            .unwrap_or_default();
+        let fix = if message.contains("not permitted to create") {
+            "; allow GitHub Actions to create pull requests in the Actions settings of the repository"
+        } else if message.contains("Resource not accessible") {
+            "; grant pull-requests: write to the release job"
+        } else {
+            ""
+        };
+        Error::invalid(format!("{error}: {message}{fix}"))
+    }
+
+    /// Whether the repository lets GitHub Actions create pull requests, or `None` when the token cannot tell.
+    pub(crate) fn actions_create_pull_requests(&self) -> Result<Option<bool>> {
+        let operation = "GitHub Actions permissions lookup";
+        let url = self.repository_url(&["actions", "permissions", "workflow"], "")?;
+        let response = send(
+            self.request(self.client.get(url), &self.token()?)?,
+            operation,
+        )?;
+        if response.status() != StatusCode::OK {
+            return Ok(None);
+        }
+        Ok(response_json(response, operation)?["can_approve_pull_request_reviews"].as_bool())
+    }
+
+    /// Reads the rules that would reject creating the branch of a release pull request.
+    pub(crate) fn check_pull_request_rules(&self, branch: &str) -> Result<String> {
+        let token = self.token()?;
+        let failures = self.branch_failures(branch, NEW_BRANCH_BLOCKERS, &token)?;
+        if !failures.is_empty() {
+            return Err(Error::invalid(format!(
+                "GitHub rules would reject the branch of the release pull request: {}. {TAG_ONLY_ADVICE}",
+                failures.join("; ")
+            )));
+        }
+        Ok(format!("Verified no GitHub rule blocks pushing {branch}"))
+    }
+}
+
+impl PullRequests for GitHubReleaseHost {
+    fn find(&self, branch: &str, base: Option<&str>) -> Result<Vec<PullRequest>> {
+        let operation = "GitHub pull request lookup";
+        let (owner, _) = self.repository.split_once('/').unwrap_or_default();
+        let mut url = self.repository_url(&["pulls"], "")?;
+        url.query_pairs_mut()
+            .append_pair("state", "all")
+            .append_pair("head", &format!("{owner}:{branch}"))
+            .append_pair("sort", "created")
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "100");
+        if let Some(base) = base {
+            url.query_pairs_mut().append_pair("base", base);
+        }
+        let response = send(
+            self.request(self.client.get(url), &self.token()?)?,
+            operation,
+        )?;
+        if response.status() != StatusCode::OK {
+            return Err(Self::pull_request_refused(response, operation));
+        }
+        // An owner may have several repositories of one fork network, so the head names more than this one.
+        Ok(decode::<Vec<PullRequestResponse>>(response, operation)?
+            .into_iter()
+            .filter(|found| {
+                found.head.branch == branch
+                    && found.head.repo.as_ref().is_some_and(|repository| {
+                        repository.full_name.eq_ignore_ascii_case(&self.repository)
+                    })
+            })
+            .map(Into::into)
+            .collect())
+    }
+
+    fn create(&self, proposal: &Proposal) -> Result<PullRequest> {
+        let operation = "GitHub pull request creation";
+        let request = self
+            .client
+            .post(self.repository_url(&["pulls"], "")?)
+            .json(&json!({
+                "title": proposal.title,
+                "body": proposal.body,
+                "head": proposal.branch,
+                "base": proposal.base,
+            }));
+        let response = send(self.request(request, &self.token()?)?, operation)?;
+        if response.status() != StatusCode::CREATED {
+            return Err(Self::pull_request_refused(response, operation));
+        }
+        Ok(decode::<PullRequestResponse>(response, operation)?.into())
+    }
+}
+
 impl GitHubReleaseHost {
     /// Reads the repository rules that would reject pushing the release commit to `branch` or creating `tag`,
     /// without changing anything. Rules the token can always bypass are allowed.
@@ -743,30 +939,7 @@ impl GitHubReleaseHost {
     /// Classic branch protection is readable only with admin access, so a protected branch adds a warning.
     pub fn check_release_rules(&self, branch: &str, tag: Option<&str>) -> Result<Vec<String>> {
         let token = self.token()?;
-        let mut blocked = std::collections::BTreeMap::<u64, Vec<String>>::new();
-        for rule in self.read_list(&["rules", "branches"], branch, "", &token)? {
-            let kind = rule["type"].as_str().unwrap_or_default();
-            if BRANCH_BLOCKERS.contains(&kind) {
-                let id = rule["ruleset_id"]
-                    .as_u64()
-                    .ok_or_else(|| Error::invalid("GitHub branch rule has no ruleset ID"))?;
-                let types = blocked.entry(id).or_default();
-                if !types.iter().any(|known| known == kind) {
-                    types.push(kind.into());
-                }
-            }
-        }
-        let mut failures = Vec::new();
-        for (id, types) in blocked {
-            let ruleset = self.ruleset(id, &token)?;
-            if !bypassed(&ruleset) {
-                failures.push(format!(
-                    "branch {branch}: {} requires {}",
-                    ruleset_name(&ruleset, id),
-                    types.join(", ")
-                ));
-            }
-        }
+        let mut failures = self.branch_failures(branch, BRANCH_BLOCKERS, &token)?;
         let advice = if failures.is_empty() {
             String::new()
         } else {
@@ -799,6 +972,43 @@ impl GitHubReleaseHost {
             ));
         }
         Ok(report)
+    }
+
+    /// The rulesets of `branch` with any of the rules `blockers` that the token cannot bypass.
+    fn branch_failures(
+        &self,
+        branch: &str,
+        blockers: &[&str],
+        token: &SecretToken,
+    ) -> Result<Vec<String>> {
+        let mut blocked = std::collections::BTreeMap::<u64, Vec<String>>::new();
+        for rule in self.read_list(&["rules", "branches"], branch, "", token)? {
+            let kind = rule["type"].as_str().unwrap_or_default();
+            // A rule for checks can leave out new branches, and the branch of a release pull request is new.
+            let new_branch_allowed = blockers == NEW_BRANCH_BLOCKERS
+                && rule["parameters"]["do_not_enforce_on_create"].as_bool() == Some(true);
+            if blockers.contains(&kind) && !new_branch_allowed {
+                let id = rule["ruleset_id"]
+                    .as_u64()
+                    .ok_or_else(|| Error::invalid("GitHub branch rule has no ruleset ID"))?;
+                let types = blocked.entry(id).or_default();
+                if !types.iter().any(|known| known == kind) {
+                    types.push(kind.into());
+                }
+            }
+        }
+        let mut failures = Vec::new();
+        for (id, types) in blocked {
+            let ruleset = self.ruleset(id, token)?;
+            if !bypassed(&ruleset) {
+                failures.push(format!(
+                    "branch {branch}: {} requires {}",
+                    ruleset_name(&ruleset, id),
+                    types.join(", ")
+                ));
+            }
+        }
+        Ok(failures)
     }
 
     /// Reads the tag rulesets that would reject creating `tag`, for a channel build or a tag-only release,
@@ -1447,6 +1657,186 @@ mod tests {
     }
 
     #[test]
+    fn generated_notes_leave_release_pull_requests_out() {
+        let url = "https://github.com/owner/repository/pull";
+        let changelog =
+            "**Full Changelog**: https://github.com/owner/repository/compare/v0.0.1...v0.1.0";
+        let notes = format!(
+            "## What's Changed\n### Features\n* Add a thing by @dev in {url}/1\n### Other\n* Release 0.0.1 by @github-actions[bot] in {url}/2\n\n## New Contributors\n* @github-actions[bot] made their first contribution in {url}/2\n\n{changelog}"
+        );
+        assert_eq!(
+            without_release_pull_requests(&notes),
+            format!(
+                "## What's Changed\n### Features\n* Add a thing by @dev in {url}/1\n\n\n{changelog}"
+            )
+        );
+        // A release pull request alone leaves nothing, which the check for empty notes finds.
+        assert_eq!(
+            without_release_pull_requests(&format!(
+                "## What's Changed\n* Release 1.2.0-rc.1 by @dev in {url}/2\n\n{changelog}"
+            )),
+            changelog
+        );
+        // Other titles stay, with the notes exactly as GitHub wrote them.
+        let kept = format!(
+            "## What's Changed\n* Release notes by @dev in {url}/2\n* Release 1.2 by @dev in {url}/3\n\n\n{changelog}\n"
+        );
+        assert_eq!(without_release_pull_requests(&kept), kept);
+    }
+
+    #[test]
+    fn pull_requests_are_found_and_created_in_this_repository_only() -> Result {
+        let server = Server::new();
+        let path = "/repos/owner/repository/pulls";
+        let found = |number: u64, state: &str, merged: Option<&str>, repository: Value| {
+            json!({"number": number, "html_url": format!("https://github.com/owner/repository/pull/{number}"),
+                "state": state, "merged_at": merged,
+                "head": {"ref": "release/v1.2.0", "repo": repository}})
+        };
+        let this = json!({"full_name": "Owner/Repository"});
+        server.edit(|state| {
+            state.reads.insert(
+                path.into(),
+                (
+                    200,
+                    json!([
+                        found(5, "open", None, json!({"full_name": "owner/fork"})),
+                        found(4, "open", None, Value::Null),
+                        found(3, "open", None, this.clone()),
+                        found(2, "closed", None, this.clone()),
+                        found(1, "closed", Some("2026-11-11T00:00:00Z"), this.clone()),
+                    ]),
+                ),
+            )
+        });
+        let pull_requests = server.host().find("release/v1.2.0", Some("main"))?;
+        assert_eq!(
+            pull_requests
+                .iter()
+                .map(|found| (found.number, found.state))
+                .collect::<Vec<_>>(),
+            [
+                (3, PullRequestState::Open),
+                (2, PullRequestState::Closed),
+                (1, PullRequestState::Merged),
+            ]
+        );
+        assert_eq!(
+            server.edit(|state| state.read_queries.clone()),
+            [
+                "/repos/owner/repository/pulls?state=all&head=owner%3Arelease%2Fv1.2.0&sort=created&direction=desc&per_page=100&base=main"
+            ]
+        );
+        let proposal = Proposal {
+            branch: "release/v1.2.0".into(),
+            base: "main".into(),
+            commit: "a".repeat(40),
+            title: "Release 1.2.0".into(),
+            body: "Body.".into(),
+        };
+        let create = |status: u16, body: Value| {
+            server.edit(|state| state.created_pull_request = Some((status, body)));
+            PullRequests::create(&server.host(), &proposal)
+        };
+        let created = create(201, found(6, "open", None, this))?;
+        assert_eq!(created.url, "https://github.com/owner/repository/pull/6");
+        let request: Value =
+            serde_json::from_slice(&server.edit(|state| state.mutations[0].body.clone()))?;
+        assert_eq!(
+            request,
+            json!({"title": "Release 1.2.0", "body": "Body.", "head": "release/v1.2.0", "base": "main"})
+        );
+        for (status, message, fix) in [
+            (
+                403,
+                "GitHub Actions is not permitted to create or approve pull requests.",
+                "; allow GitHub Actions to create pull requests in the Actions settings of the repository",
+            ),
+            (
+                403,
+                "Resource not accessible by integration",
+                "; grant pull-requests: write to the release job",
+            ),
+        ] {
+            assert_eq!(
+                create(status, json!({"message": message}))
+                    .unwrap_err()
+                    .to_string(),
+                format!("GitHub pull request creation failed with HTTP {status}: {message}{fix}")
+            );
+        }
+        assert_eq!(
+            create(
+                422,
+                json!({"message": "Validation Failed", "errors": [{"message": "No commits"}]})
+            )
+            .unwrap_err()
+            .to_string(),
+            "GitHub pull request creation failed with HTTP 422: Validation Failed: No commits"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pull_request_checks_read_the_rules_and_permissions_that_apply() -> Result {
+        let server = Server::new();
+        let read = |path: &str, status: u16, body: Value| {
+            server.edit(|state| state.reads.insert(path.into(), (status, body)));
+        };
+        let permissions = "/repos/owner/repository/actions/permissions/workflow";
+        for allowed in [true, false] {
+            read(
+                permissions,
+                200,
+                json!({"can_approve_pull_request_reviews": allowed}),
+            );
+            assert_eq!(server.host().actions_create_pull_requests()?, Some(allowed));
+        }
+        read(permissions, 403, json!({"message": "Forbidden"}));
+        assert_eq!(server.host().actions_create_pull_requests()?, None);
+
+        let rules = "/repos/owner/repository/rules/branches/release/v1.2.0";
+        read(
+            "/repos/owner/repository/rulesets/1",
+            200,
+            json!({"name": "Branches", "current_user_can_bypass": "never"}),
+        );
+        // A new branch needs no pull request, and its checks only if their rule says so.
+        read(
+            rules,
+            200,
+            json!([
+                {"type": "pull_request", "ruleset_id": 1},
+                {"type": "required_status_checks", "ruleset_id": 1,
+                    "parameters": {"do_not_enforce_on_create": true}},
+            ]),
+        );
+        assert_eq!(
+            server.host().check_pull_request_rules("release/v1.2.0")?,
+            "Verified no GitHub rule blocks pushing release/v1.2.0"
+        );
+        read(
+            rules,
+            200,
+            json!([
+                {"type": "creation", "ruleset_id": 1},
+                {"type": "required_signatures", "ruleset_id": 1},
+                {"type": "required_status_checks", "ruleset_id": 1,
+                    "parameters": {"do_not_enforce_on_create": false}},
+            ]),
+        );
+        assert_eq!(
+            server
+                .host()
+                .check_pull_request_rules("release/v1.2.0")
+                .unwrap_err()
+                .to_string(),
+            "GitHub rules would reject the branch of the release pull request: branch release/v1.2.0: ruleset \"Branches\" requires creation, required_signatures, required_status_checks. A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn floating_tag_rules_also_block_moves() -> Result {
         let server = Server::new();
         let read = |path: &str, body: Value| {
@@ -1642,6 +2032,8 @@ mod tests {
         next_id: u64,
         reads: BTreeMap<String, (u16, Value)>,
         read_queries: Vec<String>,
+        /// The reply to a request for a pull request.
+        created_pull_request: Option<(u16, Value)>,
         /// The ID and tag of the release that GitHub lists as the latest, or none. By default it is the
         /// simulated release, when that is neither a draft nor a prerelease.
         latest: Option<Option<(u64, String)>>,
@@ -1921,6 +2313,11 @@ mod tests {
             path: request.target.clone(),
             body: request.body.clone(),
         });
+        if path == "/repos/owner/repository/pulls"
+            && let Some((status, body)) = &state.created_pull_request
+        {
+            return reply(*status, body.clone());
+        }
         if request.method == "POST" && suffix == "/generate-notes" {
             if let Some((status, body)) = &state.lookup_failure {
                 return Reply {

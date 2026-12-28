@@ -119,6 +119,21 @@ impl Server {
                         "Content-Type: application/json\r\n".into(),
                         serde_json::to_vec(&metadata.lock().unwrap()["run_artifacts"]).unwrap(),
                     )
+                } else if request.starts_with("POST ") && target.ends_with("/pulls") {
+                    // The created pull request is in later listings of the same path.
+                    let body = request.split_once("\r\n\r\n").unwrap().1;
+                    let proposal: Value = serde_json::from_str(body).unwrap();
+                    let created = json!({
+                        "number": 7, "html_url": "https://github.com/fixture/project/pull/7",
+                        "state": "open", "merged_at": null,
+                        "head": {"ref": proposal["head"], "repo": {"full_name": "fixture/project"}},
+                    });
+                    metadata.lock().unwrap()["reads"][target] = json!([created]);
+                    (
+                        "201 Created",
+                        "Content-Type: application/json\r\n".into(),
+                        serde_json::to_vec(&created).unwrap(),
+                    )
                 } else if let Some(read) = metadata.lock().unwrap()["reads"]
                     .get(target.split('?').next().unwrap_or_default())
                 {

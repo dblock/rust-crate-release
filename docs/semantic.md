@@ -15,6 +15,7 @@ workflow = "semantic"
 
 - rcr reads the commits since the highest stable `vX.Y.Z` tag.
 - **Without such a tag, the first version is `1.0.0`**, whatever the manifest says. For a published crate, tag the previous version first.
+- The commits of [release pull requests](cli.md#releases-through-pull-requests) are left out. rcr knows them by their subjects, so keep the title when you squash.
 - Releases run only from the default branch. [`branches`](cli.md#patch-branches) is rejected.
 - There is no next development version. Set `next-version` to `patch`, `minor` or `major` to have one.
 - You can give a stable version yourself. It must be higher than the previous release.

@@ -121,6 +121,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Generated SBOM", check_generated_sbom),
         ("GitHub-Only Lifecycle", check_github),
         ("GitHub-Only Actions", check_github_actions),
+        ("Release Through a Pull Request", check_release_pull_request),
         ("GitHub-Only Binary Workspace", check_binary),
         ("GitHub-Only Binary Actions", check_binary_actions),
         ("Renamed Binary Assets", check_renamed_assets),
@@ -2775,6 +2776,239 @@ fn check_github_actions(binary: &Path) -> Result {
     assert!(outputs.contains("checksum=\n"));
     assert!(outputs.contains("bundle="));
     git.assert_clean()?;
+    Ok(())
+}
+
+fn check_release_pull_request(binary: &Path) -> Result {
+    let fixture = github_project()?;
+    let root = fixture.root();
+    let git = Git::new(root, "master", "origin")?;
+    let temporary = fixture.temporary_directory();
+    let config = root.join("rcr.toml");
+    let settings = fs::read_to_string(&config)?;
+    // Without a GitHub repository there is nowhere to open a pull request.
+    fs::write(
+        &config,
+        format!(
+            "{}branch-updates = \"pull-request\"\n",
+            settings.replace("[\"github\"]", "[\"crates-io\"]")
+        ),
+    )?;
+    let refused = process(binary, root).arg("prepare").output()?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("branch-updates = \"pull-request\" requires github-repository"),
+        "{stderr}"
+    );
+    fs::write(
+        &config,
+        format!(
+            "{settings}branch-updates = \"pull-request\"\ngithub-repository = \"fixture/project\"\n"
+        ),
+    )?;
+    commit(root)?;
+    let source = git.inspect()?.head;
+    let refused = process(binary, root)
+        .arg("--test-host")
+        .arg(temporary.join("host"))
+        .arg("prepare")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("requires a loopback GitHub API for pull requests"),
+        "{stderr}"
+    );
+
+    let output = temporary.join("action-output");
+    fs::write(&output, "")?;
+    let api = artifacts::Server::new(Vec::new())?;
+    let pulls = "/repos/fixture/project/pulls";
+    api.metadata.lock().unwrap()["reads"] = serde_json::json!({
+        "/repos/fixture/project/branches/master": {"protected": true},
+        "/repos/fixture/project/rules/branches/master": [{"type": "pull_request", "ruleset_id": 7}],
+        "/repos/fixture/project/rulesets/7": {"name": "Main", "current_user_can_bypass": "never"},
+        pulls: [],
+    });
+    let invoke = |mode: &str| {
+        let mut command = process(binary, root);
+        command
+            .arg("--test-host")
+            .arg(temporary.join("host"))
+            .arg("--test-github-api")
+            .arg(&api.endpoint)
+            .args(["actions", mode])
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/master")
+            .env("GITHUB_REPOSITORY", "fixture/project")
+            .env("GITHUB_RUN_ID", "42")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("RUNNER_ENVIRONMENT", "github-hosted")
+            .env("RCR_DEFAULT_BRANCH", "master")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                "fixture/project/.github/workflows/release.yml@refs/heads/master",
+            )
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_STEP_SUMMARY", temporary.join("summary"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+        command
+    };
+    // The rule of the branch does not matter, since nothing pushes to it.
+    let checked = success(invoke("preflight").output()?)?;
+    let verified = [
+        "Verified the checkout is clean after setup",
+        "Skipped crates.io trusted publishing: GitHub-only publication",
+        "Skipped push access to master: the release updates it through a pull request",
+        "Verified the source commit is on the remote release branch",
+        "Verified no pull request of an earlier release waits for its merge",
+        "Verified 0.1.0 is higher than every release of the branch",
+        "Verified push access to tag v0.1.0",
+        "Verified no GitHub rule blocks pushing tag v0.1.0",
+        "Verified push access to release/v0.1.0",
+        "Verified no GitHub rule blocks pushing release/v0.1.0",
+    ];
+    let checks = checked["checks"].as_array().unwrap();
+    assert_eq!(checks[..10], verified.map(Value::from), "{checks:?}");
+    assert!(
+        checks[10]
+            .as_str()
+            .unwrap()
+            .starts_with("Warning: the token cannot read whether GitHub Actions may create"),
+        "{checks:?}"
+    );
+    assert!(
+        checks[10].as_str().unwrap().ends_with(
+            "A release with branch-updates = \"none\" pushes only its tag and needs no push to the branch"
+        ),
+        "{checks:?}"
+    );
+    assert_eq!(checks.len(), 11);
+    // The release needs to look for its pull request, also when no earlier one matters.
+    let read = api.metadata.lock().unwrap()["reads"]
+        .as_object_mut()
+        .unwrap()
+        .remove(pulls)
+        .unwrap();
+    let refused = invoke("preflight").output()?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("GitHub pull request lookup"), "{stderr}");
+    api.metadata.lock().unwrap()["reads"][pulls] = read;
+    let permissions = "/repos/fixture/project/actions/permissions/workflow";
+    api.metadata.lock().unwrap()["reads"][permissions] =
+        serde_json::json!({"can_approve_pull_request_reviews": false});
+    let refused = invoke("preflight").output()?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("GitHub Actions may not create pull requests in this repository"),
+        "{stderr}"
+    );
+    api.metadata.lock().unwrap()["reads"]
+        .as_object_mut()
+        .unwrap()
+        .remove(permissions);
+    let requests = std::mem::take(&mut *api.requests.lock().unwrap());
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
+
+    let prepared = success(invoke("prepare").output()?)?;
+    let directory = Path::new(prepared["bundle"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    let files = [
+        "release-fixture-0.1.0.bundle",
+        "source-inputs.json",
+        "release.json",
+        "execution.json",
+    ]
+    .into_iter()
+    .map(|name| Ok((name.into(), fs::read(directory.join(name))?)))
+    .collect::<Result<Vec<(String, Vec<u8>)>>>()?;
+    let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+    let release = || -> Result<Value> {
+        fs::write(&output, "")?;
+        success(
+            invoke("release")
+                .arg("--test-artifact-api")
+                .arg(&server.endpoint)
+                .env("RCR_ARTIFACT_ID", "123")
+                .output()?,
+        )
+    };
+    let completed = release()?;
+    assert_eq!(completed["commit"], prepared["commit"]);
+    let url = "https://github.com/fixture/project/pull/7";
+    assert_eq!(completed["pull_request"], url);
+    let tag = git.remote_tag("v0.1.0")?;
+    assert_eq!(tag.as_deref(), completed["commit"].as_str());
+    assert_eq!(git.remote_head()?, source);
+    let outputs = fs::read_to_string(&output)?;
+    assert!(
+        outputs.contains(&format!("pull-request={url}\n")),
+        "{outputs}"
+    );
+    assert!(
+        fs::read_to_string(temporary.join("summary"))?.contains(&format!("Pull request: {url}"))
+    );
+    let created = || {
+        std::mem::take(&mut *api.requests.lock().unwrap())
+            .into_iter()
+            .filter(|request| !request.starts_with("GET "))
+            .collect::<Vec<_>>()
+    };
+    let requests = created();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let proposal: Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1)?;
+    assert_eq!(proposal["title"], "Release 0.1.0");
+    assert_eq!(proposal["head"], "release/v0.1.0");
+    assert_eq!(proposal["base"], "master");
+
+    // A rerun of the release finds the pull request, and opens no other.
+    let completed = release()?;
+    assert_eq!(completed["pull_request"], url);
+    assert!(created().is_empty());
+    let outputs = fs::read_to_string(&output)?;
+    assert!(outputs.contains(&format!("pull-request={url}\n")));
+
+    // So does its preflight, which leaves the checkout alone.
+    let head = git.inspect()?.head;
+    let checked = success(invoke("preflight").output()?)?;
+    let checks = checked["checks"].to_string();
+    assert!(
+        checks.contains("Reusing the existing release v0.1.0 of this commit"),
+        "{checks}"
+    );
+    assert_eq!(git.inspect()?.head, head);
+
+    // The next release waits for it, before anything is prepared, also without a version.
+    commit_empty(root, "Next")?;
+    let refused = invoke("preflight").output()?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!("the last release 0.1.0 is still open: {url}")),
+        "{stderr}"
+    );
+    let refused = invoke("preflight").env("RCR_VERSION", "0.2.0").output()?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!("the last release 0.1.0 is still open: {url}")),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+fn commit_empty(root: &Path, message: &str) -> Result {
+    for args in [
+        vec!["commit", "--allow-empty", "-m", message],
+        vec!["push", "origin", "master"],
+    ] {
+        let output = Command::new("git").args(args).current_dir(root).output()?;
+        assert!(output.status.success());
+    }
     Ok(())
 }
 

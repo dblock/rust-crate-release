@@ -189,7 +189,7 @@ impl PrereleaseChannel {
             return Ok(existing);
         }
         let base = match updates {
-            BranchUpdates::Push => manifest.clone(),
+            BranchUpdates::Push | BranchUpdates::PullRequest => manifest.clone(),
             BranchUpdates::None => match repository.highest_stable_release(None)? {
                 Some(released) if *manifest <= released => next_patch(&released)?,
                 _ => manifest.clone(),

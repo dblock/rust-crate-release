@@ -104,7 +104,7 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `manifest` | Release another package, such as `"crates/widget/Cargo.toml"`. It needs an explicit version. |
 | `crates` | Release [several crates](#several-crates-per-release) together. |
 | `next-version` | Choose the next development version: `patch` (default), `minor`, `major`, `disabled` or a higher exact version. With `branch-updates = "none"`, only `disabled`, its default. |
-| `branch-updates` | `push` (default) pushes the release commit and the next development version to the branch. `none` makes a [tag-only release](#tag-only-releases). |
+| `branch-updates` | `push` (default) pushes the release commit and the next development version to the branch. `pull-request` brings them there with a [pull request](#releases-through-pull-requests). `none` makes a [tag-only release](#tag-only-releases). |
 | `changelog` | Set the changelog path, inside the Git root and without symbolic links. |
 | `changelog-format` | `automatic` (default), `keep-a-changelog`, `intridea`, `disabled` or [`github-release-notes`](changelogs.md#github-release-notes). |
 | `placeholder`, `sections` | Customize the [changelog](changelogs.md) template. |
@@ -166,9 +166,35 @@ No changelog is required. With `automatic`, rcr detects Keep a Changelog or Intr
 
 A new version must also be higher than every release on the history of the remote release branch, including prereleases and releases made after the commit that you release, in the order of Semantic Versioning. A maintenance branch can therefore release an older line, and a [rerun of a release](recovery.md) whose tag exists is allowed. A tag that only your checkout has counts too, such as one that `rcr prepare` left. A channel build is compared with stable releases only, so after `v0.2.0-rc.1` a `next` build of `0.2.0` is allowed. This needs full Git history.
 
+### Releases Through Pull Requests
+
+From 0.9.0, a release can bring its commits to the branch with a pull request. Use this when the rules of the branch refuse a direct push, for example because they require pull requests:
+
+```toml
+branch-updates = "pull-request"
+```
+
+rcr makes the release commit and the tag as usual, but pushes only the tag, and publishes from the tagged commit. After verification, it opens one pull request, `Release X.Y.Z`, with the release commit and the next development version. Review and merge it like any other, with a merge commit, a squash or a rebase. [Actions needs permission to open it](actions.md#release-through-a-pull-request).
+
+- The pull request comes from the branch `release/vX.Y.Z`. rcr never forces it, and no release runs from it. A branch named exactly `release` blocks it, because Git cannot have both.
+- **The branch has the old version and changelog until you merge.** The next release from the branch stops until then, also when the pull request is missing or was closed. The error names the pull request, or says how to open it. If you closed it, reopen and merge it, or merge the release tag into the branch.
+- A new [channel build](#pre-release-channels) stops while the pull request is open. A rerun still finishes an existing build.
+- The branch may move during the release. If its changelog changed after the released commit, rcr warns in the log and in the pull request, because a new entry can end up in the released section. Move the entry before you merge.
+- If the pull request conflicts with later changes, resolve the conflict in it.
+- If the pull request cannot be opened, the run fails after publication and says what to change. [Run the release again](recovery.md#finish-a-release-through-a-pull-request) to open it.
+- Without a release commit and a next version, no pull request is opened.
+
+The release commit has a `Branch-Updates: pull-request` trailer. A squash or rebase merge leaves that commit out of the history of the branch, so the trailer tells rcr that the release belongs there, also after you change the setting.
+
+Cut a [maintenance branch](#patch-branches) from a release tag, or before the commit that the next line was released from. Otherwise it also counts that release as its own.
+
+[Semantic releases](semantic.md) leave the commits of release pull requests out of the notes and the next version. [GitHub release notes](changelogs.md#github-release-notes) leave out the pull requests.
+
+`rcr release` on your own machine opens the pull request with your GitHub login. `rcr prepare` pushes and opens nothing.
+
 ### Tag-Only Releases
 
-From 0.9.0, a release can push only its tag. Use this when the rules of the branch refuse a direct push, for example because they require pull requests:
+From 0.9.0, a release can push only its tag. Use this when the rules of the branch refuse a direct push and you change the version and changelog in your own pull requests, or when Actions may not [open one](#releases-through-pull-requests):
 
 ```toml
 branch-updates = "none"
@@ -288,7 +314,7 @@ To release a patch from a maintenance branch, list the exact branch names:
 branches = ["main", "1-2-stable"]
 ```
 
-The list replaces the default, so include the default branch. Commit the setting on every branch you release from, since rcr reads `rcr.toml` from the checkout. The release runs from the checked-out branch, which must be listed and match the remote. The commit, tag and next version go to that branch only.
+The list replaces the default, so include the default branch. Commit the setting on every branch you release from, since rcr reads `rcr.toml` from the checkout. The release runs from the checked-out branch, which must be listed and match the remote. The commit, tag and next version go to that branch only, or its [pull request](#releases-through-pull-requests) does.
 
 A GitHub Release from a branch other than the default is not marked latest. If that branch is your newest line, mark it on GitHub yourself. A rerun of that release removes the mark, so set it again afterward. Semantic releases do not accept `branches`, because commit history could select a version of a newer line. In Actions, [dispatch the workflow from the branch](actions.md#release-a-patch-from-a-maintenance-branch).
 

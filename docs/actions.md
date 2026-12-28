@@ -59,9 +59,23 @@ In **Settings > Environments**, create `release` and allow deployments from your
 
 The workflow pushes a release commit and `vX.Y.Z` tag, then a development commit, with no pull request. With [`floating-tags`](cli.md#floating-tags), it also force-pushes `vX` or `vX.Y`. Your branch and tag rules must allow these, because `contents: write` does not bypass them.
 
-**A default branch that requires pull requests blocks the release push.** With no bypass actors, either use a [tag-only release](cli.md#tag-only-releases), which never pushes to the branch, or remove that requirement, which also lets other writers push directly. Keep force-push and deletion protections. Status check, signing, push restriction and tag rules must also allow the release commits and tags. Check this before releasing: a crate can be published before a blocked push fails. rcr never changes repository protections.
+**A default branch that requires pull requests blocks the release push.** Without a bypass for the workflow, there are two ways to keep the requirement. [Release through a pull request](#release-through-a-pull-request), or use a [tag-only release](cli.md#tag-only-releases), which leaves the branch alone. You can also remove the requirement, which lets other writers push directly too. Keep force-push and deletion protections. Status check, signing, push restriction and tag rules must also allow the release commits and tags. Check this before releasing: a crate can be published before a blocked push fails. rcr never changes repository protections.
 
 Organization policies must allow the workflow and its actions. No Cargo token secret, personal access token or `secrets: inherit` is needed.
+
+### Release Through a Pull Request
+
+With [`branch-updates = "pull-request"`](cli.md#releases-through-pull-requests) in `rcr.toml`, the workflow pushes only the tag, and opens a pull request for the version and changelog:
+
+1. Grant `pull-requests: write` in your release workflow, beside the other permissions.
+2. In **Settings > Actions > General**, turn on **Allow GitHub Actions to create and approve pull requests**. An organization can forbid it.
+3. Run the workflow as usual, then review and merge the pull request `Release X.Y.Z`.
+
+Your rules must still allow the workflow to create the tag and `release/` branches. When a rule requires status checks on `release/` branches, turn on **Do not require status checks on creation** in it.
+
+**GitHub holds the CI of this pull request**, because the job's token opens it, until someone approves its runs.
+
+If your organization does not let Actions create pull requests, use a [tag-only release](cli.md#tag-only-releases), which needs neither the permission nor the setting.
 
 ## Configure the crates.io Publisher
 
@@ -124,7 +138,7 @@ jobs:
 | `setup-command`, `validate-command`, `test-command`, `prepare-command`, `publish-command`, `bump-command`, `success-command`, `failure-command` | Empty | [Project commands](#customize-release-phases). |
 | `runner-command` | Empty | A [project runner](cli.md#project-runners). |
 
-The outputs are `version` and `verification`, a JSON value.
+The outputs are `version`, `verification`, a JSON value, and `pull-request`, the URL of the release pull request if there is one.
 
 The job runs on a GitHub-hosted runner, in the `release` environment, with full history, a separate checkout of rcr and one run at a time per repository, without cancellation. GitHub keeps one pending run per concurrency group, so a third dispatch replaces the waiting one. Channel builds from `workflow_run` queue apart. It runs only for a manual dispatch from the default branch or a [listed branch](cli.md#patch-branches), or for a [channel build](#pre-release-channel-builds).
 
@@ -135,6 +149,7 @@ The job runs on a GitHub-hosted runner, in the `release` environment, with full 
 | `id-token: write` | Publish to crates.io with OIDC, and sign [attestations](#attest-build-provenance). |
 | `attestations: write` | Only with [`attestations`](#attest-build-provenance). |
 | `packages: write` | Only for [images on `ghcr.io`](#publish-container-images). |
+| `pull-requests: write` | Only to [release through a pull request](#release-through-a-pull-request). |
 
 The reusable workflow declares no permissions, so its job gets exactly what your caller grants. Grant no more than you need. The composite action supplies the GitHub token during preparation as well as publication, **so preparation commands and hooks can read it**.
 
@@ -290,7 +305,9 @@ With [`branch-updates = "none"`](cli.md#tag-only-releases), the version can come
 | Authentication fails | Check that the crate exists, its publisher matches your repository, `release.yml` and `release`, and the job has `id-token: write`. |
 | Stored-token guard fails | Remove `CARGO_REGISTRY_TOKEN` and authentication actions from the job. |
 | Artifact verification fails | Check `actions: read` and the upload step. Do not bypass verification. |
-| Git push fails after publication | Check crates.io and remote tags before retrying, and your [branch rules](#configure-github). A [tag-only release](cli.md#tag-only-releases) needs no push to the branch. |
+| Git push fails after publication | Check crates.io and remote tags before retrying, and your [branch rules](#configure-github). A release [through a pull request](#release-through-a-pull-request) or with [only a tag](cli.md#tag-only-releases) needs no push to the branch. |
+| Release pull request cannot be opened | The version is published. Fix the [permission or setting](#release-through-a-pull-request) that the error names, then [run it again](recovery.md#finish-a-release-through-a-pull-request). |
+| Last release has an open pull request | Merge it, then release again. |
 | Formatting, tests or packaging fail | Read the command's output. Check the lockfile and required tools and libraries. |
 | Run looks stuck | Builds and validation can take minutes, and command output may appear only at the end. Do not start a second release. |
 | `not_visible` | Wait, then [verify](recovery.md#verify-without-publishing). Do not upload again. |
@@ -333,7 +350,7 @@ jobs:
         uses: dblock/rust-crate-release@v0.8.0
 ```
 
-Add setup before the last step. The action has no `tool-ref`, `runs-on`, `container`, `system-setup-command` or `git-user-*` inputs, and adds `root` (default `.`). Its outputs are `name`, `version`, `archive`, `checksum` and `verification`. Keep the package inside its Git root, with no untracked tooling in the checkout.
+Add setup before the last step. The action has no `tool-ref`, `runs-on`, `container`, `system-setup-command` or `git-user-*` inputs, and adds `root` (default `.`). Its outputs are `name`, `version`, `archive`, `checksum`, `verification` and `pull-request`. Keep the package inside its Git root, with no untracked tooling in the checkout.
 
 The action installs the Rust toolchain with rustfmt and Clippy, caches Cargo dependencies and builds rcr from source. Your project must build with that toolchain. Packaging checks run offline, so custom validators must fetch dependencies and tools first.
 
@@ -463,6 +480,7 @@ Every run, also a dry run, checks these after setup and before preparation, with
 - **Push access:** `git push --dry-run` to the release branch fails without `contents: write`, or if the branch moved since dispatch.
 - **Repository rules:** rcr reads the [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) of the release branch and `vX.Y.Z` tag. Branch rules that require pull requests, status checks, signed commits, deployments or a merge queue, or restrict updates, fail. So do tag rules that restrict creation or require signatures. With [`floating-tags`](cli.md#floating-tags), rules that restrict updates or force pushes on those tags fail too. Rules the token can bypass pass. Other rules, such as commit message, author email, file path and linear history, are not checked.
 - **Tag-only releases:** with [`branch-updates = "none"`](cli.md#tag-only-releases), rcr checks that a version is given and that the changelog has its dated section, and checks push access and rules for the tag instead of the branch. It also checks that the source commit is in the history of the remote branch, and that a new version is higher than every release of the branch.
+- **Releases through pull requests:** with [`branch-updates = "pull-request"`](cli.md#releases-through-pull-requests), rcr checks the source commit, the version and the tag in the same way, and push access and rules for the `release/` branch. It stops when the pull request of the last release is not merged, or when the token cannot read pull requests. The token usually cannot read whether Actions may create pull requests. rcr then warns, so check the setting yourself.
 
 The check reads the rules of the repository that dispatched the run. Classic branch protection needs admin access to read, so it only adds a warning. The check cannot confirm that the publisher belongs to this crate or that crates.io will accept the archive. A semantic release without a `version` input skips tag rules.
 

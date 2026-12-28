@@ -46,6 +46,7 @@ Recovery
 - Reconcile real outputs, not completion flags. Never auto-load diagnostic state.
 - Never overwrite published versions or release tags, retry ambiguous uploads, rewind history or discard unrelated changes.
 - The only moved tags are the opt-in `floating-tags`: `vX` and `vX.Y` of a stable release, never backwards, with a leased force push after hosting.
+- With `branch-updates = "pull-request"`, never push to the release branch or force a `release/` branch.
 - Source inputs are immutable and bound to the same GitHub run and attempt.
 - Verify against the released version and archive after next-development edits, without reading the current manifest.
 

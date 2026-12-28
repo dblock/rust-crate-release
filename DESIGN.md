@@ -48,6 +48,10 @@ Each workflow resolves one changelog provider for preparation and next developme
 
 `PrereleaseChannel::next_build` selects the version for the release, `rcr channel` and `rcr set-version`. With `branch-updates = "none"`, `ReleaseRepository::highest_stable_release` finds the release that the version is compared with. A stable release can appear between a job that builds files and the job that releases them. So an exact version is also accepted when it was the next build before the latest releases.
 
+## Releases Through Pull Requests
+
+[Releases through pull requests](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#releases-through-tags-and-pull-requests) follow the common design. They push the tag and find the releases of the branch with the code of a tag-only release, and differ in what comes after publication. The `pull_request` module only finds and opens pull requests, so another host can implement `PullRequests`.
+
 ## Container Images
 
 The `container` module implements [container publishing](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#container-images) in three independent parts. The archive reader takes a `docker save` file, from the classic or the OCI layout, and checks every layer against the digests in the image configuration. The registry client logs in with a token or Basic challenge and sends credentials only to the registry origin and its token realm. The tag rules choose the tags of a version.

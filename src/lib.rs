@@ -17,6 +17,7 @@ pub mod hosting;
 mod http;
 pub mod markdown;
 pub mod package;
+pub mod pull_request;
 pub mod registry;
 mod release;
 pub mod semantic;

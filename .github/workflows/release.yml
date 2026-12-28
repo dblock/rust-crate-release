@@ -109,6 +109,9 @@ on:
       verification:
         description: JSON verification result
         value: ${{ jobs.release.outputs.verification }}
+      pull-request:
+        description: URL of the pull request that brings the release to its branch, with branch-updates = "pull-request"
+        value: ${{ jobs.release.outputs.pull-request }}
 
 # No permissions block: the job uses exactly what the caller grants, so `attestations` can add
 # `attestations: write` without breaking callers that leave it off.
@@ -136,6 +139,7 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       verification: ${{ steps.release.outputs.verification }}
+      pull-request: ${{ steps.release.outputs.pull-request }}
     steps:
       - name: Keep Container Search Path
         if: inputs.container != ''

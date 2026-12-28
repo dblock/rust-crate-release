@@ -315,6 +315,12 @@ pub(crate) fn run(
         record(attestation)?;
     }
     let mut completed = crate::cli::run_with(command, configure)?;
+    // A project runner can also use pull requests without the setting.
+    if matches!(mode, ActionCommand::Release)
+        && let Some(pull_request) = completed.get("pull_request")
+    {
+        output("pull-request", pull_request.as_str().unwrap_or(""))?;
+    }
     if let Some(mut attestation) = attestation {
         let subjects = attestation_subjects(&config, &completed)?;
         if !subjects.is_empty() {
@@ -651,6 +657,15 @@ pub(crate) fn verify_attestations(
     )
 }
 
+/// The GitHub repository of this run, or its simulation.
+fn github(cli: &Cli) -> Result<crate::hosting::GitHubReleaseHost> {
+    let repository = environment("GITHUB_REPOSITORY")?;
+    match &cli.test_github_api {
+        Some(endpoint) => crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint),
+        None => crate::hosting::GitHubReleaseHost::new(repository),
+    }
+}
+
 /// Checks what the release needs from GitHub and the registry before any edit, push, or publication.
 fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Result<Value> {
     use crate::cli::Mode;
@@ -672,7 +687,16 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
                 channel.name()
             )
         });
-        return channel_preflight(cli, root, config, &git, &channel, &request, checks);
+        let selected = crate::cli::channel_command(root, config, &request, false);
+        // As in the release, an existing build does not wait for the pull request of the last release.
+        if config.branch_updates == BranchUpdates::PullRequest
+            && !selected
+                .as_ref()
+                .is_ok_and(|selected| selected["existing"].as_bool() == Some(true))
+        {
+            pull_requests(github(cli)?, &branch).check_channel(&git)?;
+        }
+        return channel_preflight(cli, &git, &channel, &selected?, checks);
     }
     let explicit = std::env::var("RCR_VERSION")
         .ok()
@@ -684,8 +708,7 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
             })
         })
         .transpose()?;
-    let tag_only = config.branch_updates == BranchUpdates::None;
-    if tag_only && matches!(config.workflow, Mode::Numeric) {
+    if config.branch_updates == BranchUpdates::None && matches!(config.workflow, Mode::Numeric) {
         let version = explicit
             .as_ref()
             .ok_or_else(crate::engine::missing_version)?;
@@ -696,10 +719,10 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     } else {
         trusted_publishing(cli, publish_command)?
     });
-    if !tag_only {
+    if config.branch_updates == BranchUpdates::Push {
         checks.push(git.check_push()?);
     }
-    let version = match explicit {
+    let version = match explicit.clone() {
         Some(version) => Some(version),
         None if matches!(config.workflow, Mode::Numeric) => {
             let manifest = root.join(&config.manifest);
@@ -712,11 +735,7 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         }
         None => None,
     };
-    let repository = environment("GITHUB_REPOSITORY")?;
-    let host = match &cli.test_github_api {
-        Some(endpoint) => crate::hosting::GitHubReleaseHost::for_test_server(repository, endpoint)?,
-        None => crate::hosting::GitHubReleaseHost::new(repository)?,
-    };
+    let host = github(cli)?;
     // Prereleases never move floating tags.
     let floating: Vec<String> = version
         .as_ref()
@@ -731,8 +750,32 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
         })
         .collect();
     let tag = version.as_ref().map(|version| format!("v{version}"));
-    if tag_only {
-        checks.extend(tag_only_checks(root, &git, &host, version.as_ref())?);
+    let pull_requests = match config.branch_updates {
+        BranchUpdates::PullRequest => Some(pull_requests(github(cli)?, &branch)),
+        BranchUpdates::Push | BranchUpdates::None => None,
+    };
+    let tag_only = TagOnlyRelease {
+        version: version.as_ref(),
+        explicit: explicit.as_ref(),
+        pull_requests: pull_requests.as_ref(),
+    };
+    if let Some(pull_requests) = &pull_requests {
+        checks.push(format!(
+            "Skipped push access to {branch}: the release updates it through a pull request"
+        ));
+        checks.extend(tag_only_checks(&git, &host, &tag_only)?);
+        checks.extend(pull_request_checks(
+            &git,
+            &host,
+            pull_requests,
+            version.as_ref(),
+        )?);
+    } else if config.branch_updates == BranchUpdates::None {
+        checks.push(
+            "Skipped branch checks: a release with branch-updates = \"none\" pushes only its tag"
+                .into(),
+        );
+        checks.extend(tag_only_checks(&git, &host, &tag_only)?);
     } else {
         checks.extend(host.check_release_rules(&branch, tag.as_deref())?);
     }
@@ -770,40 +813,69 @@ fn dated_changelog(
     )))
 }
 
-/// Checks the tag of a release with `branch-updates = "none"`, which pushes nothing else.
+fn pull_requests(
+    host: crate::hosting::GitHubReleaseHost,
+    branch: &str,
+) -> crate::pull_request::ReleasePullRequests {
+    crate::pull_request::ReleasePullRequests {
+        provider: Arc::new(host),
+        base: branch.into(),
+    }
+}
+
+/// The releases that the preflight of a release that pushes only its tag looks for.
+struct TagOnlyRelease<'a> {
+    /// The given version, or the one of the manifest in the numeric workflow.
+    version: Option<&'a semver::Version>,
+    explicit: Option<&'a semver::Version>,
+    pull_requests: Option<&'a crate::pull_request::ReleasePullRequests>,
+}
+
+/// Checks the source and the tag of a release that does not push to its branch.
 fn tag_only_checks(
-    root: &Path,
     git: &Git,
     host: &crate::hosting::GitHubReleaseHost,
-    version: Option<&semver::Version>,
+    release: &TagOnlyRelease,
 ) -> Result<Vec<String>> {
-    let mut checks = vec![
-        "Skipped branch checks: a release with branch-updates = \"none\" pushes only its tag"
-            .to_owned(),
-    ];
-    if crate::command::text(crate::command::run(
-        root,
-        "git",
-        &["rev-parse", "--is-shallow-repository"],
-    )?)? != "false"
-    {
+    let state = git.inspect()?;
+    if state.shallow {
         return Err(Error::invalid("release requires full Git history"));
     }
-    let head = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
-    let source = git.branch_commit(&head)?;
-    if !git.contains(&source, &git.remote_head()?)? {
+    // The branch has a release commit itself when its pull request was merged without a next version.
+    let source = if git.contains(&state.head, &state.remote_head)? {
+        state.head.clone()
+    } else {
+        git.branch_commit(&state.head)?
+    };
+    if !git.contains(&source, &state.remote_head)? {
         return Err(crate::engine::source_not_on_branch());
     }
-    checks.push("Verified the source commit is on the remote release branch".into());
-    let Some(version) = version else {
+    let mut checks = vec!["Verified the source commit is on the remote release branch".into()];
+    // Nothing here changes the checkout, not even its tags.
+    let released = match (release.pull_requests, release.version) {
+        (Some(_), _) => crate::engine::released_through_pull_request(
+            git,
+            release.explicit,
+            release.version,
+            &state,
+        )?
+        .is_some(),
+        (None, Some(version)) => git.find_release(version, &source)?.is_some(),
+        (None, None) => false,
+    };
+    if let Some(pull_requests) = release.pull_requests
+        && !released
+    {
+        pull_requests.check_merged(git)?;
+        checks.push("Verified no pull request of an earlier release waits for its merge".into());
+    }
+    let Some(version) = release.version else {
         // The dry run pushes nothing, so any unused name checks access.
         git.check_tag_push("v0.0.0-preflight")?;
         checks.push("Verified push access to release tags".into());
         return Ok(checks);
     };
     let tag = format!("v{version}");
-    // Nothing here changes the checkout, not even its tags.
-    let released = git.find_release(version, &source)?.is_some();
     match git.remote_tag(&tag)? {
         Some(_) if released => {
             checks.push(format!("Reusing the existing release {tag} of this commit"));
@@ -823,6 +895,39 @@ fn tag_only_checks(
             checks.push(host.check_tag_rules(&tag)?);
         }
     }
+    Ok(checks)
+}
+
+/// Checks the branch and the permissions of the pull request that a release opens after publication.
+fn pull_request_checks(
+    git: &Git,
+    host: &crate::hosting::GitHubReleaseHost,
+    pull_requests: &crate::pull_request::ReleasePullRequests,
+    version: Option<&semver::Version>,
+) -> Result<Vec<String>> {
+    use crate::hosting::TAG_ONLY_ADVICE;
+    let head = match version {
+        Some(version) => crate::pull_request::release_branch(version),
+        // The version comes later, so this stands for the branch of any release.
+        None => "release/v0.0.0-preflight".into(),
+    };
+    // The release looks for its pull request only after publication, so find out now whether it can.
+    pull_requests.provider.find(&head, None)?;
+    let mut checks = vec![
+        git.check_pull_request_push(&head)?,
+        host.check_pull_request_rules(&head)?,
+    ];
+    checks.push(match host.actions_create_pull_requests()? {
+        Some(true) => "Verified GitHub Actions may create pull requests".into(),
+        Some(false) => {
+            return Err(Error::invalid(format!(
+                "GitHub Actions may not create pull requests in this repository; allow it in the Actions settings of the repository. {TAG_ONLY_ADVICE}"
+            )));
+        }
+        None => format!(
+            "Warning: the token cannot read whether GitHub Actions may create pull requests; allow it in the Actions settings of the repository, or the pull request fails after publication. {TAG_ONLY_ADVICE}"
+        ),
+    });
     Ok(checks)
 }
 
@@ -847,14 +952,11 @@ fn trusted_publishing(cli: &Cli, publish_command: bool) -> Result<String> {
 /// A channel build pushes only a new tag, so after the crates.io check only the tag matters.
 fn channel_preflight(
     cli: &Cli,
-    root: &Path,
-    config: &crate::cli::Configuration,
     git: &Git,
     channel: &crate::channel::PrereleaseChannel,
-    request: &crate::cli::VersionRequest,
+    selected: &Value,
     mut checks: Vec<String>,
 ) -> Result<Value> {
-    let selected = crate::cli::channel_command(root, config, request, false)?;
     let tag = selected["tag"]
         .as_str()
         .ok_or_else(|| Error::invalid("missing channel build tag"))?

@@ -39,6 +39,11 @@ generated-files = ["src/**", "data/**"]
 
 A `ReleaseRepository` of your own numbers channel builds from releases, with `BranchUpdates::None`, only after you implement `highest_stable_release`. The default fails.
 
+[#103](https://github.com/dblock/rust-crate-release/pull/103) can [release through a pull request](docs/cli.md#releases-through-pull-requests) with `branch-updates = "pull-request"`. Nothing changes without that line, except in these cases:
+
+- GitHub release notes and semantic releases leave out release pull requests, which rcr knows by the title `Release X.Y.Z`.
+- In the Rust API, `ReleaseComponents` has the new field `pull_requests`, so struct literals add it. `Phase` has the new value `PullRequest`, so an exhaustive `match` handles it.
+
 ## 0.7.0 to 0.8.0
 
 [#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.
