@@ -364,6 +364,8 @@ validation = [["cargo", "test", "--locked", "--workspace"]]
 
 The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every preparation, build and package command gets it, set to the committer time of the source commit, also in a rerun. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
 
+GitHub changes some asset names during the upload, such as `My App.zip` to `My.App.zip`. rcr refuses them before it publishes anything. Use ASCII letters, digits, `.`, `-`, `_`, `+` and `@`, without a dot at the start or end or two in a row.
+
 The check command must test the retained files, not rebuild them or use the originals:
 
 | Argument | Variable | Value |

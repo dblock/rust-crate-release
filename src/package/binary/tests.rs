@@ -48,6 +48,20 @@ fn binary_inventories_never_cross_the_cargo_publication_boundary() {
 }
 
 #[test]
+fn asset_names_that_github_keeps_are_accepted() {
+    for name in [
+        "SHA256SUMS",
+        "product-1.2.3+build.5-x86_64.tar.gz",
+        "_product.zip",
+        "avr-gcc@9-9.5.0_2.arm64_golden_gate.bottle.tar.gz",
+        "-product_",
+        "+",
+    ] {
+        kept_by_github(name).unwrap();
+    }
+}
+
+#[test]
 fn inventories_reject_traversal_duplicate_reserved_names_and_changed_retained_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = inventory(directory.path());
@@ -65,6 +79,30 @@ fn inventories_reject_traversal_duplicate_reserved_names_and_changed_retained_fi
         invalid["assets"][0]["filename"] = json!(name);
         fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(Artifact::open_assets(&path).is_err(), "{name}");
+    }
+    for name in [
+        "",
+        "..",
+        "My App.zip",
+        "app(1).zip",
+        "app~1.zip",
+        "\u{e9}t\u{e9}.zip",
+        ".hidden.zip",
+        "app.",
+        "app..zip",
+    ] {
+        let mut renamed = valid.clone();
+        fs::write(directory.path().join("retained"), b"retained").unwrap();
+        renamed["assets"][0] =
+            json!({"filename": name, "size": 8, "checksum": checksum(b"retained")});
+        fs::write(&path, serde_json::to_vec(&renamed).unwrap()).unwrap();
+        let error = Artifact::open_assets(&path).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "GitHub would change the release asset name {name:?}"
+            )),
+            "{error}"
+        );
     }
     let mut duplicate = valid.clone();
     let record = duplicate["assets"][0].clone();

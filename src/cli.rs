@@ -3196,6 +3196,14 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("inside the repository"), "{error}");
+        for name in ["release..json", "release."] {
+            let error = load(&format!(
+                "destinations = [\"crates-io\", \"github\"]\nsbom = \"target/{name}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("GitHub would change"), "{error}");
+        }
         Ok(())
     }
 
