@@ -304,7 +304,7 @@ pattern = 'widget = "([^"]+)"'
 
 A pattern that matches nothing stops the release. Files are relative paths without `.` or `..`, and tracked by Git. `^` and `$` match at line ends, also with CRLF. The group must take part in every match and should capture the whole version, so that running again changes nothing. A match in a file in `.github/workflows` stops the release, also in a dry run, because the token of a workflow cannot push a change to it. Edits happen before `prepare-command` and `bump-command` and are committed with that step.
 
-When the same version is in many files, `file` can be a glob:
+When the same version is in many files, `file` can be a [glob](#file-globs):
 
 ```toml
 [[version-references]]
@@ -312,19 +312,29 @@ file = "**/package.json"
 pattern = '^  "version": "([^"]+)"'
 ```
 
-- `*` and `?` stop at `/`. `**` matches any number of directories, and must stand alone between slashes. `[ab]` and `{a,b}` work too. An existing file with exactly that name is not a glob.
-- Only files that Git tracks match, so `target/` and `node_modules/` stay out. A file that a hook deletes does not match, and neither does one that it adds or renames, so the hook must set the version in that file. A symlink that matches stops the release.
+- Only files that Git tracks match, so `target/` and `node_modules/` stay out. A file that a hook deletes does not match, and neither does one that it adds or renames, so the hook must set the version in that file.
 - Every matching file with a match of the pattern gets the version. The others are skipped, such as a `package.json` without a version, or a file that is not UTF-8 text.
-- A glob without a file, or without a match in any file, stops the release.
+- A glob without a match of the pattern in any file stops the release.
 - `**/*.md` also matches your changelog and upgrade guides, which name old versions. Choose a glob and a pattern that leave them alone.
 
 Because files are skipped, a glob cannot prove that every file is covered. The output of a release or a [dry run](actions.md#dry-run-a-release) names the files that were set and the ones that were skipped. Use one entry per file when each of them must have the version.
+
+### File Globs
+
+These settings accept globs, with the same rules: `file` of a reference, `generated-files`, `assets`, `images`, and `artifact` and `asset` of a download.
+
+- `*` and `?` match inside one part of a path, and stop at `/`. `**` matches any number of directories, and must stand alone between slashes.
+- `[abc]`, `[a-z]` and `[!a]` match one character, and `{a,b}` matches either text.
+- Matching is case-sensitive. Wildcards also match hidden files, but nothing in `.git`.
+- Paths are relative and use `/`. An absolute path, a `..` segment, a backslash and a malformed glob are errors.
+- An entry that equals an existing name is only that name, such as `[id].md`.
+- A glob that matches nothing stops the release. So does a symbolic link that matches. Links to directories are not followed.
 
 ### Archive Contents
 
 Every file in the crate archive must match Git at the release commit, byte for byte, except `Cargo.toml`, `Cargo.lock` and `.cargo_vcs_info.json`, which Cargo writes. A failure names each file.
 
-If a build generates files that the crate ships, list them. Each entry is a glob relative to the package root, where `*` stops at `/` and `**` crosses it. Entries cover only untracked files, and each must match a file in the archive:
+If a build generates files that the crate ships, list them. Each entry is a [glob](#file-globs) relative to the package root. Entries cover only untracked files, and each must match a file in the archive:
 
 ```toml
 generated-files = ["src/bindings.rs", "data/**"]
@@ -362,7 +372,7 @@ assets = ["target/package/installer.tar.gz", "target/package/SHA256SUMS"]
 validation = [["cargo", "test", "--locked", "--workspace"]]
 ```
 
-The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every preparation, build and package command gets it, set to the committer time of the source commit, also in a rerun. Each glob must match at least one regular file, without symbolic links or duplicate names. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
+The commands are yours, and run from the repository root. Packaging runs after the release commit, with `SOURCE_DATE_EPOCH` set. Every preparation, build and package command gets it, set to the committer time of the source commit, also in a rerun. Each of the `assets` is a [glob](#file-globs) for files on disk, such as `target/**/*.zip`, and must match at least one. Two files with the same name fail. The files are kept unchanged with an inventory `<name>-<version>.assets.json` of the version, commit, names, sizes and SHA-256 digests, which is attached too.
 
 GitHub changes some asset names during the upload, such as `My App.zip` to `My.App.zip`. rcr refuses them before it publishes anything. Use ASCII letters, digits, `.`, `-`, `_`, `+` and `@`, without a dot at the start or end or two in a row.
 
@@ -486,7 +496,7 @@ username-variable = "ACR_USERNAME"
 token-variable = "ACR_TOKEN"
 ```
 
-Each `images` pattern is a glob for retained asset names. Each file is one platform, written by `docker save` or `podman save --format docker-archive`. A repository gets one image index of its files. Two files for one platform, or a table that matches none, fail.
+Each `images` pattern is a [glob](#file-globs) for the names of the release assets, without the inventory and the SBOM. Every pattern must match, so list one for each platform, as above, to stop a release that lacks one. Each file is one platform, written by `docker save` or `podman save --format docker-archive`. A repository gets one image index of its files. Two files for one platform fail.
 
 | `auth` | Login |
 | --- | --- |
@@ -528,8 +538,8 @@ With `download`, `package-command` is optional. Without it, `assets` selects the
 
 | Setting | Downloads |
 | --- | --- |
-| `artifact` | Artifacts of the current Actions run matching a name or glob, where `*`, `?`, `[` and `{` are glob characters. Each ZIP is extracted. rcr's `rcr-release-*` and `rcr-diagnostics-*` never match. At least one must match, none expired, and no two with the same name. Needs `actions: read`. |
-| `release` and `asset` | Matching assets of a published release of this repository. At least one must match. |
+| `artifact` | Artifacts of the current Actions run matching a name or [glob](#file-globs). Each ZIP is extracted. rcr's `rcr-release-*` and `rcr-diagnostics-*` never match. At least one must match, none expired, and no two with the same name. Needs `actions: read`. |
+| `release` and `asset` | Assets of a published release of this repository matching a name or [glob](#file-globs). At least one must match. |
 | `url`, `sha256`, `name` | One HTTPS file with that SHA-256, saved as `name`, by default the last path segment. |
 
 Each `into` must be a repository-relative, Git-ignored directory, such as under `target/`, that is empty or missing. Two downloads of one path fail, and so does a ZIP entry that is not a regular file or leaves its directory. Artifact downloads use `GITHUB_TOKEN`. Release downloads use `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth`. Both check GitHub's size and digest when available. No credential reaches a signed storage URL or a `url` download, and redirects must stay on HTTPS.

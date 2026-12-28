@@ -51,7 +51,7 @@ Before upload, rcr compares every file in the archive with Git at the release co
 - `Cargo.toml`, `Cargo.lock` and `.cargo_vcs_info.json` are written by Cargo and not compared.
 - Git applies your checkout's line-ending and other filters. An archive built with other settings shows differences.
 
-Cargo marks a packaged file that Git does not track as dirty, even if it is ignored and listed in `include`, and rcr rejects it. To ship generated or downloaded files, list them in `generated-files` in `rcr.toml` or with `CargoPackage::generated_files`. Globs are relative to the package, `*` stops at `/` and `**` crosses it. They apply only to files that Git does not have, and each must match a file in the archive.
+Cargo marks a packaged file that Git does not track as dirty, even if it is ignored and listed in `include`, and rcr rejects it. To ship generated or downloaded files, list them in `generated-files` in `rcr.toml` or with `CargoPackage::generated_files`. [Globs](cli.md#file-globs) are relative to the package. They apply only to files that Git does not have, and each must match a file in the archive.
 
 ## Registry Publication
 

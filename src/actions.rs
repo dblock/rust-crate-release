@@ -512,9 +512,11 @@ fn attestation_subjects(
         .as_str()
         .ok_or_else(|| Error::invalid("missing release output"))?
         .parse()?;
-    let files = open_artifact(config, Path::new(archive))?.asset_bytes()?;
-    let mut subjects = file_subjects(&files);
-    for (container, index) in config.container_indexes(&version, &files)? {
+    let artifact = open_artifact(config, Path::new(archive))?;
+    let mut subjects = file_subjects(&artifact.asset_bytes()?);
+    for (container, index) in
+        config.container_indexes(&version, &artifact, crate::container::host::Unmatched::Stop)?
+    {
         subjects.push(Subject::image(container.name(), &index)?);
     }
     for companion in release["crates"].as_array().into_iter().flatten() {

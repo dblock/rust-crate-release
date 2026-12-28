@@ -5,6 +5,7 @@ use crate::changelog::{
     NoChangelog,
 };
 use crate::channel::{CommitNotes, PrereleaseChannel};
+use crate::container::host::Unmatched;
 use crate::download::{Download, DownloadEntry, Fetch, GitHubFetch, Source, Web};
 use crate::engine::{
     Analyzed, Captured, CapturedInputs, CommandValidator, Edited, Hosted, NextEdited, NextVersion,
@@ -12,6 +13,7 @@ use crate::engine::{
 };
 use crate::execution::{ExecutionContext, execution_provider};
 use crate::git::{Git, GitHistory, ReleaseRepository};
+use crate::globs;
 use crate::hooks::LifecycleHook;
 use crate::hosting::{GitHubReleaseHost, GitHubReleaseNotes};
 use crate::package::{Artifact, BinaryPackage, CargoPackage, PackageProject, SbomSource};
@@ -334,9 +336,9 @@ impl ContainerTarget {
             )));
         }
         for pattern in &self.images {
-            globset::Glob::new(pattern).map_err(|error| {
-                Error::invalid(format!(
-                    "container {name} image pattern {pattern} is invalid: {error}"
+            globs::Entry::new(pattern).map_err(|error| {
+                error.context(format!(
+                    "container {name} image pattern {pattern} is invalid"
                 ))
             })?;
         }
@@ -584,20 +586,27 @@ impl Configuration {
     }
 
     /// The image index that a release of `version` publishes to each `[[containers]]` repository,
-    /// read from its retained `assets`. A version with a suffix publishes no image.
+    /// read from the retained assets of `artifact`. A version with a suffix publishes no image.
     pub(crate) fn container_indexes(
         &self,
         version: &Version,
-        assets: &[(String, Vec<u8>)],
+        artifact: &Artifact,
+        unmatched: Unmatched,
     ) -> Result<Vec<(&ContainerTarget, crate::container::archive::Document)>> {
-        if !crate::container::tags::is_stable(version) {
+        if self.containers.is_empty() || !crate::container::tags::is_stable(version) {
             return Ok(Vec::new());
         }
+        // The artifact can lack the SBOM that the configuration names.
+        let assets = artifact.image_candidates(self.sbom_filename())?;
         self.containers
             .iter()
             .map(|container| {
-                let index =
-                    crate::container::host::index(&container.name(), &container.images, assets)?;
+                let index = crate::container::host::index(
+                    &container.name(),
+                    &container.images,
+                    &assets,
+                    unmatched,
+                )?;
                 Ok((container, index))
             })
             .collect()
@@ -1007,25 +1016,14 @@ impl Reference {
     }
 
     /// The matcher when `file` is a glob. An existing file with exactly that name, such as `[id].md`, is not.
-    fn glob(&self, root: &Path) -> Result<Option<globset::GlobMatcher>> {
+    fn glob(&self, root: &Path) -> Result<Option<globs::Entry>> {
         let file = self.file()?;
-        if !file.contains(['*', '?', '[', ']', '{', '}'])
-            || fs::symlink_metadata(root.join(file)).is_ok()
-        {
+        if !globs::has_glob_characters(file) || fs::symlink_metadata(root.join(file)).is_ok() {
             return Ok(None);
         }
-        let invalid = || Error::invalid(format!("reference file {file} is not a valid glob"));
-        // In a longer path part, `**` would match like `*` and miss files without a message.
-        let partial = |part: &str| part.contains("**") && part != "**";
-        if file.contains('\\') || file.split('/').any(partial) {
-            return Err(invalid());
-        }
-        globset::GlobBuilder::new(file)
-            .literal_separator(true)
-            .empty_alternates(true)
-            .build()
-            .map(|glob| Some(glob.compile_matcher()))
-            .map_err(|_| invalid())
+        globs::Entry::new(file)
+            .map(Some)
+            .map_err(|error| error.context(format!("reference file {file} is not a valid glob")))
     }
 
     /// Replaces the capture group of every match with `version`; a pattern that matches nothing fails.
@@ -1075,7 +1073,7 @@ impl Reference {
         root: &Path,
         version: &Version,
         regex: &regex::Regex,
-        glob: &globset::GlobMatcher,
+        glob: &globs::Entry,
     ) -> Result {
         let name = self.file()?;
         let list = |args: &[&str]| {
@@ -1091,7 +1089,7 @@ impl Reference {
         let mut skipped = Vec::new();
         for file in tracked.split_terminator('\0') {
             // Git lists a submodule as one path, which is a directory.
-            if !glob.is_match(file)
+            if !glob.matches(file)
                 || deleted.contains(file)
                 || root.join(file).is_dir() && !root.join(file).is_symlink()
             {
@@ -2366,8 +2364,9 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     )
                 })?;
             let signer = crate::actions::attestation_signer(&repository);
+            // The digest is compared with the registry, so an image that lacks a platform still fails.
             let images = config
-                .container_indexes(release_version, &artifact.asset_bytes()?)?
+                .container_indexes(release_version, &artifact, Unmatched::Ignore)?
                 .into_iter()
                 .map(|(container, index)| {
                     let registry =
@@ -2924,7 +2923,7 @@ mod tests {
         assert!(unknown.contains("unknown field `extra`"), "{unknown}");
         assert_eq!(
             load("[[version-references]]\nfile = \"docs/[a\"\npattern = \"(x)\"\n"),
-            "reference file docs/[a is not a valid glob"
+            "reference file docs/[a is not a valid glob: unclosed character class; missing ']'"
         );
         Ok(())
     }
@@ -3009,10 +3008,14 @@ mod tests {
             error("web/*/package.json"),
             r#"the pattern for web/*/package.json does not match in any file: "version": "([^"]+)""#
         );
-        for file in [r"web\*.json", "**package.json", "web/**.json"] {
+        for (file, reason) in [
+            (r"web\*.json", "it has a backslash; separate paths with /"),
+            ("**package.json", "** must be a whole path segment"),
+            ("web/**.json", "** must be a whole path segment"),
+        ] {
             assert_eq!(
                 error(file),
-                format!("reference file {file} is not a valid glob")
+                format!("reference file {file} is not a valid glob: {reason}")
             );
         }
         assert!(error("../*.json").contains("must be a relative path inside the project"));
@@ -3134,13 +3137,28 @@ mod tests {
 .unwrap();
         let amd64 = archive::tests::archive("amd64", &[b"layer"], false);
         let arm64 = archive::tests::archive("arm64", &[b"layer"], false);
-        let assets = [
-            ("image-amd64.tar".to_owned(), amd64.clone()),
-            ("image-arm64.tar".to_owned(), arm64.clone()),
-            ("notes.txt".to_owned(), b"notes".to_vec()),
+        let directory = tempfile::tempdir()?;
+        let files: [(&str, &[u8]); 4] = [
+            ("image-amd64.tar", &amd64),
+            ("image-arm64.tar", &arm64),
+            ("notes.txt", b"notes"),
+            ("sbom.cdx.json", b"{}"),
         ];
+        let mut records = Vec::new();
+        for (name, bytes) in files {
+            fs::write(directory.path().join(name), bytes)?;
+            records.push(json!({"filename": name, "size": bytes.len(), "checksum": crate::package::checksum(bytes)}));
+        }
+        let inventory = directory.path().join("image-1.2.3.assets.json");
+        fs::write(
+            &inventory,
+            serde_json::to_vec(
+                &json!({"name": "image", "version": "1.2.3", "commit": "a".repeat(40), "assets": records}),
+            )?,
+        )?;
+        let artifact = Artifact::open_assets(&inventory)?;
         let indexes: Vec<_> = config
-            .container_indexes(&Version::new(1, 2, 3), &assets)?
+            .container_indexes(&Version::new(1, 2, 3), &artifact, Unmatched::Stop)?
             .into_iter()
             .map(|(container, index)| (container.name(), index.digest))
             .collect();
@@ -3161,8 +3179,59 @@ mod tests {
         for version in ["1.2.3-rc.1", "1.2.3-next.4"] {
             assert!(
                 config
-                    .container_indexes(&version.parse()?, &assets)?
+                    .container_indexes(&version.parse()?, &artifact, Unmatched::Stop)?
                     .is_empty()
+            );
+        }
+
+        // Nothing attached the SBOM of the configuration to the artifact.
+        let every = |sbom: &str, pattern: &str| -> Result<Configuration> {
+            Ok(toml::from_str(&format!(
+                "destinations = [\"github\", \"container\"]\nassets = [\"dist/*\"]\n{sbom}[[containers]]\nregistry = \"ghcr.io\"\nrepository = \"owner/image\"\nimages = [\"{pattern}\"]\n"
+            ))
+            .unwrap())
+        };
+        let sbom = "sbom = { generate = \"cyclonedx\" }\n";
+        let digest = |config: Configuration| -> Result<String> {
+            Ok(
+                config.container_indexes(&Version::new(1, 2, 3), &artifact, Unmatched::Stop)?[0]
+                    .1
+                    .digest
+                    .clone(),
+            )
+        };
+        assert_eq!(digest(every(sbom, "image-*")?)?, indexes[0].1);
+        for (sbom, pattern, message) in [
+            (
+                sbom,
+                "*.json",
+                "image pattern *.json matches no release asset",
+            ),
+            ("", "*.json", "reading sbom.cdx.json"),
+            ("", "*.assets.json", "matches no release asset"),
+        ] {
+            let error = digest(every(sbom, pattern)?).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+
+        // A release can be older than a pattern, so checking it needs only one that matches.
+        let older = every("", "image-*\", \"*-riscv64.tar")?;
+        let version = Version::new(1, 2, 3);
+        assert_eq!(
+            older.container_indexes(&version, &artifact, Unmatched::Ignore)?[0]
+                .1
+                .digest,
+            indexes[0].1
+        );
+        let none = every("", "*-riscv64.tar")?;
+        for error in [
+            older.container_indexes(&version, &artifact, Unmatched::Stop),
+            none.container_indexes(&version, &artifact, Unmatched::Ignore),
+        ] {
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("image pattern *-riscv64.tar matches no release asset"),
+                "{error}"
             );
         }
         Ok(())

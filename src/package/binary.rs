@@ -1,5 +1,6 @@
 use super::*;
 use crate::download::{Download, Fetch};
+use crate::globs::{self, Entry};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -43,6 +44,41 @@ pub(super) fn kept_by_github(name: &str) -> Result {
         return Err(Error::invalid(format!(
             "GitHub would change the release asset name {name:?}; use only ASCII letters, digits, dots, dashes, underscores, plus signs and at signs, without a dot at the start or end or two in a row"
         )));
+    }
+    Ok(())
+}
+
+/// A file or symbolic link on disk that a glob can select.
+struct Listed {
+    name: String,
+    path: PathBuf,
+    symlink: bool,
+}
+
+/// Lists every file and symbolic link under `directory`, without Git metadata and without following links.
+fn list_files(root: &Path, directory: &Path, files: &mut Vec<Listed>) -> Result {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        // It is a file in a linked worktree and a submodule.
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if !dunce::canonicalize(&path)?.starts_with(root) {
+                return Err(Error::invalid(
+                    "binary asset discovery must stay inside the repository",
+                ));
+            }
+            list_files(root, &path, files)?;
+        } else {
+            files.push(Listed {
+                name: globs::portable(path.strip_prefix(root).unwrap()),
+                symlink: kind.is_symlink(),
+                path,
+            });
+        }
     }
     Ok(())
 }
@@ -145,6 +181,14 @@ impl Artifact {
         assets.push((filename, manifest));
         Ok(assets)
     }
+
+    /// The assets that a container image pattern can select: not the inventory, and not `sbom`.
+    pub(crate) fn image_candidates(&self, sbom: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut assets = self.asset_bytes()?;
+        assets.pop();
+        assets.retain(|(filename, _)| Some(filename.as_str()) != sbom);
+        Ok(assets)
+    }
 }
 
 /// One explicit Cargo product, packaged and exercised by trusted project commands.
@@ -154,7 +198,7 @@ pub struct BinaryPackage {
     root: PathBuf,
     package_command: Option<Vec<String>>,
     check_command: Vec<String>,
-    assets: Vec<String>,
+    assets: Vec<Entry>,
     downloads: Vec<Download>,
     fetch: Option<Arc<dyn Fetch>>,
     sbom: Option<BinarySbom>,
@@ -192,16 +236,7 @@ impl BinaryPackage {
         if !downloads.is_empty() && fetch.is_none() {
             return Err(Error::invalid("downloads require a fetcher"));
         }
-        for pattern in &assets {
-            if Path::new(pattern).is_absolute()
-                || Path::new(pattern)
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir))
-            {
-                return Err(Error::invalid("binary assets must be repository-relative"));
-            }
-            globset::Glob::new(pattern).map_err(|error| Error::invalid(error.to_string()))?;
-        }
+        let assets = Entry::all(&assets).map_err(|error| error.context("invalid assets"))?;
         let root = dunce::canonicalize(root)?;
         let package = CargoPackage::for_github_release(&root, manifest)?;
         Ok(Self {
@@ -328,56 +363,25 @@ impl PackageProject for BinaryPackage {
             "git",
             &["rev-parse", "HEAD"],
         )?)?;
-        let patterns: Vec<_> = self
-            .assets
-            .iter()
-            .map(|pattern| {
-                globset::Glob::new(pattern)
-                    .map(|glob| glob.compile_matcher())
-                    .map_err(|error| Error::invalid(error.to_string()))
-            })
-            .collect::<Result<_>>()?;
+        let mut files = Vec::new();
+        list_files(&self.root, &self.root, &mut files)?;
+        let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+        let matching = globs::select(&self.assets, &names).map_err(|pattern| {
+            Error::invalid(format!("assets pattern {pattern} matches no file"))
+        })?;
         let mut selected = BTreeSet::new();
-        fn walk(
-            root: &Path,
-            path: &Path,
-            patterns: &[globset::GlobMatcher],
-            found: &mut BTreeSet<PathBuf>,
-        ) -> Result {
-            for entry in fs::read_dir(path)? {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_symlink() {
-                    continue;
-                }
-                if kind.is_dir() {
-                    if entry.file_name() != ".git" {
-                        if !dunce::canonicalize(&path)?.starts_with(root) {
-                            return Err(Error::invalid(
-                                "binary asset discovery must stay inside the repository",
-                            ));
-                        }
-                        walk(root, &path, patterns, found)?;
-                    }
-                } else if patterns
-                    .iter()
-                    .any(|pattern| pattern.is_match(path.strip_prefix(root).unwrap()))
-                {
-                    found.insert(path);
-                }
+        for file in &files {
+            if !matching.contains(file.name.as_str()) {
+                continue;
             }
-            Ok(())
-        }
-        walk(&self.root, &self.root, &patterns, &mut selected)?;
-        if patterns.iter().any(|pattern| {
-            !selected
-                .iter()
-                .any(|path| pattern.is_match(path.strip_prefix(&self.root).unwrap()))
-        }) {
-            return Err(Error::invalid(
-                "each binary asset pattern must match a regular file",
-            ));
+            // Its target may be outside the project.
+            if file.symlink {
+                return Err(Error::invalid(format!(
+                    "assets select {}, which is a symbolic link",
+                    file.name
+                )));
+            }
+            selected.insert(file.path.clone());
         }
         if let Some(BinarySbom::Path(sbom)) = &self.sbom {
             Sbom::open(sbom)?;
@@ -430,13 +434,23 @@ impl PackageProject for BinaryPackage {
         let containers = match &self.sbom {
             Some(BinarySbom::Generated(_, containers)) => containers
                 .iter()
-                .map(|(name, patterns)| Ok((name, crate::container::host::glob_set(patterns)?)))
+                .map(|(name, patterns)| {
+                    let files: Vec<_> = selected
+                        .iter()
+                        .filter_map(|path| path.file_name()?.to_str())
+                        .collect();
+                    let patterns = Entry::all(patterns)?;
+                    Ok((
+                        name,
+                        crate::container::host::select(name, &patterns, &files)?,
+                    ))
+                })
                 .collect::<Result<_>>()?,
             _ => Vec::new(),
         };
         let mut parts = Vec::new();
-        for source in selected {
-            if !dunce::canonicalize(&source)?.starts_with(&self.root) {
+        for source in &selected {
+            if !dunce::canonicalize(source)?.starts_with(&self.root) {
                 return Err(Error::invalid(
                     "binary assets must stay inside the repository",
                 ));
@@ -446,11 +460,11 @@ impl PackageProject for BinaryPackage {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error::invalid("non-UTF-8 asset filename"))?
                 .to_owned();
-            let bytes = regular(&source)?;
+            let bytes = regular(source)?;
             // Each repository that gets the file has its own image in the SBOM.
             for (name, _) in containers
                 .iter()
-                .filter(|(_, patterns)| patterns.is_match(&filename))
+                .filter(|(_, images)| images.contains(filename.as_str()))
             {
                 parts.push(
                     sbom::cyclonedx::Part::image(name, &metadata.version, &bytes)

@@ -1,5 +1,6 @@
 use crate::command;
 use crate::execution::ExecutionProvider;
+use crate::globs;
 use crate::hosting::ReleaseHost;
 use crate::package::Artifact;
 use crate::registry::{PackagePublisher, PublishOutcome, PublishedCrate};
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub enum CopySelection {
     All,
     Paths(Vec<PathBuf>),
+    /// A glob with the rules of `rcr.toml`, or the name of one file.
     Glob(String),
 }
 
@@ -765,16 +767,15 @@ pub fn copy_project_selected(
                 if pattern.contains('\\') {
                     return Err(Error::invalid("fixture globs use portable forward slashes"));
                 }
-                let matcher = globset::GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .backslash_escape(false)
-                    .build()
-                    .map_err(|error| Error::invalid(format!("invalid fixture glob: {error}")))?
-                    .compile_matcher();
-                paths.retain(|path| matcher.is_match(path));
-                if paths.is_empty() {
+                let entry = globs::Entry::new(pattern)
+                    .map_err(|error| error.context("invalid fixture glob"))?;
+                let names: Vec<_> = paths.iter().map(|path| globs::portable(path)).collect();
+                let names: Vec<_> = names.iter().map(String::as_str).collect();
+                let selected: BTreeSet<_> = entry.select(&names).into_iter().collect();
+                if selected.is_empty() {
                     return Err(Error::invalid("fixture glob did not select any files"));
                 }
+                paths.retain(|path| selected.contains(globs::portable(path).as_str()));
             }
             paths
         }
@@ -994,6 +995,23 @@ mod tests {
         copy_project_selected(&source, &glob, &CopySelection::Glob("**/*.txt".into()))?;
         assert!(glob.join(".hidden.txt").exists());
         assert!(glob.join("nested/file.txt").exists());
+        let named = temporary.path().join("named");
+        copy_project_selected(
+            &source,
+            &named,
+            &CopySelection::Glob("literal[1].txt".into()),
+        )?;
+        assert!(named.join("literal[1].txt").exists());
+        assert!(!named.join("literal1.txt").exists());
+        for invalid in ["**.txt", "../source/*.txt", "/*.txt", "nested\\*.txt"] {
+            let refused = temporary.path().join("refused");
+            assert!(
+                copy_project_selected(&source, &refused, &CopySelection::Glob(invalid.into()))
+                    .is_err(),
+                "{invalid}"
+            );
+            assert!(!refused.exists());
+        }
         assert!(
             copy_project_selected(
                 &source,

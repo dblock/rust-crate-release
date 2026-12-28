@@ -4,9 +4,15 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- [#107](https://github.com/dblock/rust-crate-release/pull/107): Use the [same rules](docs/cli.md#file-globs) for the globs of every setting. In `assets`, `*` no longer matches files in subdirectories. See [UPGRADING](UPGRADING.md#080-to-090) - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#106](https://github.com/dblock/rust-crate-release/pull/106): Stop a release before it publishes anything when GitHub would change the name of an asset, such as `My App.zip`. The release failed only after the upload, when the tag and the GitHub Release existed - [@dblock](https://github.com/dblock).
+- [#107](https://github.com/dblock/rust-crate-release/pull/107): Stop a release before it publishes anything when one of the `images` patterns of a container matches no file. The release published an image without that platform - [@dblock](https://github.com/dblock).
+- [#107](https://github.com/dblock/rust-crate-release/pull/107): Do not select the inventory or the SBOM of a release with an `images` pattern - [@dblock](https://github.com/dblock).
 
 ## [0.8.0] - 2026-12-25
 

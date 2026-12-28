@@ -4,6 +4,30 @@
 
 [#106](https://github.com/dblock/rust-crate-release/pull/106) stops a release, a dry run and `rcr prepare` when GitHub would change the name of a release asset. Before, such a release failed after the upload, when its tag and its GitHub Release existed. Names have ASCII letters, digits, dots, dashes, underscores, plus signs and at signs. A dot cannot be first or last, or follow another dot. Name the file `My.App.zip` or `my-app.zip` instead of `My App.zip`, for example.
 
+[#107](https://github.com/dblock/rust-crate-release/pull/107) uses the [same rules](docs/cli.md#file-globs) for the globs of every setting. Check these settings:
+
+- `assets`: `*`, `?` and `[!a]` no longer match a `/`. Use `**` for files in subdirectories. A symbolic link that matches stops the release, and was skipped before.
+- `images`: every pattern must match a file. Before, one match in the table was enough. The rule also applies to prereleases and channel builds, although they publish no image. Remove the patterns of platforms that you do not build. The patterns no longer match the inventory and the SBOM of the release.
+- All of them: a backslash, a `..` segment, an absolute path and a `**` that does not stand alone between slashes are errors. To select a file with glob characters in its name, such as `[id].zip`, write its name without backslashes. An entry that equals a name selects only that file.
+- `{src/**,data/**}` is an error too, because its `**` does not stand alone between slashes. Write two entries.
+- `assets`, `images`, `generated-files` and downloads: an empty alternative now matches the empty text, and was ignored before. `app{,-debug}.zip` also selects `app.zip`, so check that you want that file.
+
+The glob of `CopySelection::Glob` in the Rust API has these rules too.
+
+Before:
+
+```toml
+assets = ["target/*.zip", "dist/**.tar.gz"]
+generated-files = ["{src/**,data/**}"]
+```
+
+After:
+
+```toml
+assets = ["target/**/*.zip", "dist/**/*.tar.gz"]
+generated-files = ["src/**", "data/**"]
+```
+
 ## 0.7.0 to 0.8.0
 
 [#96](https://github.com/dblock/rust-crate-release/pull/96) also generates the SBOM of a release of binary assets or container images with `sbom = { generate = "cyclonedx" }`, which was an error before. Nothing changes without that line.
