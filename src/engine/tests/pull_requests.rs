@@ -12,6 +12,7 @@ use std::path::PathBuf;
 struct Simulated {
     remote: PathBuf,
     opened: Mutex<Vec<(Proposal, PullRequest)>>,
+    merge_commits: Mutex<Vec<String>>,
     refuse: AtomicBool,
     refuse_lookup: AtomicBool,
 }
@@ -32,6 +33,10 @@ impl PullRequests for Simulated {
             })
             .map(|(_, found)| found.clone())
             .collect())
+    }
+
+    fn merge_commits(&self, _: &str) -> Result<Vec<String>> {
+        Ok(self.merge_commits.lock().unwrap().clone())
     }
 
     fn create(&self, proposal: &Proposal) -> Result<PullRequest> {
@@ -76,6 +81,7 @@ impl Repository {
         let provider = Arc::new(Simulated {
             remote: fixture.project.remote().into(),
             opened: Mutex::default(),
+            merge_commits: Mutex::default(),
             refuse: AtomicBool::new(false),
             refuse_lookup: AtomicBool::new(false),
         });
@@ -186,6 +192,29 @@ impl Repository {
         }
         self.git(&["push", "--quiet", "origin", "HEAD:master"]);
         self.set_state(number, PullRequestState::Merged);
+        *self.provider.merge_commits.lock().unwrap() = vec![self.git(&["rev-parse", "HEAD"])];
+        Ok(())
+    }
+
+    /// Releases from the branch `name`, which starts at the current commit.
+    fn use_branch(&mut self, name: &str) -> Result {
+        self.git(&["switch", "--quiet", "--create", name]);
+        let path = self.root().join("CHANGELOG.md");
+        let changelog = fs::read_to_string(&path)?;
+        let placeholder = "- Your contribution here.";
+        fs::write(
+            &path,
+            changelog.replacen(placeholder, &format!("- Fix.\n{placeholder}"), 1),
+        )?;
+        self.git(&["commit", "--all", "-m", "Fix"]);
+        self.git(&["push", "--quiet", "origin", name]);
+        self.fixture.git = Arc::new(Git::new(self.root(), name, "origin")?);
+        let components = &mut self.fixture.engine.components;
+        components.repository = self.fixture.git.clone();
+        components.pull_requests = Some(ReleasePullRequests {
+            provider: self.provider.clone(),
+            base: name.into(),
+        });
         Ok(())
     }
 
@@ -313,6 +342,70 @@ fn a_commit_of_a_hook_does_not_reach_the_pull_request() -> Result {
     );
     assert_eq!(repository.remote(&["branch", "--list", "release/*"]), "");
     assert_eq!(repository.opened(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_release_continues_after_the_default_branch_is_renamed() -> Result {
+    for method in [Merge::Commit, Merge::Squash, Merge::Rebase] {
+        let mut repository = Repository::new()?;
+        repository.release()?;
+        repository.merge(1, method)?;
+        repository.use_branch("main")?;
+        repository.remote(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        repository.git(&["push", "--quiet", "origin", "--delete", "master"]);
+        let released = repository.release()?;
+        assert_eq!(
+            released.release().version(),
+            &Version::new(0, 1, 1),
+            "{method:?}"
+        );
+        assert_eq!(
+            repository.provider.opened.lock().unwrap()[1].0.base,
+            "main",
+            "{method:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_maintenance_branch_needs_the_merge_of_the_last_release() -> Result {
+    for method in [Merge::Squash, Merge::Rebase] {
+        let mut repository = Repository::new()?;
+        let source = repository.git(&["rev-parse", "HEAD"]);
+        repository.release()?;
+        repository.merge(1, method)?;
+        let merged = repository.git(&["rev-parse", "HEAD"]);
+
+        // One cut before the merge does not have the changelog of the release.
+        repository.checkout(&source);
+        repository.use_branch("before")?;
+        let refused = || {
+            repository
+                .release_version(Version::new(0, 2, 0))
+                .unwrap_err()
+                .to_string()
+        };
+        let expected = "does not go to before: https://github.com/owner/repository/pull/1; merge the tag v0.1.0 into before";
+        assert!(refused().contains(expected), "{method:?}: {}", refused());
+        // Nor does one whose merge commit is unknown to this checkout, malformed, or not named by the host.
+        for unknown in [vec!["a".repeat(40)], vec!["HEAD".into()], Vec::new()] {
+            *repository.provider.merge_commits.lock().unwrap() = unknown;
+            assert!(refused().contains(expected), "{method:?}: {}", refused());
+        }
+        *repository.provider.merge_commits.lock().unwrap() = vec![merged.clone()];
+
+        repository.checkout(&merged);
+        repository.use_branch("after")?;
+        let released = repository.release()?;
+        assert_eq!(
+            released.release().version(),
+            &Version::new(0, 1, 1),
+            "{method:?}"
+        );
+        assert_eq!(repository.opened(), 2);
+    }
     Ok(())
 }
 

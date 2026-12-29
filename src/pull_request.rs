@@ -39,6 +39,14 @@ pub trait PullRequests: Send + Sync {
     /// The pull requests from `branch` of this same repository, in any state, newest first.
     /// With `base`, only those into that branch.
     fn find(&self, branch: &str, base: Option<&str>) -> Result<Vec<PullRequest>>;
+    /// The commits that merged the pull requests from `branch` of this same repository into any base: the merge
+    /// commit, the commit of a squash, or the last one of a rebase.
+    ///
+    /// The default names none, so only a pull request into the branch of the next release counts as merged there.
+    fn merge_commits(&self, branch: &str) -> Result<Vec<String>> {
+        let _ = branch;
+        Ok(Vec::new())
+    }
     /// Opens the pull request, whose branch is already pushed.
     fn create(&self, proposal: &Proposal) -> Result<PullRequest>;
 }
@@ -75,6 +83,12 @@ impl ReleasePullRequests {
             .any(|found| found.state == PullRequestState::Merged)
         {
             return Ok(());
+        }
+        // The branch can have another name since then, or be cut from the one that the pull request went to.
+        for merge in self.provider.merge_commits(&branch)? {
+            if repository.branch_contains(&merge)? {
+                return Ok(());
+            }
         }
         let open = found
             .iter()
