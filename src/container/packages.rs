@@ -47,15 +47,92 @@ pub(crate) struct Package {
     pub license: Option<String>,
 }
 
-/// The files of an image that matter here, with `None` for a link and no contents for an unreadable database.
-type Files = BTreeMap<String, Option<Vec<u8>>>;
+/// The most bytes that one file can have, and that all files can have together at any point while the layers
+/// are read, since they are held in memory.
+#[derive(Clone, Copy)]
+struct Limits {
+    file: u64,
+    total: u64,
+}
+
+const LIMITS: Limits = Limits {
+    file: 64 * MIB,
+    total: 256 * MIB,
+};
+const MIB: u64 = 1024 * 1024;
+
+enum File {
+    /// Empty for an unreadable database.
+    Contents(Vec<u8>),
+    Link,
+    /// A file that was not kept, with the reason. The image is readable only if a later layer replaces or
+    /// removes it.
+    TooLarge(String),
+}
+
+impl File {
+    fn contents(&self) -> Option<&[u8]> {
+        match self {
+            Self::Contents(contents) => Some(contents),
+            Self::Link | Self::TooLarge(_) => None,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.contents().map_or(0, |contents| contents.len() as u64)
+    }
+}
+
+/// The files of an image that matter here.
+#[derive(Default)]
+struct Files {
+    files: BTreeMap<String, File>,
+    /// The size of all contents.
+    bytes: u64,
+}
+
+impl Files {
+    fn insert(&mut self, path: String, file: File) {
+        self.remove(&path);
+        self.bytes += file.size();
+        self.files.insert(path, file);
+    }
+
+    fn remove(&mut self, path: &str) {
+        if let Some(file) = self.files.remove(path) {
+            self.bytes -= file.size();
+        }
+    }
+
+    fn remove_below(&mut self, directory: &str) {
+        if directory.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        let start = format!("{directory}/");
+        let below: Vec<_> = self
+            .files
+            .range(start.clone()..)
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(&start))
+            .cloned()
+            .collect();
+        for path in below {
+            self.remove(&path);
+        }
+    }
+}
 
 /// The operating system of `image`, or `None` for one without any, such as `FROM scratch`.
 pub(crate) fn system(image: &Image) -> Result<Option<System>> {
+    system_within(image, LIMITS)
+}
+
+fn system_within(image: &Image, limits: Limits) -> Result<Option<System>> {
     if image.os != "linux" {
         return Err(unsupported(&format!("it is a {} image", image.os)));
     }
-    let files = files(image)?;
+    let files = files(image, limits)?.files;
     if files.is_empty() {
         return Ok(None);
     }
@@ -63,9 +140,14 @@ pub(crate) fn system(image: &Image) -> Result<Option<System>> {
     if let Some(path) = files.keys().find(|path| is_unreadable(path)) {
         return Err(unsupported(&format!("rcr cannot read {path}")));
     }
+    for (path, file) in &files {
+        if let File::TooLarge(reason) = file {
+            return Err(unsupported(&format!("{path} {reason}")));
+        }
+    }
     let release = OS_RELEASE
         .iter()
-        .find_map(|path| files.get(*path).and_then(Option::as_ref))
+        .find_map(|path| files.get(*path).and_then(File::contents))
         .ok_or_else(|| unsupported("it has no readable os-release file"))?;
     let release = String::from_utf8_lossy(release);
     let release = os_release(&release);
@@ -74,14 +156,14 @@ pub(crate) fn system(image: &Image) -> Result<Option<System>> {
         .filter(|id| !id.is_empty())
         .ok_or_else(|| unsupported("its os-release file has no ID"))?;
     let mut packages = Vec::new();
-    for (path, contents) in &files {
+    for (path, file) in &files {
         let parse = match path.as_str() {
             path if OS_RELEASE.contains(&path) => continue,
             path if APK.contains(&path) => apk,
             _ => dpkg,
         };
-        let contents = contents
-            .as_ref()
+        let contents = file
+            .contents()
             .ok_or_else(|| unsupported(&format!("{path} is a link")))?;
         packages.extend(
             parse(&String::from_utf8_lossy(contents)).map_err(|error| error.context(path))?,
@@ -124,10 +206,10 @@ fn is_read(path: &str) -> bool {
 }
 
 /// The files that this module reads, as a container sees them: later layers replace and remove earlier ones.
-fn files(image: &Image) -> Result<Files> {
-    let mut files = Files::new();
+fn files(image: &Image, limits: Limits) -> Result<Files> {
+    let mut files = Files::default();
     for layer in &image.layers {
-        let mut added = Files::new();
+        let mut added = Files::default();
         let damaged = |error| Error::invalid(format!("an image layer is damaged: {error}"));
         let mut archive = tar::Archive::new(GzDecoder::new(layer.bytes.as_slice()).take(LIMIT));
         for entry in archive.entries().map_err(damaged)? {
@@ -137,12 +219,12 @@ fn files(image: &Image) -> Result<Files> {
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", &path));
             // A marker file removes what earlier layers have, and nothing of its own layer.
             if name == ".wh..wh..opq" {
-                remove_below(&mut files, directory);
+                files.remove_below(directory);
                 continue;
             }
             if let Some(name) = name.strip_prefix(".wh.") {
                 let removed = normalized(&format!("{directory}/{name}"));
-                remove_below(&mut files, &removed);
+                files.remove_below(&removed);
                 files.remove(&removed);
                 continue;
             }
@@ -151,29 +233,49 @@ fn files(image: &Image) -> Result<Files> {
                 continue;
             }
             // A file or link can also take the place of a directory.
-            remove_below(&mut files, &path);
+            files.remove_below(&path);
             if is_unreadable(&path) {
                 // Empty files, such as locks, are no database.
                 if !kind.is_file() || entry.size() > 0 {
-                    added.insert(path, Some(Vec::new()));
+                    added.insert(path, File::Contents(Vec::new()));
                 }
                 continue;
             }
             if !is_read(&path) {
                 continue;
             }
-            let contents = if kind.is_file() {
+            // A layer can have a path twice, and the last one counts.
+            added.remove(&path);
+            let held = files.bytes + added.bytes;
+            let file = if !kind.is_file() {
+                File::Link
+            } else if let Some(reason) = too_large(entry.size(), held, limits) {
+                File::TooLarge(reason)
+            } else {
                 let mut contents = Vec::new();
                 entry.read_to_end(&mut contents).map_err(damaged)?;
-                Some(contents)
-            } else {
-                None
+                File::Contents(contents)
             };
-            added.insert(path, contents);
+            added.insert(path, file);
         }
-        files.append(&mut added);
+        for (path, file) in added.files {
+            files.insert(path, file);
+        }
     }
     Ok(files)
+}
+
+/// Why a file of `size` bytes cannot be kept in memory beside the `held` bytes of others, if it cannot.
+fn too_large(size: u64, held: u64, limits: Limits) -> Option<String> {
+    if size > limits.file {
+        return Some(format!("is larger than {} MiB", limits.file / MIB));
+    }
+    (size + held > limits.total).then(|| {
+        format!(
+            "and the other system files are larger than {} MiB together",
+            limits.total / MIB
+        )
+    })
 }
 
 fn normalized(path: &str) -> String {
@@ -181,15 +283,6 @@ fn normalized(path: &str) -> String {
         .filter(|part| !matches!(*part, "" | "."))
         .collect::<Vec<_>>()
         .join("/")
-}
-
-fn remove_below(files: &mut Files, directory: &str) {
-    files.retain(|path, _| {
-        !directory.is_empty()
-            && !path
-                .strip_prefix(directory)
-                .is_some_and(|rest| rest.starts_with('/'))
-    });
 }
 
 fn os_release(contents: &str) -> BTreeMap<&str, String> {

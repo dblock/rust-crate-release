@@ -7,6 +7,7 @@ const MUSL: &str =
     "C:Q1abc=\nP:musl\nV:1.2.6-r2\nA:x86_64\nL:MIT\no:musl\nF:lib\nR:ld-musl-x86_64.so.1\n\n";
 const SSL: &str = "P:libssl3\nV:3.5.4-r0\nA:x86_64\nL:Apache-2.0\no:openssl\n\n";
 
+#[derive(Clone, Copy)]
 enum Entry<'a> {
     File(&'a str, &'a str),
     Link(&'a str, &'a str),
@@ -274,4 +275,136 @@ fn systems_that_cannot_be_read_are_refused() -> Result {
     let error = system(&windows).unwrap_err();
     assert!(error.to_string().contains("windows image"), "{error}");
     Ok(())
+}
+
+/// The dpkg file of one package, with this many bytes.
+fn dpkg_file(name: &str, size: usize) -> String {
+    let fields = format!("Package: {name}\nVersion: 1\nArchitecture: all\nDescription: ");
+    format!("{fields}{}", "x".repeat(size - fields.len()))
+}
+
+const RELEASE: Entry = File("usr/lib/os-release", DEBIAN);
+
+#[test]
+fn a_file_of_an_image_can_have_64_mib() -> Result {
+    let limit = 64 * 1024 * 1024;
+    let full = dpkg_file("full", limit);
+    let system = system_of(&[&[RELEASE, File(DPKG, &full)]])?.unwrap();
+    assert_eq!(names(&system), ["full"]);
+    let large = dpkg_file("large", limit + 1);
+    refused(
+        &[&[RELEASE, File(DPKG, &large)]],
+        "because var/lib/dpkg/status is larger than 64 MiB; set sbom to the path",
+    );
+    Ok(())
+}
+
+/// The packages of an image with limits of 1 MiB for a file and 2 MiB for all of them, or why it is refused.
+fn limited(layers: &[&[Entry]]) -> std::result::Result<Vec<String>, String> {
+    let layers: Vec<_> = layers.iter().map(|entries| layer(entries)).collect();
+    let layers: Vec<_> = layers.iter().map(Vec::as_slice).collect();
+    let limits = Limits {
+        file: MIB,
+        total: 2 * MIB,
+    };
+    match system_within(&read(&archive("amd64", &layers, false)).unwrap(), limits) {
+        Ok(system) => Ok(names(&system.unwrap())
+            .into_iter()
+            .map(str::to_owned)
+            .collect()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn a_large_file_matters_only_if_it_remains() {
+    const LARGE: &str = "var/lib/dpkg/status.d/large";
+    let mib = MIB as usize;
+    let large = dpkg_file("large", mib + 1);
+    let small = dpkg_file("small", 100);
+    let (large, small) = (File(LARGE, &large), |path| File(path, &small));
+    let other = small("var/lib/dpkg/status.d/small");
+    let reason = "var/lib/dpkg/status.d/large is larger than 1 MiB";
+    for layers in [
+        &[&[RELEASE, large][..]][..],
+        &[&[RELEASE, large], &[other]],
+        // A marker removes nothing of its own layer.
+        &[&[RELEASE, large, File("var/lib/dpkg/status.d/.wh.large", "")]],
+    ] {
+        let error = limited(layers).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    let removed = File("var/lib/dpkg/status.d/.wh.large", "");
+    let program = "x".repeat(3 * mib);
+    for layers in [
+        &[&[RELEASE, large][..], &[small(LARGE)]][..],
+        &[&[RELEASE, large], &[removed, other]],
+        &[&[RELEASE, large, small(LARGE)]],
+        // Other files of any size do not matter.
+        &[&[RELEASE, other, File("widget", &program)]],
+    ] {
+        assert_eq!(limited(layers).unwrap(), ["small"]);
+    }
+    let long = format!("{DEBIAN}{}", "\n".repeat(mib));
+    let error = limited(&[&[RELEASE, File("etc/os-release", &long), other]]).unwrap_err();
+    assert!(
+        error.contains("etc/os-release is larger than 1 MiB"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_files_of_an_image_can_have_256_mib_together() {
+    assert_eq!(LIMITS.total, 256 * 1024 * 1024);
+    let (one, two, three) = (
+        dpkg_file("a", 1024 * 1024),
+        dpkg_file("b", 1000 * 1024),
+        dpkg_file("c", 100 * 1024),
+    );
+    let one = File("var/lib/dpkg/status.d/a", &one);
+    let two = File("var/lib/dpkg/status.d/b", &two);
+    let three = File("var/lib/dpkg/status.d/c", &three);
+    let removed = File("var/lib/dpkg/status.d/.wh.a", "");
+    for layers in [
+        &[&[RELEASE, one, two, three][..]][..],
+        &[&[RELEASE, one], &[two], &[three]],
+        // All of them are in memory before the last layer.
+        &[&[RELEASE, one, two, three], &[removed]],
+    ] {
+        let error = limited(layers).unwrap_err();
+        assert!(
+            error.contains("because var/lib/dpkg/status.d/c and the other system files are larger than 2 MiB together"),
+            "{error}"
+        );
+    }
+    // An image file has each layer once.
+    let other = File("widget", "program");
+    // A file that was replaced or removed before does not count.
+    for (layers, expected) in [
+        (
+            &[&[RELEASE, one][..], &[two], &[one, other], &[two, other]][..],
+            ["a", "b"],
+        ),
+        (&[&[RELEASE, one, two, one, two]], ["a", "b"]),
+        (&[&[RELEASE, one], &[two], &[removed, three]], ["b", "c"]),
+    ] {
+        assert_eq!(limited(layers).unwrap(), expected);
+    }
+    // Nor does one in a directory that a later layer clears, removes or replaces.
+    for marker in [
+        File("var/lib/dpkg/status.d/.wh..wh..opq", ""),
+        File("var/lib/dpkg/.wh.status.d", ""),
+        File("var/lib/dpkg/status.d", "file"),
+        Entry::Link("var/lib/dpkg/status.d", "elsewhere"),
+    ] {
+        let layers: &[&[Entry]] = &[&[RELEASE, one, two], &[marker], &[one, two, other]];
+        assert_eq!(limited(layers).unwrap(), ["a", "b"]);
+    }
+    // One byte more than all of the limit is too much.
+    let rest = 1024 * 1024 - DEBIAN.len();
+    let (full, over) = (dpkg_file("b", rest), dpkg_file("b", rest + 1));
+    let full = File("var/lib/dpkg/status.d/b", &full);
+    let over = File("var/lib/dpkg/status.d/b", &over);
+    assert_eq!(limited(&[&[RELEASE, one, full]]).unwrap(), ["a", "b"]);
+    assert!(limited(&[&[RELEASE, one, over]]).is_err());
 }

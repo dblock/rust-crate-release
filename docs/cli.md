@@ -522,6 +522,8 @@ rcr reads the packages from the image files, without Docker or a network connect
 | `FROM scratch` | The image in each repository. |
 | Fedora, Red Hat and other systems without apk or dpkg | The release stops, because rcr cannot read their packages. Publish an SBOM that your project builds. |
 
+Each `os-release` file and package database can have up to 64 MiB, and rcr reads up to 256 MiB of them at a time. A file over either limit stops the release, unless a later layer replaces or removes it.
+
 rcr does not find programs, libraries or npm packages that a `Dockerfile` copies or downloads into the image. An image without an `os-release` file and a package database, such as `busybox`, counts as `FROM scratch`. If your images hold such files, [include a list of them](#include-your-own-files).
 
 #### Include Your Own Files
