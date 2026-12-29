@@ -3449,3 +3449,201 @@ fn validation_commands_get_the_released_version_of_the_source() -> Result {
     }
     Ok(())
 }
+
+/// Makes a commit before or after a step.
+struct CommitHook {
+    root: PathBuf,
+    after: bool,
+}
+
+impl CommitHook {
+    fn commit(&self) -> Result {
+        command::run(&self.root, "git", COMMIT)?;
+        Ok(())
+    }
+}
+
+/// An empty commit has the released files, so only its ID shows it.
+const COMMIT: &[&str] = &["commit", "--allow-empty", "-m", "Commit from a hook"];
+
+impl<I, O> crate::hooks::LifecycleHook<I, O> for CommitHook {
+    fn id(&self) -> &str {
+        "commit"
+    }
+    fn before(&self, _: &I, _: &ExecutionContext) -> Result {
+        if self.after { Ok(()) } else { self.commit() }
+    }
+    fn after(&self, _: &O, _: &ExecutionContext) -> Result {
+        if self.after { self.commit() } else { Ok(()) }
+    }
+}
+
+struct NoValidation;
+impl ReleaseValidator for NoValidation {
+    fn validate(&self, _: ValidationInput<'_>, _: &ExecutionContext) -> Result {
+        Ok(())
+    }
+}
+
+/// Checks that a commit of a hook or a command is refused, and which of the tag and the development commit are pushed.
+fn refuses_a_commit(
+    fixture: &Fixture,
+    request: ReleaseRequest,
+    tag: &str,
+    pushed: bool,
+    place: &str,
+) -> Result {
+    let error = match fixture.engine.release(request) {
+        Ok(_) => panic!("{place}: the release succeeded"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("a hook or a command moved HEAD from"),
+        "{place}: {error}"
+    );
+    let remote = fixture.git.remote_tag(tag)?;
+    assert_eq!(remote.is_some(), pushed, "{place}");
+    let commit = fixture.git.inspect()?.head;
+    assert_ne!(remote.as_ref(), Some(&commit), "{place}");
+    assert!(
+        !fixture.git.contains(&commit, &fixture.git.remote_head()?)?,
+        "{place}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_commit_of_a_hook_is_never_released() -> Result {
+    macro_rules! check {
+        ($($hooks:ident $after:literal $pushed:literal),* $(,)?) => {$(
+            for (crates, tag_only) in [(true, false), (false, false), (false, true)] {
+                let place = format!(
+                    "{} after={} crates={crates} tag_only={tag_only}",
+                    stringify!($hooks),
+                    $after
+                );
+                let (mut fixture, request, tag) = if tag_only {
+                    (tag_only_fixture(&["0.3.0"])?, explicit("0.3.0"), "v0.3.0")
+                } else {
+                    (Fixture::new()?, ReleaseRequest::default(), "v0.1.0")
+                };
+                fixture.engine.components.validator = Arc::new(NoValidation);
+                if !crates {
+                    fixture.engine.components.publisher = None;
+                }
+                let root = fixture.project.root().to_path_buf();
+                let hooks = &mut fixture.engine.hooks.$hooks;
+                *hooks = std::mem::take(hooks).with(CommitHook { root, after: $after });
+                refuses_a_commit(&fixture, request, tag, $pushed, &place)?;
+            }
+        )*};
+    }
+    check!(
+        validate false false,
+        validate true false,
+        commit false false,
+        commit true false,
+        build false false,
+        build true false,
+        tag false false,
+        tag true false,
+        preserve false false,
+        preserve true false,
+        publish false false,
+        publish true true,
+        push false true,
+        push true true,
+        host false true,
+        host true true,
+    );
+    Ok(())
+}
+
+/// Commits the staged edits of the next development version.
+struct CommitNext(PathBuf);
+impl ReleaseValidator for CommitNext {
+    fn validate(&self, input: ValidationInput<'_>, _: &ExecutionContext) -> Result {
+        if input.stage == ValidationStage::Development {
+            command::run(&self.0, "git", COMMIT)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_commit_is_never_pushed_as_the_next_development_version() -> Result {
+    for hook in [true, false] {
+        let mut fixture = Fixture::new()?;
+        let root = fixture.project.root().to_path_buf();
+        if hook {
+            fixture.engine.components.validator = Arc::new(NoValidation);
+            fixture.engine.hooks.commit_next =
+                LifecycleHooks::default().with(CommitHook { root, after: false });
+        } else {
+            fixture.engine.components.validator = Arc::new(CommitNext(root));
+        }
+        let place = if hook { "commit_next" } else { "validation" };
+        refuses_a_commit(&fixture, ReleaseRequest::default(), "v0.1.0", true, place)?;
+        assert_eq!(
+            Some(fixture.git.remote_head()?),
+            fixture.git.remote_tag("v0.1.0")?,
+            "{place}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_commit_of_an_authentication_hook_is_never_released() -> Result {
+    for after in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.engine.components.validator = Arc::new(NoValidation);
+        let root = fixture.project.root().to_path_buf();
+        fixture.engine.hooks.authenticate =
+            LifecycleHooks::default().with(CommitHook { root, after });
+        refuses_a_commit(
+            &fixture,
+            ReleaseRequest::default(),
+            "v0.1.0",
+            false,
+            "authenticate",
+        )?;
+        assert_eq!(fixture.publisher.publication_count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_commit_of_a_package_or_check_command_is_never_released() -> Result {
+    for package in [true, false] {
+        let mut fixture = Fixture::new()?;
+        let root = fixture.project.root().to_path_buf();
+        let argv = |args: &[&str]| -> Vec<String> {
+            ["git"]
+                .iter()
+                .chain(args)
+                .map(|arg| (*arg).into())
+                .collect()
+        };
+        let (packages, checks) = if package {
+            (argv(COMMIT), argv(&["--version"]))
+        } else {
+            (argv(&["--version"]), argv(COMMIT))
+        };
+        fixture.engine.components.validator = Arc::new(NoValidation);
+        fixture.engine.components.publisher = None;
+        fixture.engine.components.package = Arc::new(crate::package::BinaryPackage::new(
+            &root,
+            &root.join("Cargo.toml"),
+            Some(packages),
+            checks,
+            vec!["Cargo.toml".into()],
+            Vec::new(),
+            None,
+        )?);
+        let place = if package { "package" } else { "check" };
+        refuses_a_commit(&fixture, ReleaseRequest::default(), "v0.1.0", false, place)?;
+        assert_eq!(fixture.git.local_tag("v0.1.0")?, None);
+    }
+    Ok(())
+}

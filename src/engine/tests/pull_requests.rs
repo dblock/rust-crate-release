@@ -301,6 +301,22 @@ fn every_merge_method_brings_the_release_to_the_branch() -> Result {
 }
 
 #[test]
+fn a_commit_of_a_hook_does_not_reach_the_pull_request() -> Result {
+    let mut repository = Repository::new()?;
+    let root = repository.root().to_path_buf();
+    repository.fixture.engine.hooks.commit_next =
+        LifecycleHooks::default().with(CommitHook { root, after: false });
+    let error = repository.refused();
+    assert!(
+        error.contains("a hook or a command moved HEAD from"),
+        "{error}"
+    );
+    assert_eq!(repository.remote(&["branch", "--list", "release/*"]), "");
+    assert_eq!(repository.opened(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_refused_lookup_after_publication_says_how_to_finish() -> Result {
     let repository = Repository::new()?;
     let source = repository.git(&["rev-parse", "HEAD"]);

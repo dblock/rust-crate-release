@@ -122,6 +122,12 @@ fn floating_movable(
 pub trait ReleaseRepository: Send + Sync {
     fn root(&self) -> &Path;
     fn inspect(&self) -> Result<RepositoryState>;
+    /// The commit that is checked out on the release branch.
+    ///
+    /// The default asks `inspect`, which also reads the remote.
+    fn head(&self) -> Result<String> {
+        Ok(self.inspect()?.head)
+    }
     fn timestamp(&self, commit: &str) -> Result<i64>;
     fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
     fn assert_clean(&self) -> Result;
@@ -1199,22 +1205,26 @@ impl ReleaseRepository for Git {
         &self.root
     }
 
-    fn inspect(&self) -> Result<RepositoryState> {
-        let branch = self.git(&["symbolic-ref", "--short", "HEAD"])?;
-        if branch != self.branch {
+    fn head(&self) -> Result<String> {
+        if self.git(&["symbolic-ref", "--short", "HEAD"])? != self.branch {
             return Err(Error::invalid(
                 "release requires the configured default branch",
             ));
         }
         let head = self.git(&["rev-parse", "HEAD"])?;
         Self::object_id(&head)?;
+        Ok(head)
+    }
+
+    fn inspect(&self) -> Result<RepositoryState> {
+        let head = ReleaseRepository::head(self)?;
         Ok(RepositoryState {
             tree: self.git(&["rev-parse", "HEAD^{tree}"])?,
             remote_head: self.remote_head()?,
             timestamp: self.timestamp(&head)?,
             shallow: self.git(&["rev-parse", "--is-shallow-repository"])? == "true",
             head,
-            branch,
+            branch: self.branch.clone(),
         })
     }
 
