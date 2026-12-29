@@ -442,7 +442,7 @@ No archive is built or uploaded unless you [add assets](#github-only-binary-rele
 
 Only GitHub authentication is needed. Workflow callers can drop `id-token: write` unless they set `attestations`. `publish-command` and archive overrides, including an inherited `CRATE_ARCHIVE`, are rejected.
 
-On failure, check the remote commits, tags and GitHub Releases, then retry with the same `--inputs`. Matching data is reused. A wrong prerelease or latest flag of the GitHub Release is corrected. Other conflicting metadata of a GitHub-only release is never changed.
+On failure, check the remote commits, tags and GitHub Releases, then retry with the same `--inputs`. Matching data is reused. A wrong prerelease or latest flag of the GitHub Release is corrected, and its notes are kept, even when a person edited them. Other conflicting metadata of a GitHub-only release is never changed.
 
 ### GitHub-Only Binary Releases
 

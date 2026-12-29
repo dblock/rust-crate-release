@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- [#120](https://github.com/dblock/rust-crate-release/pull/120): Keep the [notes of a GitHub Release](docs/hosting.md#what-it-writes) that exists when a release runs again. A rerun of a crate release overwrote edited notes, and a rerun of a GitHub-only release stopped - [@dblock](https://github.com/dblock).
+
 ## [0.9.1] - 2026-12-29
 
 ### Fixed

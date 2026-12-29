@@ -49,6 +49,15 @@ fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result {
     Ok(())
 }
 
+/// The notes of an existing local release, which are kept as on GitHub, or the given ones.
+fn kept_notes(metadata: &Path, notes: &str) -> String {
+    fs::read(metadata)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|metadata| metadata["notes"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| notes.to_owned())
+}
+
 impl ReleaseHost for SimulatedReleaseHost {
     fn prerelease_tags(&self) -> Result<Vec<String>> {
         let mut tags = Vec::new();
@@ -120,7 +129,7 @@ impl ReleaseHost for SimulatedReleaseHost {
         let path = directory.join("release.json");
         if !fs::symlink_metadata(&directory)?.is_dir()
             || !fs::symlink_metadata(&path)?.is_file()
-            || fs::read(path)? != source_host_metadata(release, commit, notes)?
+            || fs::read(&path)? != source_host_metadata(release, commit, &kept_notes(&path, notes))?
         {
             return Err(Error::invalid(
                 "local source release conflicts with immutable metadata",
@@ -144,6 +153,7 @@ impl ReleaseHost for SimulatedReleaseHost {
                 ));
             }
             fs::create_dir_all(&directory)?;
+            let notes = &kept_notes(&directory.join("release.json"), notes);
             let mut snapshots = artifact.asset_bytes()?;
             snapshots.push((
                 "release.json".into(),
@@ -231,7 +241,7 @@ impl ReleaseHost for SimulatedReleaseHost {
         let metadata = serde_json::to_vec_pretty(&serde_json::json!({
             "tag": release.tag(),
             "commit": commit,
-            "notes": notes,
+            "notes": kept_notes(&metadata_path, notes),
             "name": release.name(),
             "version": release.version(),
             "checksum": artifact.checksum(),
@@ -254,6 +264,7 @@ impl ReleaseHost for SimulatedReleaseHost {
                 "local hosted release directory must not be a link",
             ));
         }
+        let notes = &kept_notes(&directory.join("release.json"), notes);
         let mut snapshots = artifact.asset_bytes()?;
         snapshots.push((
             "release.json".into(),
@@ -898,11 +909,11 @@ mod tests {
         host.publish(&release, release.source_commit(), "- Initial.", &first)?;
         assert_eq!(host.publication_count(), 1);
         host.publish(&release, release.source_commit(), "- Updated.", &first)?;
-        assert_eq!(host.publication_count(), 2);
+        assert_eq!(host.publication_count(), 1);
         let hosted: serde_json::Value = serde_json::from_slice(&fs::read(
             host.root.join(release.tag()).join("release.json"),
         )?)?;
-        assert_eq!(hosted["notes"], "- Updated.");
+        assert_eq!(hosted["notes"], "- Initial.");
         let store = DirectoryReleaseStore::new(first.path().parent().unwrap())?;
         let mut receipt = ReleaseReceipt::capture(&release, release.source_commit(), 1_700_000_000);
         receipt.record_artifact(&first)?;
@@ -927,7 +938,7 @@ mod tests {
             );
         }
         assert_eq!(registry.publication_count(), 1);
-        assert_eq!(host.publication_count(), 2);
+        assert_eq!(host.publication_count(), 1);
         assert_eq!(fs::read_dir(&empty_registry.root)?.count(), 0);
         assert_eq!(fs::read_dir(&empty_host.root)?.count(), 0);
         assert_eq!(
