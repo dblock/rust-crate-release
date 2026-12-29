@@ -1,5 +1,6 @@
 //! A CycloneDX SBOM of released crates, from `cargo-cyclonedx`, and of what is released with them.
 
+mod credentials;
 mod include;
 
 use super::*;

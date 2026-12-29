@@ -1,8 +1,6 @@
 //! CycloneDX files of the project, whose components a generated SBOM lists too.
 
 use super::*;
-use regex::Regex;
-use std::sync::LazyLock;
 
 /// Earlier versions allow unknown fields, which are not valid in the generated document.
 const VERSIONS: [&str; 3] = ["1.4", "1.5", "1.6"];
@@ -45,9 +43,10 @@ impl Part {
 fn of_document(file: &str, mut document: Value) -> Result<Part> {
     let version = document["specVersion"].as_str();
     if document["bomFormat"] != "CycloneDX" || !version.is_some_and(|it| VERSIONS.contains(&it)) {
+        let mut version = document["specVersion"].clone();
+        remove_all_credentials(&mut version, "specVersion")?;
         return Err(Error::invalid(format!(
-            "it must be CycloneDX JSON of a version from 1.4 to 1.6, and its specVersion is {}",
-            document["specVersion"]
+            "it must be CycloneDX JSON of a version from 1.4 to 1.6, and its specVersion is {version}"
         )));
     }
     for (name, field) in document.as_object().into_iter().flatten() {
@@ -55,12 +54,12 @@ fn of_document(file: &str, mut document: Value) -> Result<Part> {
             || field.as_array().is_some_and(Vec::is_empty)
             || field.as_object().is_some_and(serde_json::Map::is_empty);
         if !empty && !FIELDS.contains(&name.as_str()) {
+            check_name(name, "the document")?;
             return Err(Error::invalid(format!(
                 "it has {name}, and rcr includes only components and their dependencies"
             )));
         }
     }
-    remove_all_credentials(&mut document);
     let mut dependencies = list(&mut document, "dependencies")?;
     let mut components = list(&mut document, "components")?;
     let main = document
@@ -80,6 +79,8 @@ fn of_document(file: &str, mut document: Value) -> Result<Part> {
         return Err(Error::invalid("it lists no components"));
     }
     for (component, place) in components.iter_mut().zip(places) {
+        remove_unpublished(component);
+        remove_all_credentials(component, &place)?;
         if ["type", "name"]
             .iter()
             .any(|field| text(&component[*field]).is_empty())
@@ -113,7 +114,8 @@ fn of_document(file: &str, mut document: Value) -> Result<Part> {
             "its dependencies name {value}, which is none of its components"
         )))
     };
-    for dependency in &mut dependencies {
+    for (index, dependency) in dependencies.iter_mut().enumerate() {
+        remove_all_credentials(dependency, &format!("/dependencies/{index}"))?;
         if !list(dependency, "provides")?.is_empty() {
             return Err(cryptographic_assets());
         }
@@ -191,26 +193,53 @@ fn merge(component: &mut Value, copy: Value) {
     }
 }
 
-/// Removes user names and passwords from every URL, also inside other text and in the qualifiers of package URLs.
-fn remove_all_credentials(value: &mut Value) {
+/// Removes the fields of a component, and of those inside it, that are not published.
+fn remove_unpublished(value: &mut Value) {
     match value {
-        Value::Object(fields) => fields.values_mut().for_each(remove_all_credentials),
-        Value::Array(values) => values.iter_mut().for_each(remove_all_credentials),
-        Value::String(text) => {
-            // They end before `/`, `?` or `#`, which can be encoded, and in a package URL before the next qualifier.
-            static PATTERNS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
-                ["", "&"].map(|end| {
-                    Regex::new(&format!(
-                        r#"(?i)((?::|%3A)(?:/|%2F){{2}})(?:[^/?\#\s<>"%{end}]|%(?:[013-9A-F][0-9A-F]|2[0-24-9A-E]|3[0-9A-E]))*(?:@|%40)"#
-                    ))
-                    .expect("the pattern is valid")
-                })
-            });
-            let pattern = &PATTERNS[usize::from(text.starts_with("pkg:"))];
-            *text = pattern.replace_all(text, "$1").into_owned();
+        Value::Object(fields) => {
+            // It says where a scanner found the component, with paths of that machine.
+            fields.remove("evidence");
+            // It signs the references, which change.
+            fields.remove("signature");
+            fields.values_mut().for_each(remove_unpublished);
         }
+        Value::Array(values) => values.iter_mut().for_each(remove_unpublished),
         _ => {}
     }
+}
+
+/// Removes user names and passwords from every URL, also inside other text and in the qualifiers of package URLs.
+///
+/// The error has only the `place` of the component or dependency, because a URL would show the password.
+fn remove_all_credentials(value: &mut Value, place: &str) -> Result {
+    match value {
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(name, field)| {
+            check_name(name, place)?;
+            remove_all_credentials(field, place)
+        }),
+        Value::Array(values) => values
+            .iter_mut()
+            .try_for_each(|value| remove_all_credentials(value, place)),
+        Value::String(text) => {
+            *text = credentials::removed(text).ok_or_else(|| {
+                Error::invalid(format!(
+                    "{place} has a URL in which a password cannot be told from the rest; remove or correct the URL in the file"
+                ))
+            })?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a field whose name has a URL with a password, because two fields could get the same name without it.
+fn check_name(name: &str, place: &str) -> Result {
+    if credentials::removed(name).is_some_and(|clean| clean == name) {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "{place} has a field whose name is a URL with a user name or password; remove it from the file"
+    )))
 }
 
 /// Takes the list `field` of `object`, which can be missing.
@@ -250,10 +279,6 @@ fn is_private(component: &serde_json::Map<String, Value>) -> bool {
 fn prefix_references(value: &mut Value, file: &str, known: &mut BTreeSet<String>) -> Result {
     match value {
         Value::Object(fields) => {
-            // It says where a scanner found the component, with paths of that machine.
-            fields.remove("evidence");
-            // It signs the references that change here.
-            fields.remove("signature");
             if is_private(fields) {
                 fields.remove("purl");
             }
