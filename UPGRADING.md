@@ -1,5 +1,16 @@
 # Upgrading
 
+## 0.9.0 to 0.9.1
+
+[#114](https://github.com/dblock/rust-crate-release/pull/114) refuses a new [channel build](docs/cli.md#pre-release-channels) of a commit without the code of the last stable release, with `branch-updates = "none"`. A project that builds every commit can see such a run fail when a later commit was released while the run waited. Build a later commit instead. A second run of an existing build still works.
+
+[#116](https://github.com/dblock/rust-crate-release/pull/116) stops a release when a [hook](docs/releases.md#custom-hooks) or a project command makes a commit. Remove the commit from the hook or the command. To add edits to the release commit, make them in a `prepare` hook. For the next development commit, use a `next` hook. rcr commits these edits itself.
+
+A release with a [generated SBOM](docs/cli.md#sbom) can also stop in two new cases:
+
+- [#113](https://github.com/dblock/rust-crate-release/pull/113): a URL in a file that the SBOM includes has a password that rcr cannot tell from a path. Remove the password from the file.
+- [#118](https://github.com/dblock/rust-crate-release/pull/118): an image has an `os-release` file or a package database over 64 MiB, or more than 256 MiB of them together.
+
 ## 0.8.0 to 0.9.0
 
 [#106](https://github.com/dblock/rust-crate-release/pull/106) stops a release, a dry run and `rcr prepare` when GitHub would change the name of a release asset. Before, such a release failed after the upload, when its tag and its GitHub Release existed. Names have ASCII letters, digits, dots, dashes, underscores, plus signs and at signs. A dot cannot be first or last, or follow another dot. Name the file `My.App.zip` or `my-app.zip` instead of `My App.zip`, for example.
