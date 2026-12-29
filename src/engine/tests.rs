@@ -2960,8 +2960,12 @@ fn channel_builds_with_tag_only_releases_follow_the_stable_releases_of_their_bra
     assert_eq!(next(&higher)?, "0.2.0-next.1");
     push_tag_only_release(&fixture, &higher, "0.2.0")?;
     assert_eq!(next(&higher)?, "0.2.1-next.1");
-    // Releases up to the tip of the branch count for an older commit too.
-    assert_eq!(next(&placeholder)?, "0.2.1-next.1");
+    // An older commit does not have the code of the last release.
+    let error = next(&placeholder).unwrap_err().to_string();
+    assert!(
+        error.contains("does not have the code of v0.2.0"),
+        "{error}"
+    );
     // Another branch has released the version, so its builds would come after it.
     push_tag(&fixture, &orphan, "v0.2.1")?;
     let error = next(&higher).unwrap_err().to_string();
@@ -2974,6 +2978,102 @@ fn channel_builds_with_tag_only_releases_follow_the_stable_releases_of_their_bra
     let prerelease = set_manifest(&fixture, "0.3.0-rc.1")?;
     let error = next(&prerelease).unwrap_err().to_string();
     assert!(error.contains("needs a stable manifest version"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_channel_build_has_the_code_of_the_release_before_it() -> Result {
+    // The manifest has a placeholder, the released version, or a higher one.
+    for (manifest, next) in [
+        ("0.0.0", "1.4.1-next.1"),
+        ("1.4.0", "1.4.1-next.1"),
+        ("1.5.0", "1.5.0-next.2"),
+    ] {
+        for updates in [TagUpdates::Commit, TagUpdates::None] {
+            let (fixture, mut engine) = channel_fixture()?;
+            engine.components.branch_updates = BranchUpdates::None;
+            let root = fixture.project.root();
+            let channel = crate::channel::PrereleaseChannel::new("next")?;
+            let built = set_manifest(&fixture, manifest)?;
+            let build = format!("{manifest}-next.1");
+            let late = push_change(root, "late.txt")?;
+            let source = push_change(root, "release.txt")?;
+            if updates == TagUpdates::Commit {
+                push_tag_only_release(&fixture, &built, &build)?;
+                push_tag_only_release(&fixture, &source, "1.4.0")?;
+            } else {
+                push_tag(&fixture, &built, &format!("v{build}"))?;
+                push_tag(&fixture, &source, "v1.4.0")?;
+            }
+            let after = push_change(root, "after.txt")?;
+            let select = |source: &str, requested: Option<&str>| -> Result<String> {
+                let requested = requested.map(Version::parse).transpose()?;
+                let selected = channel.next_build(
+                    fixture.git.as_ref(),
+                    (BranchUpdates::None, updates),
+                    &Version::parse(manifest)?,
+                    source,
+                    requested.as_ref(),
+                )?;
+                Ok(selected.version.to_string())
+            };
+            for requested in [None, Some(next)] {
+                let error = select(&late, requested).unwrap_err().to_string();
+                assert!(
+                    error.contains("does not have the code of v1.4.0"),
+                    "{manifest} {updates:?}: {error}"
+                );
+            }
+            // A build of the release or of a later commit, and one that exists.
+            assert_eq!(select(&source, None)?, next);
+            assert_eq!(select(&after, None)?, next);
+            assert_eq!(select(&built, None)?, build);
+            // An earlier job selected a version that is lower than the release.
+            if manifest != "1.5.0" {
+                let earlier = format!("{manifest}-next.2");
+                assert_eq!(select(&late, Some(&earlier))?, earlier);
+            }
+
+            // It stays refused after a release that is higher than the build.
+            push_tag(&fixture, &after, "v2.0.0")?;
+            let error = select(&late, Some(next)).unwrap_err().to_string();
+            assert!(
+                error.contains("does not have the code of v1.4.0"),
+                "{manifest} {updates:?}: {error}"
+            );
+
+            reset(&fixture, &late)?;
+            let error = engine.release(ReleaseRequest::default()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not have the code of v2.0.0"),
+                "{error}"
+            );
+            assert_eq!(fixture.git.remote_tag(&format!("v{next}"))?, None);
+            assert_eq!(fixture.host.publication_count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_channel_build_of_a_release_that_moved_the_branch_has_its_code() -> Result {
+    let (fixture, _) = channel_fixture()?;
+    let root = fixture.project.root();
+    let source = fixture.git.inspect()?.head;
+    let message = format!("Release 1.4.0\n\nRelease-Source: {source}");
+    command::run(root, "git", &["commit", "--allow-empty", "-m", &message])?;
+    let released = push_change(root, "after.txt")?;
+    push_tag(&fixture, &format!("{released}~1"), "v1.4.0")?;
+    let selected = crate::channel::PrereleaseChannel::new("next")?.next_build(
+        fixture.git.as_ref(),
+        (BranchUpdates::None, TagUpdates::Commit),
+        &Version::new(0, 0, 0),
+        &source,
+        None,
+    )?;
+    assert_eq!(selected.version, Version::parse("1.4.1-next.1")?);
     Ok(())
 }
 
