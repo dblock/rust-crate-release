@@ -467,6 +467,15 @@ fn credentials_in_source_urls_are_removed() -> TestResult {
             "pkg:cargo/lib@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fexample.com%2Forg%2Flib%40abc",
         ),
         ("pkg:cargo/lib@1.0.0", "pkg:cargo/lib@1.0.0"),
+        // An encoded character does not end a password, and a package URL encodes it once more.
+        (
+            "git+https://me:s3%2Fcr%40e%3Ft@example.com/lib#lib@1.0.0",
+            "git+https://example.com/lib#lib@1.0.0",
+        ),
+        (
+            "pkg:cargo/lib@1.0.0?vcs_url=git%2Bhttps://me:s3%252Fcr%2540e%26t%40example.com/lib%40abc",
+            "pkg:cargo/lib@1.0.0?vcs_url=git%2Bhttps://example.com/lib%40abc",
+        ),
         (
             "git+https://example.com/lib?token=s3cret#lib@1.0.0",
             "git+https://example.com/lib#lib@1.0.0",
@@ -577,6 +586,7 @@ fn cargo_errors_leave_out_credentials() -> TestResult {
         ),
         ("write to me@example.com", "write to me@example.com"),
         ("http://me:s3(r)'et@host/x", "http://host/x"),
+        ("http://me:s3%2Fcr%40e%23t@host/x", "http://host/x"),
         (
             "invalid url `https://me:s3/cr@et@host/x`: invalid port number",
             "invalid url `https://host/x`: invalid port number",
@@ -1250,5 +1260,224 @@ fn credentials_in_an_included_file_are_removed_everywhere() -> TestResult {
         })]
     );
     assert!(part.dependencies.contains_key(&part.roots[0]));
+    Ok(())
+}
+
+/// Reads a file whose only component has `description`, and returns what is left of it.
+fn included(description: &str) -> Result<String> {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "components": [{"type": "library", "name": "a", "description": description}],
+        }))?,
+    )?;
+    Ok(text(&Part::file(&path)?.components[0]["description"]))
+}
+
+#[test]
+fn encoded_characters_in_an_included_password_do_not_end_it() -> TestResult {
+    for (url, expected) in [
+        ("https://user:pa%2Fss@host/a", "https://host/a"),
+        ("https://user:a%23b@host/x", "https://host/x"),
+        ("https://user:a%3fb@host/x", "https://host/x"),
+        ("https://user:p%40a%2Fb@host/x", "https://host/x"),
+        ("https://to%2Fken@host/x", "https://host/x"),
+        ("https://user:pw@host%40x", "https://x"),
+        ("https://user:pa\"ss@host/x", "https://host/x"),
+        ("https://user:pw@[::1]:80/@scope", "https://[::1]:80/@scope"),
+        (
+            "https://user:pw@host:8080/@scope",
+            "https://host:8080/@scope",
+        ),
+        (
+            "<https://user:pw@host>me@example.com",
+            "<https://host>me@example.com",
+        ),
+        (
+            "https://host/https://user:p%2Fw@b/x",
+            "https://host/https://b/x",
+        ),
+        ("https://https://user:p%2Fw@b/x", "https://https://b/x"),
+        ("https://user:a%3A%2F%2Fb@host/x", "https://host/x"),
+        (
+            "git+ssh://git@github.com:org/repo.git@abc",
+            "git+ssh://github.com:org/repo.git@abc",
+        ),
+        (
+            "pkg:npm/a@1?vcs_url=git%2Bssh%3A%2F%2Fgit%40github.com%3Aorg%2Frepo.git%40abc",
+            "pkg:npm/a@1?vcs_url=git%2Bssh%3A%2F%2Fgithub.com%3Aorg%2Frepo.git%40abc",
+        ),
+        ("file://user:pw@host/a", "file://host/a"),
+        // Only a real character ends the user name here, so the host is `b`.
+        ("https://host%3Fq=a@b/c", "https://b/c"),
+        // The whole URL is encoded, so its own encoded characters are encoded twice.
+        (
+            "https://proxy/?url=https%3A%2F%2Fuser%3Ap%252Fw%2540%40host%2Fa",
+            "https://proxy/?url=https%3A%2F%2Fhost%2Fa",
+        ),
+        (
+            "https://proxy/?url=https%253A%252F%252Fuser%253Ap%25252Fw%2540host%252Fa",
+            "https://proxy/?url=https%253A%252F%252Fhost%252Fa",
+        ),
+        (
+            "pkg:generic/a?download_url=https%3A%2F%2Fuser%3Ap%252Fw%40host%2Fa",
+            "pkg:generic/a?download_url=https%3A%2F%2Fhost%2Fa",
+        ),
+        (
+            "pkg:generic/a?download_url=https:%2F%2Fuser:p%2523w@host%2Fa",
+            "pkg:generic/a?download_url=https:%2F%2Fhost%2Fa",
+        ),
+        (
+            "pkg:generic/a?download_url=https://user:p%2540w%40host/a%40b",
+            "pkg:generic/a?download_url=https://host/a%40b",
+        ),
+        (
+            "pkg:generic/a?download_url=https://user:se&cret%40host/a&x=1",
+            "pkg:generic/a?download_url=https://host/a&x=1",
+        ),
+        // The qualifier is not encoded.
+        (
+            "pkg:generic/a?download_url=https://user:pa%2Fss@host/a",
+            "pkg:generic/a?download_url=https://host/a",
+        ),
+    ] {
+        assert_eq!(included(url)?, expected, "{url}");
+    }
+    Ok(())
+}
+
+#[test]
+fn included_text_without_credentials_does_not_change() -> TestResult {
+    for text in [
+        "https://example.com/@scope",
+        "http://localhost:4873/@scope/a/-/a-1.0.0.tgz",
+        "http://[::1]/@scope",
+        "http://[::1]:80/@scope",
+        "http://[fe80::1%25en0]:80/@scope",
+        "file:///home/@scope",
+        "file://C:/node_modules/@scope/a",
+        "https://example.com?by=me@example.com",
+        "https://example.com#me@example.com",
+        "https://https://example.com/@scope",
+        "write to me@example.com, see https://example.com",
+        "[\"https://example.com:80\",\"me@example.com\"]",
+        "http://localhost:PORT by me@example.com",
+        "50% of 100%25 at https://example.com/%zz/é%",
+        "git@github.com:acme/widget.git",
+        "pkg:npm/%40scope/a@1.0.0",
+        "pkg:generic/a?download_url=https:%2F%2Fgood.example%3Fx=@evil.example%2Fa",
+        "pkg:generic/a?download_url=https%3A%2F%2Fgood.example%3Fx%3D%40evil.example",
+        "pkg:generic/a?download_url=https://good.example&by=me@example.com",
+        "pkg:generic/a?vcs_url=git%2Bhttps://example.com/org/lib%40abc",
+        "https://proxy/?url=https%3A%2F%2Fgood.example&by=me@example.com",
+    ] {
+        assert_eq!(included(text)?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_included_password_that_cannot_be_told_from_the_rest_is_an_error() {
+    for url in [
+        "https://user:pa/ss@host",
+        "https://user:pa?ss@host/x",
+        "https://user:pa#ss@host/x",
+        "https://user:1a/ss@host/x",
+        "https://user:123456/ss@host/x",
+        "https://user:/pass@host/x",
+        "https://user:pass@w:rd/s@host/x",
+        "ssh://me@example.com:pa/ss@host/x",
+        "file://user:pa/ss@host/x",
+        "https%3A%2F%2Fuser%3Apa%2Fss%40host",
+        "https%3A%2F%2Fuser%3Apass%2540host",
+        "pkg:generic/a?download_url=https%3A%2F%2Fuser%3Apa%2Fss%40host%2Fx",
+        "pkg:generic/a?download_url=https://user:pass&x=ss%40host",
+        // The host is `good.example` if the qualifier is encoded, and `evil.example` if not.
+        "pkg:generic/a?download_url=https://good.example%3Fx=@evil.example/a",
+        "pkg:generic/a?download_url=https://user:pass%40a%2Fb@host/x",
+    ] {
+        let error = included(url).expect_err(url).to_string();
+        assert!(
+            error.contains("portal.cdx.json") && error.contains("/components/0"),
+            "{error}"
+        );
+        assert!(
+            !["://", "%3A", "user", "evil", "host"]
+                .iter()
+                .any(|part| error.contains(part)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_url_in_a_field_that_is_left_out_is_not_an_error() -> TestResult {
+    let url = "https://user:pa/ss@host";
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    let document = json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "metadata": {"properties": [{"name": "a", "value": url}]},
+        "components": [{
+            "type": "library",
+            "name": "a",
+            "evidence": {"occurrences": [{"location": url}]},
+            "signature": {"value": url},
+        }],
+    });
+    fs::write(&path, serde_json::to_vec(&document)?)?;
+    let components = Part::file(&path)?.components;
+    assert!(!serde_json::to_string(&components)?.contains("host"));
+    Ok(())
+}
+
+#[test]
+fn an_error_about_an_included_file_shows_no_credentials() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("portal.cdx.json");
+    let component = json!({"type": "library", "name": "a"});
+    for url in ["https://user:s3cret@host/x", "https://user:s3cret/x@host"] {
+        let mut field = component.clone();
+        field["properties"] = json!([{"name": "a", "value": "b", url: "c"}]);
+        for document in [
+            json!({"bomFormat": "CycloneDX", "specVersion": url, "components": [component]}),
+            json!({"bomFormat": "CycloneDX", "specVersion": [url], "components": [component]}),
+            json!({"bomFormat": "CycloneDX", "specVersion": "1.6", url: "a", "components": [component]}),
+            json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [field]}),
+            json!([url]),
+        ] {
+            fs::write(&path, serde_json::to_vec(&document)?)?;
+            let error = Part::file(&path)
+                .err()
+                .ok_or(document.to_string())?
+                .to_string();
+            assert!(error.contains("portal.cdx.json"), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_included_text_is_cleaned_quickly() -> TestResult {
+    let started = std::time::Instant::now();
+    for (url, clean) in [
+        ("https://a:b/ ", "https://a:b/ "),
+        ("://a:b/", "://a:b/"),
+        ("ssh://git@host:a/b", "ssh://host:a/b"),
+        ("https://user:pass@host/", "https://host/"),
+    ] {
+        let text = url.repeat((1 << 19) / url.len());
+        assert!(
+            included(&text)? == clean.repeat((1 << 19) / url.len()),
+            "{url}"
+        );
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
     Ok(())
 }
