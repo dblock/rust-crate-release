@@ -1204,6 +1204,21 @@ fn check_tag_only_channel_jobs(binary: &Path) -> Result {
     let later = checkout("later", &git_text(root, &["rev-parse", "HEAD"])?)?;
     let next = success(action(&later).args(["set-version", "next"]).output()?)?;
     assert_eq!(next["version"], "0.1.1-next.177");
+
+    // After a release from a newer commit, that one gets no new build, and the rerun still finds its own.
+    fs::write(root.join("released.txt"), "released\n")?;
+    commit(root)?;
+    git_text(root, &["push", "origin", "HEAD:refs/tags/v0.2.0"])?;
+    for command in ["channel", "set-version"] {
+        let output = action(&later).args([command, "next"]).output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("does not have the code of v0.2.0"),
+            "{error}"
+        );
+    }
+    let found = success(action(&again).args(["channel", "next"]).output()?)?;
+    assert_eq!(found["version"], "0.1.1-next.176");
     Ok(())
 }
 

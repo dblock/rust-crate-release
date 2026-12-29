@@ -48,7 +48,7 @@ Each workflow resolves one changelog provider for preparation and next developme
 
 `Git::with_channels` declares the channels of the project, and the checks for a higher release ignore their builds. A build of a channel that is no longer declared is an ordinary prerelease.
 
-`PrereleaseChannel::next_build` selects the version for the release, `rcr channel` and `rcr set-version`. With `branch-updates = "none"`, `ReleaseRepository::highest_stable_release` finds the release that the version is compared with. A stable release can appear between a job that builds files and the job that releases them. So an exact version is also accepted when it was the next build before the latest releases.
+`PrereleaseChannel::next_build` selects the version for the release, `rcr channel` and `rcr set-version`. With `branch-updates = "none"`, `ReleaseRepository::highest_stable_release` finds the release that the version is compared with. A stable release can appear between a job that builds files and the job that releases them. So an exact version is also accepted when it was the next build before the latest releases. The commit must have the code of the highest stable release below the build. Otherwise a late run on an older commit would replace the release with older code.
 
 ## Releases Through Pull Requests
 

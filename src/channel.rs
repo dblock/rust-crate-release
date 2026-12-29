@@ -198,12 +198,13 @@ impl PrereleaseChannel {
         if let Some(existing) = self.existing(&builds, source, tag_updates)? {
             return Ok(existing);
         }
-        let base = match updates {
-            BranchUpdates::Push | BranchUpdates::PullRequest => manifest.clone(),
-            BranchUpdates::None => match repository.highest_stable_release(None)? {
-                Some(released) if *manifest <= released => next_patch(&released)?,
-                _ => manifest.clone(),
-            },
+        let released = match updates {
+            BranchUpdates::Push | BranchUpdates::PullRequest => None,
+            BranchUpdates::None => repository.highest_stable_release(None)?,
+        };
+        let base = match &released {
+            Some(released) if manifest <= released => next_patch(released)?,
+            _ => manifest.clone(),
         };
         if updates == BranchUpdates::None
             && let Some(requested) = requested
@@ -213,6 +214,8 @@ impl PrereleaseChannel {
         {
             let selected = self.number(&earlier, &builds)?;
             if selected.version == *requested {
+                let released = repository.highest_stable_release(Some(&earlier))?;
+                self.check_code(repository, released.as_ref(), source)?;
                 return Ok(selected);
             }
         }
@@ -223,7 +226,33 @@ impl PrereleaseChannel {
                 self.name
             )));
         }
+        self.check_code(repository, released.as_ref(), source)?;
         self.number(&base, &builds)
+    }
+
+    /// Checks that `source` has the code of `released`, the highest stable release below its build. The release's
+    /// commit is in the history of `source`, or the release was made from `source`.
+    fn check_code(
+        &self,
+        repository: &dyn ReleaseRepository,
+        released: Option<&Version>,
+        source: &str,
+    ) -> Result {
+        let Some(released) = released else {
+            return Ok(());
+        };
+        let Some(commit) = repository.remote_tag(&format!("v{released}"))? else {
+            return Ok(());
+        };
+        if repository.contains(&repository.branch_commit(&commit)?, source)?
+            || repository.release_source(&commit, released)? == source
+        {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "the commit {source} does not have the code of v{released}, so a build of it on the {} channel would replace the release with older code; build a newer commit of the branch",
+            self.name
+        )))
     }
 
     /// Checks that `version` is a build of `base` on this channel.

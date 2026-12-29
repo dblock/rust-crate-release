@@ -7,6 +7,7 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - [#113](https://github.com/dblock/rust-crate-release/pull/113): Remove a password with an encoded character, such as `%2F`, from the URLs of [files that a generated SBOM includes](docs/cli.md#include-your-own-files). The release published the password, or a part of it. When a password cannot be told from a path, the release now stops - [@dblock](https://github.com/dblock).
+- [#114](https://github.com/dblock/rust-crate-release/pull/114): Refuse a new [channel build](docs/cli.md#pre-release-channels) of a commit without the code of the last release, with `branch-updates = "none"`. The build had a higher version than the release - [@dblock](https://github.com/dblock).
 
 ## [0.9.0] - 2026-12-29
 
