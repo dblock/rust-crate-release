@@ -674,7 +674,7 @@ fn preflight(cli: &Cli, root: &Path, config: &crate::cli::Configuration) -> Resu
     let branch = config.release_branch(root, &default)?;
     let publish_command = std::env::var("RCR_PUBLISH_COMMAND").is_ok_and(|value| !value.is_empty())
         || config.publish_command.is_some();
-    let git = Git::new(root, &branch, &config.remote)?;
+    let git = Git::new(root, &branch, &config.remote)?.with_channels(config.declared_channels()?);
     let mut checks = vec![Git::check_clean_checkout(root)?];
     if let Some(request) = version_request()?
         && let (_, Some(channel)) = config.resolve(Some(&request))?

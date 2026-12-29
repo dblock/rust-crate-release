@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use tar::Archive;
 use toml_edit::{DocumentMut, Item, value};
 
@@ -32,6 +33,10 @@ pub trait PackageProject: Send + Sync {
     fn root(&self) -> &Path;
     fn metadata(&self) -> Result<PackageMetadata>;
     fn set_version(&self, version: &Version) -> Result;
+    /// Whether `set_version` changes the manifest. If not, a release is made from the source commit as it is.
+    fn writes_version(&self) -> bool {
+        true
+    }
     fn build(&self, directory: &Path, source_date_epoch: i64) -> Result<Artifact>;
     fn verify_consumer(&self, artifact: &Artifact) -> Result;
     /// Checks that the archive holds only files from `commit`, byte for byte, apart from allowed generated files.
@@ -238,6 +243,10 @@ pub struct CargoPackage {
     registry: bool,
     generated: Vec<Entry>,
     sbom: Option<SbomSource>,
+    /// Where `set_version` keeps the version, if it leaves the manifest unchanged.
+    released: Option<Arc<Mutex<Option<Version>>>>,
+    /// Whether an unchanged manifest must already have the released version.
+    fixed: bool,
 }
 
 /// Files that Cargo writes into every archive instead of copying them from the source.
@@ -276,6 +285,31 @@ impl CargoPackage {
             registry: true,
             generated: Vec::new(),
             sbom: None,
+            released: None,
+            fixed: false,
+        })
+    }
+
+    /// Keeps the released version in memory instead of writing it into the manifest and `Cargo.lock`.
+    ///
+    /// The metadata has the version of the manifest until `set_version`, so each release needs its own instance.
+    pub fn without_writing_version(mut self) -> Self {
+        self.released = Some(Arc::default());
+        self
+    }
+
+    /// Leaves the manifest unchanged and only accepts the version that it has, which crates.io takes from it.
+    pub fn with_version_of_manifest(mut self) -> Self {
+        self.fixed = true;
+        self.without_writing_version()
+    }
+
+    fn released(&self) -> Result<Option<Version>> {
+        self.released.as_ref().map_or(Ok(None), |released| {
+            Ok(released
+                .lock()
+                .map_err(|_| Error::invalid("the released version is unavailable"))?
+                .clone())
         })
     }
 
@@ -693,12 +727,32 @@ impl PackageProject for CargoPackage {
         let (_, package) = self.cargo_metadata()?;
         Ok(PackageMetadata {
             name: required_string(&package, "name")?.into(),
-            version: Version::parse(required_string(&package, "version")?)?,
+            version: match self.released()? {
+                Some(version) => version,
+                None => Version::parse(required_string(&package, "version")?)?,
+            },
             manifest_path: self.manifest.clone(),
         })
     }
 
+    fn writes_version(&self) -> bool {
+        self.released.is_none()
+    }
+
     fn set_version(&self, version: &Version) -> Result {
+        if let Some(released) = &self.released {
+            let current = self.metadata()?.version;
+            if self.fixed && current != *version {
+                return Err(Error::invalid(format!(
+                    "crates.io takes the version from Cargo.toml, which has {current}, and this release does not write {version} into it"
+                )));
+            }
+            *released
+                .lock()
+                .map_err(|_| Error::invalid("the released version is unavailable"))? =
+                Some(version.clone());
+            return Ok(());
+        }
         let source = fs::read_to_string(&self.manifest)?;
         let mut document = parse_document(&source)?;
         let package = document
@@ -1849,6 +1903,44 @@ pub(crate) mod tests {
             package.set_version(&Version::new(2, 0, 0)).unwrap();
             assert_eq!(unchanged, fs::read(&lock).unwrap());
         }
+    }
+
+    #[test]
+    fn an_unwritten_version_changes_no_file_and_only_the_metadata() {
+        let fixture = tempfile::tempdir().unwrap();
+        // Neither an inherited version nor a missing Cargo.lock matters, because nothing is written.
+        fs::write(
+            fixture.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"product\"]\nresolver = \"3\"\n[workspace.package]\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.path().join("product/src")).unwrap();
+        fs::write(fixture.path().join("product/src/lib.rs"), "").unwrap();
+        let manifest = fixture.path().join("product/Cargo.toml");
+        let source = "[package]\nname = \"product\"\nversion.workspace = true\nedition = \"2024\"\npublish = false\n";
+        fs::write(&manifest, source).unwrap();
+        let package = CargoPackage::for_github_release(fixture.path(), &manifest).unwrap();
+        assert!(package.writes_version());
+        let package = package.without_writing_version();
+        assert!(!package.writes_version());
+        assert_eq!(package.metadata().unwrap().version, Version::new(0, 0, 0));
+        package.set_version(&Version::new(1, 2, 3)).unwrap();
+        assert_eq!(package.metadata().unwrap().version, Version::new(1, 2, 3));
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), source);
+        assert!(!fixture.path().join("Cargo.lock").exists());
+
+        let registry = super::tests::fixture("rcr-unwritten-fixture", false);
+        let package = CargoPackage::new(registry.path())
+            .unwrap()
+            .with_version_of_manifest();
+        let version = package.metadata().unwrap().version;
+        package.set_version(&version).unwrap();
+        let error = package
+            .set_version(&Version::new(9, 9, 9))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not write 9.9.9 into it"), "{error}");
+        assert_eq!(package.metadata().unwrap().version, version);
     }
 
     #[test]

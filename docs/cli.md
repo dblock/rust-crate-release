@@ -107,6 +107,7 @@ Artifacts and diagnostics are in Git's private metadata directory. `git rev-pars
 | `crates` | Release [several crates](#several-crates-per-release) together. |
 | `next-version` | Choose the next development version: `patch` (default), `minor`, `major`, `disabled` or a higher exact version. With `branch-updates = "none"`, only `disabled`, its default. |
 | `branch-updates` | `push` (default) pushes the release commit and the next development version to the branch. `pull-request` brings them there with a [pull request](#releases-through-pull-requests). `none` makes a [tag-only release](#tag-only-releases). |
+| `tag-updates` | `commit` (default) commits the version, `Cargo.lock`, references, changelog and prepared files to the tag. `none` [tags the source commit as it is](#tag-the-source-commit). |
 | `changelog` | Set the changelog path, inside the Git root and without symbolic links. |
 | `changelog-format` | `automatic` (default), `keep-a-changelog`, `intridea`, `disabled` or [`github-release-notes`](changelogs.md#github-release-notes). |
 | `placeholder`, `sections` | Customize the [changelog](changelogs.md) template. |
@@ -144,6 +145,7 @@ changelog = "CHANGELOG.md"
 changelog-format = "automatic"
 next-version = "patch"
 branch-updates = "push"
+tag-updates = "commit"
 validation = [
   ["cargo", "fmt", "--all", "--", "--check"],
   ["cargo", "test", "--locked"],
@@ -219,6 +221,33 @@ The release commit has a `Branch-Updates: none` trailer. It tells rcr which bran
 
 To build files in other jobs, run `rcr set-version` with the same version in each of them. It writes the version into the manifest, `Cargo.lock` and references, and commits nothing. It runs no `prepare-command` and no hooks of a project runner, so their changes are only in the release commit.
 
+### Tag the Source Commit
+
+From 0.9.0, a tag-only release can change no file, so its tag is on the commit of the branch that you release:
+
+```toml
+branch-updates = "none"
+tag-updates = "none"
+destinations = ["github"]
+```
+
+The manifest at the tag keeps its own version, for example `0.0.0`. Your build gets the released version from rcr, in `RCR_RELEASE_VERSION`:
+
+```rust
+const VERSION: &str = match option_env!("RCR_RELEASE_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+```
+
+- `package-command`, `artifact-check-command` and `validation` get the variable. `validation` also gets it without this setting. Jobs that build files themselves set it from the version that they [select first](actions.md#build-files-with-the-builds-version).
+- File names, the [inventory](#github-only-binary-releases), the [SBOM](#sbom) and the GitHub Release have the released version.
+- `cargo build` at the tag, without the variable, shows the version in the manifest.
+- The release fails before it builds if a [reference](#version-and-release-references), the changelog, `prepare-command` or a hook changes a tracked file or adds one that Git does not ignore.
+- It needs `branch-updates = "none"`. A semantic release also needs `changelog-format` set to `disabled` or `github-release-notes`.
+- crates.io takes the version from the manifest, so a release to crates.io fails unless the manifest already has the released version. A [channel](#pre-release-channels) that lists `crates-io` is refused, and a GitHub-only channel works.
+- `rcr set-version` fails, because there is nothing to write.
+
 ### Prerelease Versions
 
 A numeric release can publish a prerelease, such as `1.2.0-rc.1`. Set it in the manifest or pass it as the version.
@@ -254,11 +283,12 @@ crates.io versions are permanent, and nothing removes them. Prefer a GitHub-only
 What a build does:
 
 - Its version is the manifest version plus `-<channel>.<n>`, where `<n>` is one more than the highest such tag on the remote. The manifest version must be stable and not released yet. With [`branch-updates = "none"`](#tag-only-releases), it can be released or a placeholder, because the version can come from the last stable release.
-- It commits the version change on top of the tested commit and pushes only the tag. No branch, changelog or next version changes.
+- It commits the version change on top of the tested commit and pushes only the tag. With [`tag-updates = "none"`](#tag-the-source-commit), the tag is on the tested commit. No branch, changelog or next version changes.
 - Its notes list the commits since the highest stable tag, or GitHub's notes with `github-release-notes`.
 - A [binary release](#github-only-binary-releases) attaches its assets as usual. Otherwise no files are attached and no crate is published, unless the channel lists `crates-io`. Then rcr pushes the tag, publishes the crate and attaches it.
+- Builds of a declared channel never stop a release with a lower version. Keep the channel in `rcr.toml` while its tags exist, because builds of a removed channel count as ordinary prereleases.
 - The tested commit may be behind its branch. A branch other than the default must be in [`branches`](#patch-branches).
-- Running again on a commit with a build finishes that build and keeps its version, even after a newer stable release or a change of the setting. If another run takes the number first, the run fails and asks for a concurrency group. If the base version is released while a new build runs, the build stops before it pushes or publishes. With `branch-updates = "none"`, it continues with the version it has.
+- Running again on a commit with a build finishes that build and keeps its version, even after a newer stable release or a change of `branch-updates`. After a change of `tag-updates`, the commit gets a new build. If another run takes the number first, the run fails and asks for a concurrency group. If the base version is released while a new build runs, the build stops before it pushes or publishes. With `branch-updates = "none"`, it continues with the version it has.
 
 A version that names a build of a declared channel must be its next build, or the existing build of the commit. With `branch-updates = "none"`, a build version that an earlier job selected is still accepted after a newer stable release of the same branch. When another branch has released the build's base version, raise the version in the manifest. Any other prerelease, such as `0.2.0-rc.1`, is a [prerelease release](#prerelease-versions). To run a channel on every successful test run, see [Channel Builds](actions.md#pre-release-channel-builds).
 

@@ -131,3 +131,23 @@ fn version_edits_move_every_crate_and_the_requirements_between_them() -> Result 
     assert!(lock.contains("name = \"set-tool\"\nversion = \"0.1.0\""));
     Ok(())
 }
+
+#[test]
+fn an_unwritten_version_leaves_every_crate_unchanged() -> Result {
+    let project = workspace("0.1.0")?;
+    let root = project.root();
+    let set = |package: CargoPackage| CrateSet::new(package, &["set-core".into()]);
+    let widget = || CargoPackage::from_manifest(root.join("widget/Cargo.toml"));
+    let fixed = set(widget()?.with_version_of_manifest())?;
+    assert!(!fixed.writes_version());
+    fixed.set_version(&Version::new(0, 1, 0))?;
+    let error = fixed.set_version(&Version::new(0, 2, 0)).unwrap_err();
+    assert!(
+        error.to_string().contains("does not write 0.2.0 into it"),
+        "{error}"
+    );
+    for manifest in ["core/Cargo.toml", "widget/Cargo.toml"] {
+        assert!(std::fs::read_to_string(root.join(manifest))?.contains("version = \"0.1.0\""));
+    }
+    Ok(())
+}

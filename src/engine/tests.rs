@@ -1880,6 +1880,21 @@ fn a_rerun_from_the_source_commit_reuses_the_release_commit() -> Result {
     assert_eq!(again.commit(), Some(commit.as_str()));
     assert_eq!(fixture.git.remote_head()?, merged);
 
+    // A build of a declared channel does not either, although any other prerelease does.
+    command::run(&root, "git", &["reset", "--hard", &source])?;
+    push_tag(&fixture, &merged, "v0.2.0-next.1")?;
+    let error = fixture.git.check_push().unwrap_err().to_string();
+    assert!(
+        error.contains("v0.2.0-next.1 was released after v0.1.0"),
+        "{error}"
+    );
+    let channel = crate::channel::PrereleaseChannel::new("next")?;
+    (*fixture.git)
+        .clone()
+        .with_channels(vec![channel])
+        .check_push()?;
+    command::run(&root, "git", &["push", "origin", ":v0.2.0-next.1"])?;
+
     // A later release on the branch does.
     command::run(&root, "git", &["reset", "--hard", &merged])?;
     let pending = fs::read_to_string(root.join("CHANGELOG.md"))?;
@@ -3031,7 +3046,7 @@ fn a_build_tag_that_is_not_on_a_commit_takes_its_number() -> Result {
         let manifest = Version::new(0, 1, 0);
         let next = channel.next_build(
             fixture.git.as_ref(),
-            BranchUpdates::Push,
+            (BranchUpdates::Push, TagUpdates::Commit),
             &manifest,
             &source,
             None,
@@ -3064,7 +3079,7 @@ fn a_channel_build_reads_many_tags_with_few_git_processes() -> Result {
     let before = command::COMMANDS.get();
     let selected = channel.next_build(
         fixture.git.as_ref(),
-        BranchUpdates::None,
+        (BranchUpdates::None, TagUpdates::Commit),
         &Version::new(0, 0, 0),
         &source,
         None,
@@ -3126,5 +3141,211 @@ fn a_channel_build_keeps_the_version_of_an_earlier_job_after_a_stable_release() 
         fixture.git.remote_tag("v0.3.1-next.1")?.as_deref(),
         released.commit()
     );
+    Ok(())
+}
+
+/// Makes the fixture release a GitHub-only package without writing its version. Each release needs a new package.
+fn unwritten(fixture: &mut Fixture) -> Result {
+    let root = fixture.project.root();
+    let package = CargoPackage::for_github_release(root, root.join("Cargo.toml"))?;
+    fixture.engine.components.package = Arc::new(package.without_writing_version());
+    fixture.engine.components.publisher = None;
+    Ok(())
+}
+
+#[test]
+fn an_unwritten_version_is_released_from_the_source_commit() -> Result {
+    let mut fixture = tag_only_fixture(&["0.3.0"])?;
+    let root = fixture.project.root().to_path_buf();
+    let source = fixture.git.inspect()?.head;
+    for _ in 0..2 {
+        unwritten(&mut fixture)?;
+        let output = fixture.engine.release(explicit("0.3.0"))?;
+        assert_eq!(output.commit(), Some(source.as_str()));
+        assert_eq!(output.release().version(), &Version::new(0, 3, 0));
+        fixture.git.assert_clean()?;
+        command::run(&root, "git", &["tag", "--delete", "v0.3.0"])?;
+    }
+    assert_eq!(fixture.git.remote_head()?, source);
+    assert_eq!(fixture.git.remote_tag("v0.3.0")?, Some(source.clone()));
+    assert_eq!(hosted(&fixture, "v0.3.0")?["commit"], source.as_str());
+    assert_eq!(fixture.host.publication_count(), 1);
+
+    // The same commit can have a second release, but not of a lower version.
+    date_versions(&root, &["0.2.0", "0.3.0", "0.4.0"])?;
+    let next = push_change(&root, "later.txt")?;
+    unwritten(&mut fixture)?;
+    let error = refused(&fixture, explicit("0.2.0"))?;
+    assert!(error.contains("0.2.0 is not higher than v0.3.0"), "{error}");
+    unwritten(&mut fixture)?;
+    let output = fixture.engine.release(explicit("0.4.0"))?;
+    assert_eq!(output.commit(), Some(next.as_str()));
+    Ok(())
+}
+
+#[test]
+fn an_unwritten_version_refuses_a_hook_that_changes_a_tracked_file() -> Result {
+    let mut fixture = tag_only_fixture(&["0.3.0"])?;
+    unwritten(&mut fixture)?;
+    let edit = EditHook(fixture.project.root().to_path_buf());
+    fixture.engine.hooks.prepare = fixture.engine.hooks.prepare.with(edit);
+    let error = fixture
+        .engine
+        .prepare(explicit("0.3.0"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("preparing the release changed README.md"),
+        "{error}"
+    );
+    assert_eq!(fixture.git.remote_tag("v0.3.0")?, None);
+    Ok(())
+}
+
+#[test]
+fn channel_builds_with_an_unwritten_version_tag_the_source_commit() -> Result {
+    let (mut fixture, mut engine) = channel_fixture()?;
+    engine.components.branch_updates = BranchUpdates::None;
+    let root = fixture.project.root().to_path_buf();
+    let mut release = |fixture: &mut Fixture| -> Result<(String, String)> {
+        unwritten(fixture)?;
+        engine.components.package = fixture.engine.components.package.clone();
+        let output = engine.release(ReleaseRequest::default())?;
+        Ok((
+            output.release().version().to_string(),
+            output.commit().unwrap().to_owned(),
+        ))
+    };
+    let untagged = fixture.git.inspect()?.head;
+    let first = push_change(&root, "first.txt")?;
+    let build = ("0.1.0-next.1".to_owned(), first.clone());
+    assert_eq!(release(&mut fixture)?, build);
+    // A rerun finds the build, also in a checkout without its tag, and after the branch moved.
+    command::run(&root, "git", &["tag", "--delete", "v0.1.0-next.1"])?;
+    let second = push_change(&root, "second.txt")?;
+    reset(&fixture, &first)?;
+    assert_eq!(release(&mut fixture)?, build);
+    // The build belongs to its own commit, not to the parent or the child of it.
+    reset(&fixture, &second)?;
+    assert_eq!(
+        release(&mut fixture)?,
+        ("0.1.0-next.2".into(), second.clone())
+    );
+    reset(&fixture, &untagged)?;
+    assert_eq!(release(&mut fixture)?, ("0.1.0-next.3".into(), untagged));
+
+    // Builds with a commit for the version have their own numbers, and each setting finds its own build again.
+    engine.components.package = fixture.package.clone();
+    let mut committed = Vec::new();
+    for _ in 0..2 {
+        reset(&fixture, &second)?;
+        let output = engine.release(ReleaseRequest::default())?;
+        assert_eq!(output.release().version(), &Version::parse("0.1.0-next.4")?);
+        committed.push(output.commit().unwrap().to_owned());
+    }
+    assert_eq!(committed[0], committed[1]);
+    assert_ne!(committed[0], second);
+    reset(&fixture, &second)?;
+    unwritten(&mut fixture)?;
+    engine.components.package = fixture.engine.components.package.clone();
+    let output = engine.release(ReleaseRequest::default())?;
+    assert_eq!(output.release().version(), &Version::parse("0.1.0-next.2")?);
+    assert_eq!(fixture.git.remote_head()?, second);
+    Ok(())
+}
+
+#[test]
+fn a_release_is_not_compared_with_builds_of_a_declared_channel() -> Result {
+    let mut fixture = tag_only_fixture(&["0.3.0"])?;
+    let source = fixture.git.inspect()?.head;
+    push_tag(&fixture, &source, "v0.4.0-next.1")?;
+    // Without the channel, the tag is an ordinary prerelease of the branch.
+    let error = refused(&fixture, explicit("0.3.0"))?;
+    assert!(
+        error.contains("0.3.0 is not higher than v0.4.0-next.1"),
+        "{error}"
+    );
+    let channel = crate::channel::PrereleaseChannel::new("next")?;
+    fixture.engine.components.repository =
+        Arc::new((*fixture.git).clone().with_channels(vec![channel]));
+    fixture.engine.hooks.host =
+        std::mem::take(&mut fixture.engine.hooks.host).with(FailOnce::before());
+    fixture.engine.release(explicit("0.3.0")).unwrap_err();
+    // A build that appears before the rerun doesn't stop it either.
+    push_tag(&fixture, &source, "v0.4.0-next.2")?;
+    reset(&fixture, &source)?;
+    let output = fixture.engine.release(explicit("0.3.0"))?;
+    assert_eq!(
+        fixture.git.remote_tag("v0.3.0")?.as_deref(),
+        output.commit()
+    );
+    // Another prerelease of the branch still counts.
+    push_tag(&fixture, &source, "v0.4.0-rc.1")?;
+    reset(&fixture, &source)?;
+    date_versions(fixture.project.root(), &["0.3.0", "0.3.1"])?;
+    push_change(fixture.project.root(), "later.txt")?;
+    let error = refused(&fixture, explicit("0.3.1"))?;
+    assert!(
+        error.contains("0.3.1 is not higher than v0.4.0-rc.1"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_semantic_release_with_an_unwritten_version_tags_the_source_commit() -> Result {
+    let mut fixture = semantic_tag_only_fixture()?;
+    fixture.engine.components.changelog = Arc::new(crate::changelog::NoChangelog);
+    let root = fixture.project.root().to_path_buf();
+    for (file, version) in [
+        ("first.txt", Version::new(1, 0, 0)),
+        ("second.txt", Version::new(1, 1, 0)),
+    ] {
+        fs::write(root.join(file), file)?;
+        let source = push_all(&root, "feat: add a file")?;
+        // A rerun repeats the analysis, although the tag is on the source.
+        for _ in 0..2 {
+            unwritten(&mut fixture)?;
+            let output = fixture.engine.release(ReleaseRequest::default())?;
+            assert_eq!(output.release().version(), &version);
+            assert_eq!(output.commit(), Some(source.as_str()));
+        }
+        assert_eq!(fixture.git.remote_head()?, source);
+    }
+    assert_eq!(fixture.host.publication_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn validation_commands_get_the_released_version_of_the_source() -> Result {
+    let fixture = tag_only_fixture(&["0.3.0"])?;
+    let prepared = fixture.engine.prepare(explicit("0.3.0"))?;
+    let expects = |value: &str| CommandValidator {
+        commands: vec![vec![
+            "git".into(),
+            "-c".into(),
+            format!("alias.expects=!test \"$RCR_RELEASE_VERSION\" = \"{value}\""),
+            "expects".into(),
+        ]],
+    };
+    for (stage, version) in [
+        (ValidationStage::Source, "0.3.0"),
+        (ValidationStage::Development, ""),
+    ] {
+        let input = || ValidationInput {
+            release: prepared.release(),
+            stage,
+            package: fixture.package.as_ref(),
+            archive: None,
+        };
+        let execution = ExecutionContext {
+            current_step: None,
+            history: Vec::new(),
+            workflow: Vec::new(),
+            run: LocalExecutionProvider.metadata(),
+        };
+        expects(version).validate(input(), &execution)?;
+        assert!(expects("0.1.0").validate(input(), &execution).is_err());
+    }
     Ok(())
 }
