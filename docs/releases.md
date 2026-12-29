@@ -84,7 +84,7 @@ This example keeps `VERSION` in step with `Cargo.toml`. It is a local runner. To
 Add the library as a development dependency:
 
 ```sh
-cargo add --dev rust-crate-release@0.9.0
+cargo add --dev rust-crate-release@0.9.1
 ```
 
 Create `examples/release.rs`:
