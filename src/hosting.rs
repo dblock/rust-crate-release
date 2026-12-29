@@ -162,6 +162,9 @@ impl ReleaseNotes for GitHubReleaseNotes {
 }
 
 /// Hosts an already tagged release; this interface never creates or moves Git refs.
+///
+/// The notes are for a release that is created. An existing release keeps its own, which a person may
+/// have edited, so different notes are not a conflict for publication or verification.
 pub trait ReleaseHost: Send + Sync {
     fn publish(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result;
     fn publish_source(&self, _: &Release, _: &str, _: &str) -> Result {
@@ -254,16 +257,14 @@ impl HostedRelease {
         Version::parse(self.tag_name.strip_prefix('v')?).ok()
     }
 
-    fn changes(&self, release: &Release, commit: &str, notes: &str) -> Value {
+    /// What differs from the release, except its notes, which are written only when it is created.
+    fn changes(&self, release: &Release, commit: &str) -> Value {
         let mut changes = serde_json::Map::new();
         if self.target_commitish != commit {
             changes.insert("target_commitish".into(), json!(commit));
         }
         if self.name.as_deref() != Some(release.tag()) {
             changes.insert("name".into(), json!(release.tag()));
-        }
-        if self.body.as_deref() != Some(notes) {
-            changes.insert("body".into(), json!(notes));
         }
         if self.draft {
             changes.insert("draft".into(), json!(false));
@@ -274,16 +275,16 @@ impl HostedRelease {
         Value::Object(changes)
     }
 
-    fn matches(&self, release: &Release, commit: &str, notes: &str) -> bool {
-        self.changes(release, commit, notes)
+    fn matches(&self, release: &Release, commit: &str) -> bool {
+        self.changes(release, commit)
             .as_object()
             .unwrap()
             .is_empty()
     }
 
     /// Whether anything that a rerun does not correct differs. It corrects the prerelease and latest flags.
-    fn conflicts(&self, release: &Release, commit: &str, notes: &str) -> bool {
-        self.changes(release, commit, notes)
+    fn conflicts(&self, release: &Release, commit: &str) -> bool {
+        self.changes(release, commit)
             .as_object()
             .unwrap()
             .keys()
@@ -626,7 +627,7 @@ impl GitHubReleaseHost {
         expect_status(&response, StatusCode::CREATED, "GitHub release creation")?;
         let hosted: HostedRelease = decode(response, "GitHub release creation")?;
         hosted.validate(release)?;
-        if !hosted.matches(release, commit, notes) {
+        if !hosted.matches(release, commit) || hosted.body.as_deref() != Some(notes) {
             return Err(Error::invalid(
                 "created GitHub release metadata does not match the request",
             ));
@@ -639,11 +640,10 @@ impl GitHubReleaseHost {
         hosted: &HostedRelease,
         release: &Release,
         commit: &str,
-        notes: &str,
         make_latest: Option<&str>,
         token: &SecretToken,
     ) -> Result {
-        let mut changes = hosted.changes(release, commit, notes);
+        let mut changes = hosted.changes(release, commit);
         if make_latest.is_none() && changes.as_object().unwrap().is_empty() {
             return Ok(());
         }
@@ -662,7 +662,7 @@ impl GitHubReleaseHost {
         expect_status(&response, StatusCode::OK, "GitHub release update")?;
         let updated: HostedRelease = decode(response, "GitHub release update")?;
         updated.validate(release)?;
-        if updated.id != hosted.id || !updated.matches(release, commit, notes) {
+        if updated.id != hosted.id || !updated.matches(release, commit) {
             return Err(Error::invalid(
                 "updated GitHub release metadata does not match the request",
             ));
@@ -1513,7 +1513,7 @@ impl ReleaseHost for GitHubReleaseHost {
         let token = self.token()?;
         match self.lookup(release, &token)? {
             Some(hosted) => {
-                if hosted.conflicts(release, commit, notes) {
+                if hosted.conflicts(release, commit) {
                     return Err(Error::invalid(
                         "existing GitHub release conflicts with source release",
                     ));
@@ -1527,11 +1527,11 @@ impl ReleaseHost for GitHubReleaseHost {
         self.verify_source(release, commit, notes)
     }
 
-    fn verify_source(&self, release: &Release, commit: &str, notes: &str) -> Result {
+    fn verify_source(&self, release: &Release, commit: &str, _: &str) -> Result {
         let hosted = self
             .lookup(release, &self.token()?)?
             .ok_or_else(|| Error::invalid("GitHub source release is missing"))?;
-        if !hosted.matches(release, commit, notes) {
+        if !hosted.matches(release, commit) {
             return Err(Error::invalid(
                 "GitHub source release metadata differs from release",
             ));
@@ -1584,7 +1584,7 @@ impl ReleaseHost for GitHubReleaseHost {
             },
             None => false,
         };
-        self.patch(&hosted, release, commit, notes, make_latest, &token)?;
+        self.patch(&hosted, release, commit, make_latest, &token)?;
         let reuse = match existing {
             Some(asset) => self.asset_matches(asset, checksum, length, &token)?,
             None => false,
@@ -1603,7 +1603,7 @@ impl ReleaseHost for GitHubReleaseHost {
         let fresh = self
             .lookup(release, &token)?
             .ok_or_else(|| Error::invalid("GitHub release is missing after hosting"))?;
-        if fresh.id != hosted.id || !fresh.matches(release, commit, notes) {
+        if fresh.id != hosted.id || !fresh.matches(release, commit) {
             return Err(Error::invalid(
                 "fresh GitHub release metadata does not match the requested release",
             ));
@@ -1623,13 +1623,13 @@ impl ReleaseHost for GitHubReleaseHost {
         }
         Ok(())
     }
-    fn verify(&self, release: &Release, commit: &str, notes: &str, artifact: &Artifact) -> Result {
+    fn verify(&self, release: &Release, commit: &str, _: &str, artifact: &Artifact) -> Result {
         let bytes = self.validate_binary(release, commit, artifact)?;
         let token = self.token()?;
         let hosted = self
             .lookup(release, &token)?
             .ok_or_else(|| Error::invalid("GitHub binary release is missing"))?;
-        if !hosted.matches(release, commit, notes) {
+        if !hosted.matches(release, commit) {
             return Err(Error::invalid(
                 "GitHub binary release metadata conflicts with retained identity",
             ));
@@ -1666,15 +1666,7 @@ impl GitHubReleaseHost {
             &commit,
             "2000/01/01",
         )?;
-        let hosted = self
-            .lookup(&release, &self.token()?)?
-            .ok_or_else(|| Error::invalid("GitHub binary release is missing"))?;
-        self.verify(
-            &release,
-            &commit,
-            hosted.body.as_deref().unwrap_or_default(),
-            artifact,
-        )
+        self.verify(&release, &commit, "", artifact)
     }
 
     fn validate_binary(
@@ -1708,7 +1700,7 @@ impl GitHubReleaseHost {
             Some(hosted) => (hosted, true),
             None => (self.create(release, commit, notes, &token)?, false),
         };
-        if hosted.conflicts(release, commit, notes) {
+        if hosted.conflicts(release, commit) {
             return Err(Error::invalid(
                 "existing GitHub binary release conflicts with retained identity",
             ));
@@ -3123,7 +3115,6 @@ mod tests {
         });
         for (field, value) in [
             ("target_commitish", json!("c".repeat(40))),
-            ("body", json!("conflicting notes")),
             ("name", json!("another release")),
             ("draft", json!(true)),
         ] {
@@ -3188,11 +3179,12 @@ mod tests {
             assert_eq!(state.assets[1]["name"], SBOM);
             assert_eq!(state.payloads[&1002], document.as_bytes());
         });
-        // A rebuilt SBOM stops before the notes, the crate or the SBOM change.
+        // A rebuilt SBOM stops before the title, the crate or the SBOM change.
+        server.edit(|state| state.release.as_mut().unwrap()["name"] = json!("Old title"));
         std::fs::write(&path, format!("{document}\n")).unwrap();
         let rebuilt = artifact.with_sbom(SBOM).unwrap();
         let error = host
-            .publish(&release, &commit, "Other notes.\n", &rebuilt)
+            .publish(&release, &commit, NOTES, &rebuilt)
             .unwrap_err()
             .to_string();
         assert!(
@@ -3202,6 +3194,7 @@ mod tests {
         server.edit(|state| {
             assert_eq!(state.mutations.len(), 3);
             assert_eq!(state.payloads[&1002], document.as_bytes());
+            state.release.as_mut().unwrap()["name"] = json!(release.tag());
             state.assets.remove(1);
         });
         // A lost upload is completed on a rerun.
@@ -3252,7 +3245,7 @@ mod tests {
             let creation: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
             assert_eq!(creation["make_latest"], "false");
             assert_eq!(creation["tag_name"], release.tag());
-            state.release.as_mut().unwrap()["body"] = json!("Old notes");
+            state.release.as_mut().unwrap()["name"] = json!("Old title");
             state.mutations.clear();
         });
         host.publish(&release, &commit, NOTES, &artifact).unwrap();
@@ -3260,7 +3253,10 @@ mod tests {
             assert_eq!(state.mutations.len(), 1);
             assert_eq!(state.mutations[0].method, "PATCH");
             let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
-            assert_eq!(changes, json!({"body": NOTES, "make_latest": "false"}));
+            assert_eq!(
+                changes,
+                json!({"name": release.tag(), "make_latest": "false"})
+            );
         });
         let source = Server::new();
         source
@@ -3466,11 +3462,51 @@ mod tests {
             let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
             assert_eq!(changes, json!({"prerelease": false, "make_latest": "true"}));
             state.release.as_mut().unwrap()["prerelease"] = json!(true);
-            state.release.as_mut().unwrap()["body"] = json!("conflicting notes");
+            state.release.as_mut().unwrap()["name"] = json!("another release");
             state.mutations.clear();
         });
         assert!(host.publish_source(&release, &commit, NOTES).is_err());
         server.edit(|state| assert!(state.mutations.is_empty()));
+    }
+
+    #[test]
+    fn reruns_keep_the_notes_of_an_existing_release() {
+        let (_project, artifact, release, commit) = fixture();
+        let (_directory, binary, binary_release, binary_commit) = binary_fixture();
+        for kind in ["crate", "source", "binary"] {
+            let server = Server::new();
+            let host = server.host();
+            let publish = || match kind {
+                "crate" => host.publish(&release, &commit, NOTES, &artifact),
+                "source" => host
+                    .publish_source(&release, &commit, NOTES)
+                    .and_then(|()| host.verify_source(&release, &commit, NOTES)),
+                _ => host
+                    .publish(&binary_release, &binary_commit, NOTES, &binary)
+                    .and_then(|()| host.verify(&binary_release, &binary_commit, NOTES, &binary)),
+            };
+            publish().unwrap();
+            for notes in [json!("Edited notes."), json!(""), Value::Null] {
+                server.edit(|state| {
+                    state.release.as_mut().unwrap()["body"] = notes.clone();
+                    state.mutations.clear();
+                });
+                publish().unwrap_or_else(|error| panic!("{kind} with {notes}: {error}"));
+                server.edit(|state| {
+                    assert!(state.mutations.is_empty(), "{kind} with {notes}");
+                    state.release.as_mut().unwrap()["prerelease"] = json!(true);
+                });
+                // Correcting a flag does not send the notes either.
+                publish().unwrap();
+                server.edit(|state| {
+                    assert_eq!(state.mutations.len(), 1, "{kind} with {notes}");
+                    let changes: Value = serde_json::from_slice(&state.mutations[0].body).unwrap();
+                    assert_eq!(changes["prerelease"], false);
+                    assert!(changes.get("body").is_none(), "{kind} with {notes}");
+                    assert_eq!(state.release.as_ref().unwrap()["body"], notes);
+                });
+            }
+        }
     }
 
     #[test]
@@ -3507,7 +3543,6 @@ mod tests {
                 changes,
                 json!({
                     "target_commitish": commit,
-                    "body": NOTES,
                     "draft": false,
                     "make_latest": "true",
                 })
@@ -3516,6 +3551,7 @@ mod tests {
                 state.mutations[1].path,
                 "/repos/owner/repository/releases/assets/8"
             );
+            assert_eq!(state.release.as_ref().unwrap()["body"], "Old notes");
             assert_eq!(state.assets.len(), 2);
             assert_eq!(state.payloads[&9], b"preserve me");
             assert_eq!(state.payloads[&1001], bytes);

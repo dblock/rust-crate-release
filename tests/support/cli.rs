@@ -2895,6 +2895,15 @@ fn check_github(binary: &Path) -> Result {
         fs::read(directory.join("release-fixture-0.2.0.bundle"))?,
         bundle
     );
+    // A rerun keeps the notes that a person edited.
+    let edited = fs::read_to_string(&hosted)?.replace(
+        &metadata["notes"].to_string(),
+        &Value::from("Edited notes.").to_string(),
+    );
+    assert!(edited.contains("Edited notes."));
+    fs::write(&hosted, &edited)?;
+    success(release().output()?)?;
+    assert_eq!(fs::read_to_string(&hosted)?, edited);
     fs::write(&hosted, "changed after publication")?;
     assert!(!release().output()?.status.success());
     assert_eq!(git.inspect()?.head, head);
