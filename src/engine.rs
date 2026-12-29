@@ -968,6 +968,16 @@ impl WorkflowObserver for Diagnostics {
     }
 }
 
+fn check_head(components: &ReleaseComponents, expected: &str) -> Result {
+    let head = components.repository.head()?;
+    if head != expected {
+        return Err(Error::invalid(format!(
+            "a hook or a command moved HEAD from {expected} to {head}; change it so that it makes no commit, remove that commit if the branch still has it, and read docs/recovery.md of rcr before running the release again"
+        )));
+    }
+    Ok(())
+}
+
 impl RunData {
     fn persist(&self, components: &ReleaseComponents, phase: Phase) -> Result {
         let mut receipt = ReleaseReceipt::capture(
@@ -1002,6 +1012,16 @@ impl RunData {
         } else {
             &self.capture.start
         })
+    }
+
+    /// Checks that no hook or command made a commit, which the assets would be built from or the branch would get.
+    fn check_head(&self, components: &ReleaseComponents) -> Result {
+        // A finished release can have its next development version checked out.
+        let expected = match &self.commit {
+            Some(commit) if !self.development => commit,
+            _ => &self.capture.repository.head,
+        };
+        check_head(components, expected)
     }
 
     fn release_commit(&self) -> Result<&str> {
@@ -1897,6 +1917,7 @@ impl Step<Prepared> for ValidateStep {
         components
             .repository
             .assert_prepared(data.tree.as_deref().unwrap())?;
+        data.check_head(components)?;
         data.persist(components, Phase::Validate)?;
         Ok(Validated(data))
     }
@@ -1916,6 +1937,7 @@ impl Step<Validated> for CommitStep {
         components
             .repository
             .assert_prepared(data.tree.as_deref().unwrap())?;
+        data.check_head(components)?;
         data.commit = Some(
             if let Some(existing) = components.repository.local_tag(data.release.tag())? {
                 // A rerun on a fresh checkout reconciles the channel build commit that the tag keeps.
@@ -1973,6 +1995,7 @@ impl Step<Committed> for BuildStep {
         let components = &self.components;
         let _source_date = command::SourceDate::set(data.source_date_epoch);
         components.repository.assert_clean()?;
+        data.check_head(components)?;
         let directory = components.store.directory();
         if components.publisher.is_some() || components.package.builds_assets() {
             let path = directory.join(
@@ -2035,6 +2058,7 @@ impl Step<Committed> for BuildStep {
                     .package
                     .build(directory, data.source_date_epoch)?
             };
+            data.check_head(components)?;
             assert_artifact(&data.release, &artifact)?;
             let artifact = components.package.attach_sbom(artifact)?;
             let commit = match artifact.vcs_source()? {
@@ -2071,8 +2095,9 @@ impl Step<Committed> for BuildStep {
             components.repository.assert_clean()?;
             data.artifact = Some(artifact);
         }
+        // The check of the assets runs project commands too.
+        data.check_head(components)?;
         let state = Committed(data);
-        let head = components.repository.inspect()?.head;
         // A dry run stops after this step, so what the host needs for publication is checked here,
         // before the tag exists.
         if let (Some(host), Some(artifact)) = (&components.host, &state.0.artifact) {
@@ -2081,6 +2106,7 @@ impl Step<Committed> for BuildStep {
         self.tag_hooks.before(&state, execution, "tag")?;
         components.repository.assert_clean()?;
         let data = &state.0;
+        data.check_head(components)?;
         match &data.capture.inputs.release_notes {
             Some(notes) => components.repository.ensure_tag_with_message(
                 data.release.tag(),
@@ -2093,9 +2119,7 @@ impl Step<Committed> for BuildStep {
         }
         self.tag_hooks.after(&state, execution, "tag")?;
         components.repository.assert_clean()?;
-        if components.repository.inspect()?.head != head {
-            return Err(Error::invalid("tag hooks must not move HEAD"));
-        }
+        data.check_head(components)?;
         components.repository.preserve_bundle(
             &directory.join(format!(
                 "{}-{}.bundle",
@@ -2139,6 +2163,7 @@ operation!(
     Preserve,
     [],
     |components, data, _execution| {
+        data.check_head(components)?;
         data.persist(components, Phase::Preserve)?;
         components.repository.preserve_bundle(
             &components.store.directory().join(format!(
@@ -2177,6 +2202,7 @@ impl Step<Preserved> for PublishStep {
             assert_artifact(&data.release, artifact)?;
         }
         components.repository.assert_clean()?;
+        data.check_head(components)?;
         if components
             .repository
             .local_tag(data.release.tag())?
@@ -2202,15 +2228,14 @@ impl Step<Preserved> for PublishStep {
                 "remote changed concurrently before publication",
             ));
         }
-        let head = components.repository.inspect()?.head;
         let check_authentication = || {
             components.repository.assert_clean()?;
-            if components.repository.inspect()?.head != head
-                || components
-                    .repository
-                    .local_tag(data.release.tag())?
-                    .as_deref()
-                    != Some(data.release_commit()?)
+            data.check_head(components)?;
+            if components
+                .repository
+                .local_tag(data.release.tag())?
+                .as_deref()
+                != Some(data.release_commit()?)
             {
                 return Err(Error::invalid(
                     "authentication hooks must not change release refs",
@@ -2293,6 +2318,8 @@ operation!(
     Push,
     [],
     |components, data, _execution| {
+        // Names the release commit, so a commit of a hook does not matter here. The next step refuses it, after
+        // the tag and the GitHub Release of what may already be published exist.
         if let Some(channel) = &components.channel {
             push_channel_tag(components, channel, &data)?;
         } else if components.tag_only() {
@@ -2431,6 +2458,7 @@ impl Step<Hosted> for NextStep {
     fn run(&self, input: Hosted, execution: &ExecutionContext) -> Result<Development> {
         let components = &self.components;
         components.repository.assert_clean()?;
+        input.0.check_head(components)?;
         let pull_requests = components.branch_pull_requests();
         if let Some(pull_requests) = pull_requests {
             let mut data = input.0;
@@ -2505,10 +2533,13 @@ impl NextStep {
                 },
                 execution,
             )?;
+            // A commit of the staged edits would pass as the development commit.
+            check_head(components, &head)?;
             components.repository.assert_prepared(&tree)?;
             let message = format!("Prepare {} development", next);
             let state = NextEdited(data);
             self.commit_hooks.before(&state, execution, "commit_next")?;
+            check_head(components, &head)?;
             components.repository.assert_prepared(&tree)?;
             // The branch of an earlier attempt has this commit with another time.
             let existing = match pull_requests {

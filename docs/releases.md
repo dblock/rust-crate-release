@@ -72,7 +72,7 @@ Only these hooks may edit source files:
 - Implement `LifecycleHook<Analyzed, Edited>` for `prepare`, or `LifecycleHook<Hosted, NextEdited>` for `next`, and add it with `workflow.hooks.prepare = workflow.hooks.prepare.with(hook)`.
 - `next` hooks run even without a next version. Check `NextEdited::next_version()` first.
 - Hooks may run again during recovery, so make edits repeatable. Do not blindly append text.
-- Do not stage, commit or move `HEAD` in a hook.
+- Do not stage, commit or move `HEAD` in a hook, or in a project command. rcr stops with an error that names both commits, and never pushes the extra one. After publication, it first pushes the tag and creates the GitHub Release. Change the hook or the command, remove the extra commit from the branch, then [recover the release](recovery.md).
 - Do not edit files in other hooks, such as `publish.after`. The archive is already built, and the edits can fail the clean-tree check or stay uncommitted.
 - Validators must not change files either. rcr keeps unexpected edits and stops before committing.
 - A hook error stops the release.
