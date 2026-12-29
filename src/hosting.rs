@@ -803,6 +803,7 @@ struct PullRequestResponse {
     html_url: String,
     state: String,
     merged_at: Option<String>,
+    merge_commit_sha: Option<String>,
     head: PullRequestHead,
 }
 
@@ -889,8 +890,8 @@ impl GitHubReleaseHost {
     }
 }
 
-impl PullRequests for GitHubReleaseHost {
-    fn find(&self, branch: &str, base: Option<&str>) -> Result<Vec<PullRequest>> {
+impl GitHubReleaseHost {
+    fn pull_requests(&self, branch: &str, base: Option<&str>) -> Result<Vec<PullRequestResponse>> {
         let operation = "GitHub pull request lookup";
         let (owner, _) = self.repository.split_once('/').unwrap_or_default();
         let mut url = self.repository_url(&["pulls"], "")?;
@@ -919,7 +920,23 @@ impl PullRequests for GitHubReleaseHost {
                         repository.full_name.eq_ignore_ascii_case(&self.repository)
                     })
             })
-            .map(Into::into)
+            .collect())
+    }
+}
+
+impl PullRequests for GitHubReleaseHost {
+    fn find(&self, branch: &str, base: Option<&str>) -> Result<Vec<PullRequest>> {
+        let found = self.pull_requests(branch, base)?;
+        Ok(found.into_iter().map(Into::into).collect())
+    }
+
+    fn merge_commits(&self, branch: &str) -> Result<Vec<String>> {
+        // For one that is not merged, GitHub names the commit of a trial merge.
+        Ok(self
+            .pull_requests(branch, None)?
+            .into_iter()
+            .filter(|found| found.merged_at.is_some())
+            .filter_map(|found| found.merge_commit_sha)
             .collect())
     }
 
@@ -1935,7 +1952,7 @@ mod tests {
         let path = "/repos/owner/repository/pulls";
         let found = |number: u64, state: &str, merged: Option<&str>, repository: Value| {
             json!({"number": number, "html_url": format!("https://github.com/owner/repository/pull/{number}"),
-                "state": state, "merged_at": merged,
+                "state": state, "merged_at": merged, "merge_commit_sha": format!("{number:040}"),
                 "head": {"ref": "release/v1.2.0", "repo": repository}})
         };
         let this = json!({"full_name": "Owner/Repository"});
@@ -1966,10 +1983,16 @@ mod tests {
                 (1, PullRequestState::Merged),
             ]
         );
+        // GitHub names the commit of a trial merge for one that is not merged.
+        assert_eq!(
+            server.host().merge_commits("release/v1.2.0")?,
+            [format!("{:040}", 1)]
+        );
         assert_eq!(
             server.edit(|state| state.read_queries.clone()),
             [
-                "/repos/owner/repository/pulls?state=all&head=owner%3Arelease%2Fv1.2.0&sort=created&direction=desc&per_page=100&base=main"
+                "/repos/owner/repository/pulls?state=all&head=owner%3Arelease%2Fv1.2.0&sort=created&direction=desc&per_page=100&base=main",
+                "/repos/owner/repository/pulls?state=all&head=owner%3Arelease%2Fv1.2.0&sort=created&direction=desc&per_page=100"
             ]
         );
         let proposal = Proposal {
@@ -2745,6 +2768,15 @@ mod tests {
         {
             state.api_authenticated = false;
             return reply(401, json!({"message": "Unauthorized"}));
+        }
+        // Later versions leave out the merge commit of a pull request.
+        if request
+            .headers
+            .get("x-github-api-version")
+            .map(String::as_str)
+            != Some("2022-11-28")
+        {
+            return reply(400, json!({"message": "Unexpected API version"}));
         }
         if request.method == "GET"
             && let Some((status, body)) = state.reads.get(path)

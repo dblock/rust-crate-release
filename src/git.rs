@@ -313,6 +313,13 @@ pub trait ReleaseRepository: Send + Sync {
     fn unmerged_release(&self) -> Result<Option<Version>> {
         Err(unsupported_pull_requests())
     }
+    /// Whether the remote branch has `commit`. One that this checkout does not have after a fetch is not in it.
+    ///
+    /// The default finds none.
+    fn branch_contains(&self, commit: &str) -> Result<bool> {
+        let _ = commit;
+        Ok(false)
+    }
     /// The commit of the remote branch of a release pull request, which is fetched, if the branch exists.
     fn pull_request_branch(&self, branch: &str) -> Result<Option<String>> {
         let _ = branch;
@@ -680,6 +687,15 @@ impl Git {
     fn has_commit(&self, commit: &str) -> bool {
         self.git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
             .is_ok()
+    }
+
+    /// The commit of the remote branch, which this checkout then has.
+    fn fetched_remote_head(&self) -> Result<String> {
+        let head = self.remote_head()?;
+        if !self.has_commit(&head) {
+            self.fetch_objects(&[&head])?;
+        }
+        Ok(head)
     }
 
     /// Fetches remote tags into this checkout. A plain fetch leaves out the tag of a release that pushed only
@@ -1780,10 +1796,7 @@ impl ReleaseRepository for Git {
     }
 
     fn unmerged_release(&self) -> Result<Option<Version>> {
-        let head = self.remote_head()?;
-        if !self.has_commit(&head) {
-            self.fetch_objects(&[&head])?;
-        }
+        let head = self.fetched_remote_head()?;
         // A tag that only this checkout has is no release yet.
         for (found, commit) in self.release_commits(false, |_| true)?.into_iter().rev() {
             if self.is_ancestor(&commit, &head)? {
@@ -1797,6 +1810,13 @@ impl ReleaseRepository for Git {
             }
         }
         Ok(None)
+    }
+
+    fn branch_contains(&self, commit: &str) -> Result<bool> {
+        let head = self.fetched_remote_head()?;
+        Ok(Self::object_id(commit).is_ok()
+            && self.has_commit(commit)
+            && self.is_ancestor(commit, &head)?)
     }
 
     fn pull_request_branch(&self, branch: &str) -> Result<Option<String>> {
