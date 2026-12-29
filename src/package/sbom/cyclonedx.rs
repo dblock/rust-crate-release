@@ -25,6 +25,17 @@ pub(crate) fn generate(
     parts: &[Part],
     source_date_epoch: i64,
 ) -> Result<Vec<u8>> {
+    generate_release(manifest, names, None, parts, source_date_epoch)
+}
+
+/// Like [`generate`], but the first crate has `version`, whatever its manifest says.
+pub(crate) fn generate_release(
+    manifest: &Path,
+    names: &[String],
+    version: Option<&Version>,
+    parts: &[Part],
+    source_date_epoch: i64,
+) -> Result<Vec<u8>> {
     check_source_date(std::env::var_os("SOURCE_DATE_EPOCH").as_deref())?;
     // Dependencies of every platform count, and Cargo may not have downloaded those of the others yet.
     let mut command = Command::new("cargo");
@@ -75,6 +86,9 @@ pub(crate) fn generate(
     let local = local_references(&serde_json::from_slice(&output)?)?;
     remove_local_paths(&mut document, &local);
     remove_credentials(&mut document);
+    if let Some(version) = version {
+        set_version(&mut document, version);
+    }
     add_parts(&mut document, parts);
     let time = SOURCE_DATES
         .contains(&source_date_epoch)
@@ -215,6 +229,75 @@ fn encode(part: &str) -> String {
 
 fn reference(component: &Value) -> String {
     text(&component["bom-ref"])
+}
+
+/// Gives the main component, with its libraries and binaries, `version`.
+fn set_version(document: &mut Value, version: &Version) {
+    let main = &mut document["metadata"]["component"];
+    let (name, previous) = package(main);
+    let version = version.to_string();
+    if previous == version {
+        return;
+    }
+    let old = format!("{name}@{previous}");
+    let new = format!("{name}@{version}");
+    set_component_version(main, &version, &old, &new);
+    rename_references(document, &old, &new);
+}
+
+fn set_component_version(component: &mut Value, version: &str, old: &str, new: &str) {
+    if component.get("version").is_some() {
+        component["version"] = version.into();
+    }
+    if let Some(Value::String(purl)) = component.get_mut("purl") {
+        rename_package(purl, old, new);
+    }
+    if let Some(Value::Array(parts)) = component.get_mut("components") {
+        for part in parts {
+            set_component_version(part, version, old, new);
+        }
+    }
+}
+
+fn rename_references(value: &mut Value, old: &str, new: &str) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                match (name.as_str(), field) {
+                    ("bom-ref" | "ref", Value::String(reference)) => {
+                        rename_package(reference, old, new);
+                    }
+                    ("dependsOn", Value::Array(references)) => {
+                        for reference in references {
+                            if let Value::String(reference) = reference {
+                                rename_package(reference, old, new);
+                            }
+                        }
+                    }
+                    (_, field) => rename_references(field, old, new),
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                rename_references(value, old, new);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replaces the local package `old` at the start of a reference or package URL. The rest names a part of it.
+fn rename_package(reference: &mut String, old: &str, new: &str) {
+    let (prefix, rest) = match reference.strip_prefix(PACKAGE_URL) {
+        Some(rest) => (PACKAGE_URL, rest),
+        None => ("", reference.as_str()),
+    };
+    if let Some(rest) = rest.strip_prefix(old)
+        && (rest.is_empty() || rest.starts_with(['#', '?', ' ']))
+    {
+        *reference = format!("{prefix}{new}{rest}");
+    }
 }
 
 /// Adds the parts, on which the main component depends.

@@ -1,6 +1,6 @@
 //! Prerelease channels: an automatic build such as `0.2.0-next.14` from each passing default-branch commit.
 
-use crate::git::{BranchUpdates, ReleaseRepository};
+use crate::git::{BranchUpdates, ReleaseRepository, TagUpdates};
 use crate::hosting::ReleaseNotes;
 use crate::semantic::SemanticHistory;
 use crate::{Error, Result};
@@ -19,9 +19,10 @@ pub struct PrereleaseChannel {
     name: String,
 }
 
-/// A channel build tag on the remote, the commit it points to, and that commit's only parent.
+/// A channel build tag on the remote, the commit it points to, and the commit it was built from.
 ///
-/// A channel build commit is a child of the source commit it was built from, so `parent` names the source.
+/// The commit of a build that changes files is a child of its source commit, which `parent` names. The tag of a
+/// build that changes nothing is on the source commit itself, and `parent` is `None`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChannelBuild {
     pub tag: String,
@@ -125,17 +126,25 @@ impl PrereleaseChannel {
         builds: &[ChannelBuild],
         source: &str,
     ) -> Result<ChannelVersion> {
-        match self.existing(builds, source)? {
+        match self.existing(builds, source, TagUpdates::Commit)? {
             Some(existing) => Ok(existing),
             None => self.number(base, builds),
         }
     }
 
-    /// The highest build that was made from `source`, if any.
-    fn existing(&self, builds: &[ChannelBuild], source: &str) -> Result<Option<ChannelVersion>> {
+    /// The highest build that was made from `source` with the same `updates`, if any.
+    fn existing(
+        &self,
+        builds: &[ChannelBuild],
+        source: &str,
+        updates: TagUpdates,
+    ) -> Result<Option<ChannelVersion>> {
         builds
             .iter()
-            .filter(|build| build.parent.as_deref() == Some(source))
+            .filter(|build| match updates {
+                TagUpdates::Commit => build.parent.as_deref() == Some(source),
+                TagUpdates::None => build.commit == source,
+            })
             .filter_map(|build| self.parse_tag(&build.tag))
             .max()
             .map(|(base, number)| {
@@ -179,13 +188,14 @@ impl PrereleaseChannel {
     pub(crate) fn next_build(
         &self,
         repository: &dyn ReleaseRepository,
-        updates: BranchUpdates,
+        updates: (BranchUpdates, TagUpdates),
         manifest: &Version,
         source: &str,
         requested: Option<&Version>,
     ) -> Result<ChannelVersion> {
+        let (updates, tag_updates) = updates;
         let builds = repository.builds(self)?;
-        if let Some(existing) = self.existing(&builds, source)? {
+        if let Some(existing) = self.existing(&builds, source, tag_updates)? {
             return Ok(existing);
         }
         let base = match updates {
@@ -318,6 +328,23 @@ mod tests {
             commit: "c".repeat(40),
             parent: Some(parent.into()),
         }
+    }
+
+    #[test]
+    fn a_build_tagged_on_its_source_belongs_to_that_commit() -> Result {
+        let next = PrereleaseChannel::new("next")?;
+        let source = "c".repeat(40);
+        let mut tagged = build("v0.2.0-next.1", "");
+        tagged.parent = None;
+        let found = |source: &str, updates| -> Result<Option<u64>> {
+            let found = next.existing(std::slice::from_ref(&tagged), source, updates)?;
+            Ok(found.map(|build| build.number))
+        };
+        assert_eq!(found(&source, TagUpdates::None)?, Some(1));
+        assert_eq!(found(&"d".repeat(40), TagUpdates::None)?, None);
+        // A build that commits its version is never on the source itself.
+        assert_eq!(found(&source, TagUpdates::Commit)?, None);
+        Ok(())
     }
 
     #[test]

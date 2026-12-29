@@ -251,6 +251,12 @@ impl BinaryPackage {
         })
     }
 
+    /// Keeps the released version in memory, as [`CargoPackage::without_writing_version`] does.
+    pub fn without_writing_version(mut self) -> Self {
+        self.package = self.package.without_writing_version();
+        self
+    }
+
     /// Adds the SBOM that a hook, a download or `package_command` leaves at `path` to the assets.
     pub fn sbom(mut self, path: impl AsRef<Path>) -> Self {
         self.sbom = Some(BinarySbom::Path(self.root.join(path)));
@@ -331,6 +337,9 @@ impl PackageProject for BinaryPackage {
     }
     fn set_version(&self, version: &Version) -> Result {
         self.package.set_version(version)
+    }
+    fn writes_version(&self) -> bool {
+        self.package.writes_version()
     }
     fn artifact_filename(&self, name: &str, version: &Version) -> String {
         format!("{name}-{version}.assets.json")
@@ -475,9 +484,10 @@ impl PackageProject for BinaryPackage {
         }
         if let Some(BinarySbom::Generated(source, _)) = &self.sbom {
             parts.extend(source.included()?);
-            let bytes = sbom::cyclonedx::generate(
+            let bytes = sbom::cyclonedx::generate_release(
                 &self.package.manifest,
                 std::slice::from_ref(&metadata.name),
+                Some(&metadata.version),
                 &parts,
                 epoch,
             )?;

@@ -104,8 +104,16 @@ impl PackageProject for CrateSet {
         self.primary.attach_sbom(artifact)
     }
 
+    fn writes_version(&self) -> bool {
+        self.primary.writes_version()
+    }
+
     fn set_version(&self, version: &Version) -> Result {
         self.shared_version()?;
+        if !self.writes_version() {
+            // The other crates have the same version.
+            return self.primary.set_version(version);
+        }
         for package in std::iter::once(&self.primary).chain(&self.members) {
             package.set_version(version)?;
         }

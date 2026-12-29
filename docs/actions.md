@@ -296,6 +296,15 @@ Keep the checkout credentials in the version job, since `rcr channel next` reads
 
 With [`branch-updates = "none"`](cli.md#tag-only-releases), the version can come from the last stable release. rcr reads which releases belong to the branch, so the checkouts of the `version` and `build` jobs need `fetch-depth: 0`. Pass the build version to the other jobs, as above, and not `next`. A stable release of the same branch between two jobs changes the version that `next` selects, and an older exact build version stays accepted.
 
+With [`tag-updates = "none"`](cli.md#tag-the-source-commit), leave out `rcr set-version`. Give the version to the build instead:
+
+```yaml
+      - name: Build Binary
+        env:
+          RCR_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: cargo build --locked --release
+```
+
 ## Troubleshooting
 
 | Symptom | What to Do |
@@ -369,7 +378,7 @@ setup-command: '["cargo", "xtask", "setup"]'
 | Input | Effect | Also in `rcr.toml` |
 | --- | --- | --- |
 | `setup-command` | Installs dependencies once, before preparation and validation. A failure blocks the release. | No |
-| `validate-command` | Replaces the validation commands. | `validation` |
+| `validate-command` | Replaces the validation commands. Gets `RCR_RELEASE_VERSION`, except when it validates the next development version. | `validation` |
 | `test-command` | Adds a validation command. | No |
 | `prepare-command` | Edits files after release metadata is set. Gets `RCR_RELEASE_VERSION` and `SOURCE_DATE_EPOCH`. | Yes |
 | `bump-command` | Edits files after the next version is set. Also gets `RCR_NEXT_VERSION`. | Yes |

@@ -136,6 +136,8 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Tag-Only Container Images", check_tag_only_images),
         ("Tag-Only Placeholder Version", check_tag_only_placeholder),
         ("Tag-Only Channel Jobs", check_tag_only_channel_jobs),
+        ("Tag-Only Source Commit", check_tag_only_source),
+        ("Source Commit Images and SBOM", check_source_commit_images),
     ];
     #[cfg(unix)]
     let checks = [
@@ -1205,6 +1207,104 @@ fn check_tag_only_channel_jobs(binary: &Path) -> Result {
     Ok(())
 }
 
+/// With `tag-updates = "none"`, a release and a channel build tag the source commit, whose manifest has another
+/// version. The files still have the released version, which the package command gets from rcr.
+fn check_tag_only_source(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(
+        root.join("rcr.toml"),
+        format!("branch-updates = \"none\"\ntag-updates = \"none\"\n{config}[channels.next]\n"),
+    )?;
+    // The hook of the project runner writes this file, and a tracked one would need a release commit.
+    fs::write(root.join(".gitignore"), "/target/\n/PROJECT_VERSION\n")?;
+    fs::write(
+        root.join("product/src/lib.rs"),
+        "pub fn version() -> &'static str { match option_env!(\"RCR_RELEASE_VERSION\") { Some(version) if !version.is_empty() => version, _ => env!(\"CARGO_PKG_VERSION\") } }\n",
+    )?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let remote = Git::new(root, "master", "origin")?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    for version in ["next", "0.3.0"] {
+        let output = process(binary, root)
+            .args(["set-version", version])
+            .output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("never writes a version"),
+            "{error}"
+        );
+    }
+    let release = |version: &str| -> Result<Value> {
+        // Every run starts on a new runner, without the files of another one.
+        let retained = root.join(".git/rcr");
+        if retained.exists() {
+            fs::remove_dir_all(&retained)?;
+        }
+        let action = || {
+            let mut command = binary_command(binary, &fixture);
+            command
+                .env("GITHUB_OUTPUT", &outputs)
+                .env("RCR_VERSION", version);
+            command
+        };
+        let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+        let version = prepared["version"].as_str().unwrap().to_owned();
+        let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+            prepared["archive"].as_str().unwrap(),
+        ))?;
+        let directory = artifact.path().parent().unwrap();
+        let mut files = artifact.asset_bytes()?;
+        for name in [
+            format!("product-{version}.bundle"),
+            "source-inputs.json".into(),
+        ] {
+            files.push((name.clone(), fs::read(directory.join(name))?));
+        }
+        let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+        success(
+            action()
+                .arg("--test-artifact-api")
+                .arg(&server.endpoint)
+                .env("RCR_ARTIFACT_ID", "123")
+                .args(["actions", "release"])
+                .output()?,
+        )
+    };
+    let selected = success(process(binary, root).args(["channel", "next"]).output()?)?;
+    assert_eq!(selected["version"], "0.1.0-next.1");
+    for (requested, version) in [("next", "0.1.0-next.1"), ("0.3.0", "0.3.0")] {
+        let released = release(requested)?;
+        assert_eq!(released["version"], version);
+        assert_eq!(released["commit"], source.as_str());
+        assert_eq!(released["next_version"], Value::Null);
+        assert_eq!(
+            remote.remote_tag(&format!("v{version}"))?.as_deref(),
+            Some(source.as_str())
+        );
+        assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
+        assert_eq!(git_text(root, &["rev-parse", "HEAD"])?, source);
+    }
+    assert_eq!(remote.remote_head()?, source);
+
+    // A rerun finds the build. The next commit has a build above the release.
+    let again = success(process(binary, root).args(["channel", "next"]).output()?)?;
+    assert_eq!(again["version"], "0.1.0-next.1");
+    assert_eq!(again["existing"], true);
+    fs::write(root.join("more.txt"), "more\n")?;
+    commit(root)?;
+    let later = success(process(binary, root).args(["channel", "next"]).output()?)?;
+    assert_eq!(later["version"], "0.3.1-next.1");
+    Ok(())
+}
+
 /// A channel build of a crates.io project publishes only a GitHub prerelease of its source.
 fn check_crate_channel(binary: &Path) -> Result {
     let fixture = GitProject::cargo_library()?;
@@ -1268,7 +1368,72 @@ fn check_crate_channel(binary: &Path) -> Result {
     );
     assert_eq!(remote.remote_head()?, source);
     assert!(remote.remote_tag(&format!("v{version}"))?.is_some());
+    check_crate_source_commit(binary)?;
     check_channel_retention(binary)
+}
+
+/// With `tag-updates = "none"`, a crates.io project releases the version of its manifest, and a channel that publishes
+/// no crate builds any version.
+fn check_crate_source_commit(binary: &Path) -> Result {
+    let fixture = GitProject::cargo_library()?;
+    let root = fixture.root();
+    let config = "branch-updates = \"none\"\ntag-updates = \"none\"\nvalidation = [[\"cargo\", \"check\", \"--locked\", \"--offline\"]]\n[channels.next]\n";
+    fs::write(root.join("rcr.toml"), config)?;
+    fs::write(root.join(".gitignore"), "/target/\n/PROJECT_VERSION\n")?;
+    fs::write(root.join("README.md"), "Install 0.0.9.\n")?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## 0.2.0 (2026/11/11)\n\n- More.\n\n## 0.1.0 (2026/11/10)\n\n- Initial fixture.\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let host = fixture.temporary_directory().join("host");
+    let registry = fixture.temporary_directory().join("registry");
+    let release = |version: &str| {
+        process(binary, root)
+            .arg("--test-host")
+            .arg(&host)
+            .arg("--test-registry")
+            .arg(&registry)
+            .args(["release", "--release-version", version])
+            .output()
+    };
+    let built = success(release("next")?)?;
+    assert_eq!(built["version"], "0.1.0-next.1");
+    assert_eq!(built["commit"], source.as_str());
+    let attached: Vec<_> = fs::read_dir(host.join("v0.1.0-next.1"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    assert_eq!(attached, ["release.json"]);
+
+    let refused = |version: &str, message: &str| -> Result {
+        let failed = release(version)?;
+        let error = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            !failed.status.success() && error.contains(message),
+            "{error}"
+        );
+        let tag = format!("v{version}");
+        assert_eq!(
+            git_text(root, &["ls-remote", "--tags", "origin", &tag])?,
+            ""
+        );
+        Ok(())
+    };
+    refused("0.2.0", "does not write 0.2.0 into it")?;
+    let released = success(release("0.1.0")?)?;
+    assert_eq!(released["commit"], source.as_str());
+    assert!(registry.join("release-fixture-0.1.0.crate").is_file());
+    assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
+
+    // A reference that the release would change is named.
+    let references = "version-references = [{ file = \"README.md\", pattern = 'Install (\\d+\\.\\d+\\.\\d+)' }]\n";
+    fs::write(
+        root.join("rcr.toml"),
+        format!("destinations = [\"github\"]\n{references}{config}"),
+    )?;
+    commit(root)?;
+    refused("0.2.0", "preparing the release changed README.md")
 }
 
 /// With keep, a new build deletes the older builds' GitHub prereleases and tags, and nothing else.
@@ -1830,6 +1995,59 @@ fn check_generated_container_sbom(binary: &Path) -> Result {
             "{calls}"
         );
     }
+    Ok(())
+}
+
+/// The images and the generated SBOM have the released version, while the manifest at the tag has another one.
+fn check_source_commit_images(binary: &Path) -> Result {
+    let (fixture, digest) = container_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?.replace(
+        "sbom = \"target/package/product.spdx.json\"",
+        "branch-updates = \"none\"\ntag-updates = \"none\"\ngithub-repository = \"fixture/project\"\nsbom = { generate = \"cyclonedx\" }",
+    );
+    fs::write(root.join("rcr.toml"), config)?;
+    fs::write(root.join(".gitignore"), "/target/\n/PROJECT_VERSION\n")?;
+    fs::write(
+        root.join("product/src/lib.rs"),
+        "pub fn version() -> &'static str { option_env!(\"RCR_RELEASE_VERSION\").unwrap_or(env!(\"CARGO_PKG_VERSION\")) }\n",
+    )?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n",
+    )?;
+    commit(root)?;
+    let source = git_text(root, &["rev-parse", "HEAD"])?;
+    let registry = registry::Registry::new()?;
+    let released = success(
+        binary_command(binary, &fixture)
+            .arg("--test-container-registry")
+            .arg(&registry.endpoint)
+            .env("FIXTURE_USER", "user")
+            .env("FIXTURE_TOKEN", "token")
+            .env_remove("GITHUB_ACTIONS")
+            .args(["release", "--release-version", "0.3.0"])
+            .output()?,
+    )?;
+    assert_eq!(released["commit"], source.as_str());
+    assert_eq!(registry.digest("fixture/widget/0.3.0"), Some(digest));
+    let hosted = fixture
+        .temporary_directory()
+        .join("hosting/v0.3.0/sbom.cdx.json");
+    let document: Value = serde_json::from_slice(&fs::read(hosted)?)?;
+    assert_eq!(
+        document["metadata"]["component"]["bom-ref"],
+        "product@0.3.0"
+    );
+    let images: Vec<_> = document["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|component| component["type"] == "container")
+        .collect();
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|image| image["version"] == "0.3.0"));
+    assert_eq!(git_text(root, &["status", "--porcelain"])?, "");
     Ok(())
 }
 
@@ -3384,6 +3602,13 @@ fn check_pull_request_notes(binary: &Path) -> Result {
 
 /// GitHub release notes of releases that push only their tag, from one source commit.
 fn check_tag_only_pull_request_notes(binary: &Path) -> Result {
+    for tag_updates in ["commit", "none"] {
+        check_notes_from_one_source(binary, tag_updates)?;
+    }
+    Ok(())
+}
+
+fn check_notes_from_one_source(binary: &Path, tag_updates: &str) -> Result {
     let fixture = github_project()?;
     let root = fixture.root();
     let git = Git::new(root, "master", "origin")?;
@@ -3392,11 +3617,12 @@ fn check_tag_only_pull_request_notes(binary: &Path) -> Result {
     fs::write(
         &config,
         format!(
-            "branch-updates = \"none\"\n{}\ngithub-repository = \"owner/repository\"\nchangelog-format = \"github-release-notes\"\n",
+            "branch-updates = \"none\"\ntag-updates = \"{tag_updates}\"\n{}\ngithub-repository = \"owner/repository\"\nchangelog-format = \"github-release-notes\"\n",
             fs::read_to_string(&config)?,
         ),
     )?;
     fs::remove_file(root.join("CHANGELOG.md"))?;
+    fs::write(root.join(".gitignore"), "/target/\nPROJECT_VERSION\n")?;
     commit(root)?;
     let source = git.inspect()?.head;
     let api = artifacts::Server::new(Vec::new())?;
@@ -3417,6 +3643,11 @@ fn check_tag_only_pull_request_notes(binary: &Path) -> Result {
         api.metadata.lock().unwrap()["generated_notes"] = serde_json::json!({"body":notes});
         let released = release(version)?;
         assert_eq!(released["version"], version);
+        // The manifest already has 0.1.0, so nothing changes in the first release.
+        assert_eq!(
+            released["commit"] == source.as_str(),
+            tag_updates == "none" || version == "0.1.0"
+        );
         {
             let requests = api.requests.lock().unwrap();
             let request = requests.last().unwrap();

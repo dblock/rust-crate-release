@@ -12,7 +12,7 @@ use crate::engine::{
     RegistryVerifier, ReleaseRequest, ReleaseWorkflow, SystemClock,
 };
 use crate::execution::{ExecutionContext, execution_provider};
-use crate::git::{BranchUpdates, Git, GitHistory, ReleaseRepository};
+use crate::git::{BranchUpdates, Git, GitHistory, ReleaseRepository, TagUpdates};
 use crate::globs;
 use crate::hooks::LifecycleHook;
 use crate::hosting::{GitHubReleaseHost, GitHubReleaseNotes};
@@ -490,6 +490,8 @@ pub struct Configuration {
     pub next_version: Option<String>,
     /// Whether a release pushes its commits to the branch, or only its tag.
     pub branch_updates: BranchUpdates,
+    /// Whether the tag has a commit with the changes of the release, or is on the source commit.
+    pub tag_updates: TagUpdates,
     pub validation: Vec<Vec<String>>,
     pub github_repository: Option<String>,
     pub artifact_directory: Option<PathBuf>,
@@ -533,6 +535,7 @@ impl Default for Configuration {
             sections: Vec::new(),
             next_version: None,
             branch_updates: BranchUpdates::Push,
+            tag_updates: TagUpdates::Commit,
             floating_tags: None,
             validation: CommandValidator::default().commands,
             github_repository: None,
@@ -887,6 +890,7 @@ impl Configuration {
                 "branch-updates = \"none\" never changes the branch, so next-version must be disabled, the default",
             ));
         }
+        config.check_tag_updates()?;
         if matches!(config.workflow, Mode::Semantic)
             && let NextVersion::Exact(version) = config.next()?
             && !version.pre.is_empty()
@@ -943,6 +947,13 @@ impl Configuration {
             if channel.destinations.contains(&Destination::CratesIo) && config.github_only() {
                 return Err(Error::invalid(format!(
                     "channel {name:?} publishes to crates.io, which needs crates-io in destinations"
+                )));
+            }
+            if channel.destinations.contains(&Destination::CratesIo)
+                && config.tag_updates == TagUpdates::None
+            {
+                return Err(Error::invalid(format!(
+                    "channel {name:?} publishes to crates.io, which needs the version of each build in Cargo.toml, so tag-updates must be \"commit\""
                 )));
             }
         }
@@ -1467,6 +1478,34 @@ impl Configuration {
                 "the {} prerelease channel needs the numeric workflow",
                 channel.name()
             )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn declared_channels(&self) -> Result<Vec<PrereleaseChannel>> {
+        self.channels
+            .keys()
+            .map(|name| PrereleaseChannel::new(name))
+            .collect()
+    }
+
+    /// Refuses the settings that always need a release commit. Preparation refuses any other change.
+    fn check_tag_updates(&self) -> Result {
+        if self.tag_updates == TagUpdates::Commit {
+            return Ok(());
+        }
+        let refused = |reason: &str| {
+            Err(Error::invalid(format!(
+                "tag-updates = \"none\" releases the source commit as it is, so {reason}"
+            )))
+        };
+        if self.branch_updates != BranchUpdates::None {
+            return refused("branch-updates must be \"none\"");
+        }
+        if matches!(self.changelog_format(), ChangelogFormat::Generated) {
+            return refused(
+                "a generated changelog needs changelog-format = \"disabled\" or \"github-release-notes\"",
+            );
         }
         Ok(())
     }
@@ -2255,6 +2294,11 @@ fn set_version_command(
     config: &Configuration,
     request: &VersionRequest,
 ) -> Result<Value> {
+    if config.tag_updates == TagUpdates::None {
+        return Err(Error::invalid(
+            "tag-updates = \"none\" never writes a version into the checkout; package-command gets it as RCR_RELEASE_VERSION",
+        ));
+    }
     let version = match config.resolve(Some(request))? {
         (Some(version), None) if config.branch_updates == BranchUpdates::None => version,
         _ => return channel_command(root, config, request, true),
@@ -2296,7 +2340,7 @@ pub(crate) fn channel_command(
     let source = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
     let selected = channel.next_build(
         &git,
-        config.branch_updates,
+        (config.branch_updates, config.tag_updates),
         &manifest,
         &source,
         expected.as_ref(),
@@ -2593,7 +2637,8 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
     let values = |key: &str| std::env::var(key).ok();
     let default_branch = config.branch(&root, &values)?;
     let branch = config.release_branch(&root, &default_branch)?;
-    let repository = Arc::new(Git::new(&root, &branch, &config.remote)?);
+    let git = Git::new(&root, &branch, &config.remote)?;
+    let repository = Arc::new(git.with_channels(config.declared_channels()?));
     let hosting_repository = if cli.test_registry.is_none() && cli.test_host.is_none() {
         // A channel's own publication decides its GitHub prereleases, whatever the release publication.
         if channel.is_some() {
@@ -2641,6 +2686,10 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             downloads,
             fetch,
         )?;
+        let package = match config.tag_updates {
+            TagUpdates::Commit => package,
+            TagUpdates::None => package.without_writing_version(),
+        };
         Arc::new(match &config.sbom {
             Some(SbomSource::Path(sbom)) => package.sbom(sbom),
             Some(SbomSource::Generate(generated)) => package.generated_sbom(
@@ -2663,10 +2712,11 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
             ));
         }
         if config.github_only() {
-            Arc::new(CargoPackage::for_github_release(
-                &root,
-                root.join(&config.manifest),
-            )?)
+            let package = CargoPackage::for_github_release(&root, root.join(&config.manifest))?;
+            Arc::new(match config.tag_updates {
+                TagUpdates::Commit => package,
+                TagUpdates::None => package.without_writing_version(),
+            })
         } else {
             if !config.assets.is_empty() {
                 return Err(Error::invalid(
@@ -2681,6 +2731,12 @@ pub fn run_with(cli: Cli, configure: &dyn Fn(&mut ReleaseWorkflow) -> Result) ->
                     package.sbom(SbomSource::Generate(generated.in_directory(&root)))
                 }
                 None => package,
+            };
+            let package = match config.tag_updates {
+                TagUpdates::Commit => package,
+                // A channel build that publishes no crate can have any version.
+                TagUpdates::None if github_only => package.without_writing_version(),
+                TagUpdates::None => package.with_version_of_manifest(),
             };
             if config.crates.is_empty() {
                 Arc::new(package)
@@ -3856,6 +3912,49 @@ mod tests {
         );
         config.destinations = vec![Destination::CratesIo];
         assert_eq!(config.hosting_repository(root, &|_| None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tag_updates_none_needs_settings_that_change_no_file() -> Result {
+        let project = GitProject::cargo_library()?;
+        let load = |source: &str| -> Result<Configuration> {
+            fs::write(project.root().join("rcr.toml"), source)?;
+            Configuration::load(project.root(), None)
+        };
+        let github = "branch-updates = \"none\"\ndestinations = [\"github\"]\n";
+        assert_eq!(load(github)?.tag_updates, TagUpdates::Commit);
+        for source in [
+            "",
+            "workflow = \"semantic\"\nchangelog-format = \"disabled\"\n",
+            "version-references = [{ file = \"README.md\", pattern = 'v(\\d+\\.\\d+\\.\\d+)' }]\n",
+        ] {
+            let config = load(&format!("{github}tag-updates = \"none\"\n{source}"))?;
+            assert_eq!(config.tag_updates, TagUpdates::None);
+        }
+        let crates = load("branch-updates = \"none\"\ntag-updates = \"none\"\n")?;
+        assert_eq!(crates.tag_updates, TagUpdates::None);
+        assert!(load(&format!("{github}tag-updates = \"push\"\n")).is_err());
+        for (source, message) in [
+            (
+                "destinations = [\"github\"]\n".to_owned(),
+                "branch-updates must be \"none\"",
+            ),
+            (
+                format!("{github}workflow = \"semantic\"\n"),
+                "a generated changelog needs",
+            ),
+            (
+                "branch-updates = \"none\"\nchannels.next.destinations = [\"crates-io\", \"github\"]\n"
+                    .into(),
+                "channel \"next\" publishes to crates.io",
+            ),
+        ] {
+            let error = load(&format!("{source}tag-updates = \"none\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
         Ok(())
     }
 

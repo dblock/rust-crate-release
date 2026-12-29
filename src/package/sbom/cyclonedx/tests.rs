@@ -248,6 +248,52 @@ fn another_release_has_another_serial_number() -> TestResult {
 }
 
 #[test]
+fn a_release_can_have_another_version_than_the_manifest() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let manifest = workspace(temporary.path())?;
+    // The same version as in the manifest changes nothing.
+    let plain = generate(&manifest, &names(&["widget"]), &[], 1)?;
+    let document: Value = serde_json::from_slice(&plain)?;
+    let current: Version = document["metadata"]["component"]["version"]
+        .as_str()
+        .unwrap()
+        .parse()?;
+    let released = |crates: &[&str], version: &Version| -> crate::Result<Vec<u8>> {
+        generate_release(&manifest, &names(crates), Some(version), &[], 1)
+    };
+    assert_eq!(released(&["widget"], &current)?, plain);
+
+    let version = Version::parse("7.8.9-next.1")?;
+    for name in ["widget", "private"] {
+        let plain: Value = serde_json::from_slice(&generate(&manifest, &names(&[name]), &[], 1)?)?;
+        let current = plain["metadata"]["component"]["version"].as_str().unwrap();
+        let source = String::from_utf8(released(&[name], &version)?)?;
+        let document: Value = serde_json::from_str(&source)?;
+        let main = &document["metadata"]["component"];
+        assert_eq!(main["version"], "7.8.9-next.1");
+        for key in ["bom-ref", "purl"] {
+            let old = plain["metadata"]["component"][key].as_str();
+            let expected = old.map(|value| {
+                value.replace(
+                    &format!("{name}@{current}"),
+                    &format!("{name}@7.8.9-next.1"),
+                )
+            });
+            assert_eq!(main[key].as_str(), expected.as_deref());
+        }
+        for part in main["components"].as_array().unwrap() {
+            assert_eq!(part["version"], "7.8.9-next.1");
+        }
+        assert!(!source.contains(&format!("{name}@{current}")), "{source}");
+        // Its dependencies stay the same.
+        assert_eq!(document["components"], plain["components"]);
+        assert_eq!(depends_on(&document, name), depends_on(&plain, name));
+        assert_ne!(document["serialNumber"], plain["serialNumber"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn crates_released_together_share_one_sbom() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let manifest = workspace(&dunce::canonicalize(temporary.path())?)?;

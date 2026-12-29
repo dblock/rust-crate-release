@@ -4,7 +4,7 @@ use crate::changelog::{AutomaticChangelog, Changelog, GeneratedChangelog, NoChan
 use crate::channel::PrereleaseChannel;
 use crate::command;
 use crate::execution::{ExecutionContext, ExecutionProvider, LocalExecutionProvider, StepOutcome};
-use crate::git::{BranchUpdates, FloatingTag, ReleaseRepository, RepositoryState};
+use crate::git::{BranchUpdates, FloatingTag, ReleaseRepository, RepositoryState, TagUpdates};
 use crate::hooks::LifecycleHooks;
 use crate::hosting::{ReleaseHost, ReleaseNotes};
 use crate::package::{Artifact, PackageProject};
@@ -197,10 +197,15 @@ impl ReleaseValidator for CommandValidator {
                     .ok_or_else(|| Error::invalid("archive path must be UTF-8"))
             })
             .transpose()?;
-        let environment: Vec<_> = archive
+        let version = input.release.version().to_string();
+        let mut environment: Vec<_> = archive
             .into_iter()
             .map(|path| ("CRATE_ARCHIVE", path))
             .collect();
+        // The checkout has the next development version by then, not the released one.
+        if input.stage == ValidationStage::Source {
+            environment.push(("RCR_RELEASE_VERSION", &version));
+        }
         for command in &self.commands {
             let (program, args) = command
                 .split_first()
@@ -213,7 +218,7 @@ impl ReleaseValidator for CommandValidator {
                 program,
                 &args,
                 &environment,
-                &["CRATE_ARCHIVE"],
+                &["CRATE_ARCHIVE", "RCR_RELEASE_VERSION"],
             )?;
             std::io::stderr().write_all(&output.stdout)?;
             std::io::stderr().write_all(&output.stderr)?;
@@ -520,6 +525,14 @@ impl ReleaseComponents {
         self.pull_requests
             .as_ref()
             .filter(|_| self.channel.is_none() && self.branch_updates == BranchUpdates::PullRequest)
+    }
+
+    fn tag_updates(&self) -> TagUpdates {
+        if self.package.writes_version() {
+            TagUpdates::Commit
+        } else {
+            TagUpdates::None
+        }
     }
 }
 
@@ -1378,7 +1391,7 @@ fn channel_version(
     } else {
         let selected = channel.next_build(
             components.repository.as_ref(),
-            updates,
+            (updates, components.tag_updates()),
             manifest,
             &inputs.source_commit,
             inputs.version_override.as_ref(),
@@ -1814,6 +1827,14 @@ impl Step<Analyzed> for PrepareStep {
             )?;
         }
         data.tree = Some(components.repository.stage_changes()?);
+        if !components.package.writes_version()
+            && data.tree.as_deref() != Some(&data.capture.repository.tree)
+        {
+            return Err(Error::invalid(format!(
+                "tag-updates = \"none\" releases the source commit as it is, but preparing the release changed {}",
+                components.repository.edited_files()?.join(", ")
+            )));
+        }
         let existing = components.repository.local_tag(data.release.tag())?;
         let head = &data.capture.repository.head;
         let conflict = match &existing {

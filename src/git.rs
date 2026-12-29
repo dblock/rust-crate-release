@@ -1,3 +1,4 @@
+use crate::channel::PrereleaseChannel;
 use crate::command;
 use crate::semantic::{SemanticCommit, SemanticHistory, SemanticHistoryData, SemanticTag};
 use crate::{Error, Result};
@@ -42,6 +43,17 @@ impl BranchUpdates {
             Self::None => Some("none"),
         }
     }
+}
+
+/// Whether the release tag has a commit with the changes of the release.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TagUpdates {
+    /// The tag points to a release commit when the version, references or changelog change files.
+    #[default]
+    Commit,
+    /// The tag points to the source commit, and the release changes no tracked file.
+    None,
 }
 
 /// A tag that moves to each release: `major` is `vX`, and `minor` is `vX.Y`.
@@ -362,6 +374,7 @@ pub struct Git {
     root: PathBuf,
     branch: String,
     remote: String,
+    channels: Vec<PrereleaseChannel>,
 }
 
 impl Git {
@@ -422,14 +435,30 @@ impl Git {
             root,
             branch,
             remote,
+            channels: Vec::new(),
         })
+    }
+
+    /// Declares the channels of the project. Their builds are not releases of the branch, so no release is compared
+    /// with them.
+    pub fn with_channels(mut self, channels: Vec<PrereleaseChannel>) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    fn is_channel_build(&self, version: &Version) -> bool {
+        let tag = format!("v{version}");
+        self.channels
+            .iter()
+            .any(|channel| channel.parse_tag(&tag).is_some())
     }
 
     /// Fails when a higher version was released after the release `commit` on the branch at `head`.
     /// Repeating the older release would take its place as the latest one.
     fn check_no_later_release(&self, version: &Version, commit: &str, head: &str) -> Result {
-        let later =
-            self.release_commits(false, |found| found.build.is_empty() && found > version)?;
+        let later = self.release_commits(false, |found| {
+            found.build.is_empty() && found > version && !self.is_channel_build(found)
+        })?;
         for (found, later) in later {
             let placed = self.branch_commit(&later)?;
             if self.is_ancestor(commit, &placed)? && self.is_ancestor(&placed, head)? {
@@ -478,6 +507,15 @@ impl Git {
 
     fn git(&self, args: &[&str]) -> Result<String> {
         command::text(command::run(&self.root, "git", args)?)
+    }
+
+    /// The output of a command that prints commit messages, which can have any encoding.
+    fn messages(&self, args: &[&str]) -> Result<String> {
+        let args = [&["-c", "i18n.logOutputEncoding=UTF-8"], args].concat();
+        let output = command::run(&self.root, "git", &args)?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned())
     }
 
     fn object_id(value: &str) -> Result {
@@ -541,8 +579,8 @@ impl Git {
         Ok(None)
     }
 
-    /// The remote tags that `wanted` accepts, with their commits and parents. It fetches missing commits and
-    /// changes no local tag.
+    /// The remote tags that `wanted` accepts, with their commits and the source commits of the release commits
+    /// among them. It fetches missing commits and changes no local tag.
     fn tagged_builds(
         &self,
         wanted: impl Fn(&str) -> bool,
@@ -554,19 +592,36 @@ impl Git {
         let mut parents = BTreeMap::new();
         if !commits.is_empty() {
             let input: String = commits.iter().map(|commit| format!("{commit}\n")).collect();
-            let args = ["rev-list", "--no-walk", "--parents", "--stdin"];
+            let args = [
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "rev-list",
+                "--no-walk",
+                "--stdin",
+                "--format=%H%x00%P%x00%s",
+            ];
             let output = command::run_with_input(&self.root, "git", &args, &input)?;
-            for line in command::text(output)?.lines() {
-                let commits: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
-                if let [commit, parent] = commits.as_slice() {
-                    parents.insert(commit.clone(), parent.clone());
+            // A subject can have any encoding.
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                // `rev-list` also prints a line that only names the commit.
+                if let [commit, parent, subject] = line.split('\0').collect::<Vec<_>>()[..]
+                    && !parent.is_empty()
+                    && !parent.contains(' ')
+                {
+                    parents.insert(commit.to_owned(), (parent.to_owned(), subject.to_owned()));
                 }
             }
         }
         Ok(tags
             .into_iter()
             .map(|(tag, remote)| crate::channel::ChannelBuild {
-                parent: parents.get(&remote.commit).cloned(),
+                // A tag on any other commit is on the source itself, whose parent is the source of another build.
+                parent: parents
+                    .get(&remote.commit)
+                    .filter(|(_, subject)| {
+                        subject.strip_prefix("Release ") == tag.strip_prefix('v')
+                    })
+                    .map(|(parent, _)| parent.clone()),
                 tag,
                 commit: remote.commit,
             })
@@ -703,7 +758,7 @@ impl Git {
     /// tag was pushed. The commit says so itself, so this holds after the setting changes.
     fn tag_only_release(&self, commit: &str) -> Result<Option<(BranchUpdates, String)>> {
         Self::object_id(commit)?;
-        let output = self.git(&[
+        let output = self.messages(&[
             "show",
             "-s",
             "--format=%s%x00%(trailers:key=Branch-Updates,valueonly)",
@@ -1169,7 +1224,7 @@ impl ReleaseRepository for Git {
 
     fn release_source(&self, commit: &str, version: &Version) -> Result<String> {
         Self::object_id(commit)?;
-        let output = self.git(&[
+        let output = self.messages(&[
             "show",
             "-s",
             "--format=%P%x00%s%x00%(trailers:key=Release-Source,valueonly)",
@@ -1244,7 +1299,7 @@ impl ReleaseRepository for Git {
             if commits.collect::<Vec<_>>() != [source] {
                 continue;
             }
-            let subject = self.git(&["show", "-s", "--format=%s", commit])?;
+            let subject = self.messages(&["show", "-s", "--format=%s", commit])?;
             let Some(version) = subject
                 .strip_prefix("Release ")
                 .and_then(|version| Version::parse(version).ok())
@@ -1312,7 +1367,10 @@ impl ReleaseRepository for Git {
     fn check_newer_than_releases(&self, version: &Version, base: Option<&Version>) -> Result {
         let channel = base.is_some();
         let higher = self.release_commits(true, |found| {
-            found > version && Some(found) != base && (!channel || found.pre.is_empty())
+            found > version
+                && Some(found) != base
+                && (!channel || found.pre.is_empty())
+                && !self.is_channel_build(found)
         })?;
         // The source of a channel build is on the remote branch already.
         match self.highest_on_branch(higher, !channel)? {
@@ -1985,6 +2043,35 @@ mod tests {
     }
 
     #[test]
+    fn commit_messages_can_have_any_encoding() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let git = repository(&project)?;
+        let source = git.remote_head()?;
+        // This repository prints messages in Latin-1 unless a command asks for another encoding.
+        git.git(&["config", "i18n.commitEncoding", "ISO-8859-1"])?;
+        let latin = edit_commit(&git, "README.md", "Changed\n", "\u{e9}")?;
+        // Git converts a message that it commits, so this commit is written as an object.
+        let tree = git.git(&["rev-parse", "HEAD^{tree}"])?;
+        let mut object = format!(
+            "tree {tree}\nparent {source}\nauthor A <a@example.invalid> 0 +0000\ncommitter A <a@example.invalid> 0 +0000\n\n"
+        )
+        .into_bytes();
+        object.extend([0xe9, b'\n']);
+        let file = project.temporary_directory().join("commit");
+        fs::write(&file, object)?;
+        let raw = git.git(&["hash-object", "-t", "commit", "-w", file.to_str().unwrap()])?;
+        for (commit, tag) in [(&latin, "v0.1.0-next.1"), (&raw, "v0.1.0-next.2")] {
+            assert_eq!(&git.branch_commit(commit)?, commit);
+            assert_eq!(&git.release_source(commit, &Version::new(0, 1, 0))?, commit);
+            git.git(&["push", "origin", &format!("{commit}:refs/tags/{tag}")])?;
+        }
+        let builds = git.tagged_builds(|_| true)?;
+        assert_eq!(builds.len(), 2);
+        assert!(builds.iter().all(|build| build.parent.is_none()));
+        Ok(())
+    }
+
+    #[test]
     fn push_check_sends_nothing_and_reports_an_unwritable_remote() -> Result {
         let project = GitProject::new(&[("README.md", "Initial\n")])?;
         let git = repository(&project)?;
@@ -2504,6 +2591,45 @@ mod tests {
         let git = Git::new(&clone, "master", "origin")?;
         let source = git.inspect()?.head;
         assert!(GitHistory::new(git).read(&source).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_has_a_parent_only_on_a_release_commit() -> Result {
+        let project = GitProject::new(&[("README.md", "Initial\n")])?;
+        let root = project.root();
+        let git = Git::new(root, "master", "origin")?;
+        let first = git.remote_head()?;
+        for message in ["Second", "Third"] {
+            command::run(root, "git", &["commit", "--allow-empty", "-m", message])?;
+        }
+        let build = [
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            &first,
+            "-m",
+            "Release 0.2.0-next.1",
+        ];
+        let build = command::text(command::run(root, "git", &build)?)?;
+        let second = git.git(&["rev-parse", "HEAD~1"])?;
+        for (commit, reference) in [
+            ("HEAD", "refs/heads/master"),
+            (&build, "refs/tags/v0.2.0-next.1"),
+            (&second, "refs/tags/v0.2.0-next.2"),
+        ] {
+            command::run(
+                root,
+                "git",
+                &["push", "origin", &format!("{commit}:{reference}")],
+            )?;
+        }
+        let builds: Vec<_> = git
+            .channel_builds("v0.2.0-next.")?
+            .into_iter()
+            .map(|build| (build.commit, build.parent))
+            .collect();
+        assert_eq!(builds, [(build, Some(first)), (second, None)]);
         Ok(())
     }
 

@@ -44,7 +44,9 @@ Each workflow resolves one changelog provider for preparation and next developme
 
 ## Channel Builds
 
-[Channels](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prerelease-channels) follow the common design, including for builds that also go to crates.io. rcr commits the version edits on top of the tested commit, and a rerun finds the build whose parent is that commit, whatever its base version is.
+[Channels](https://github.com/dblock/releases-as-code/blob/master/DESIGN.md#prerelease-channels) follow the common design, including for builds that also go to crates.io. rcr commits the version edits on top of the tested commit, and a rerun finds the build whose parent is that commit, whatever its base version is. A tagged commit is such a build only when its subject is `Release` and the version of the tag. Any other tagged commit, such as with `tag-updates = "none"`, is the tested commit itself. A rerun only looks for builds of the current setting.
+
+`Git::with_channels` declares the channels of the project, and the checks for a higher release ignore their builds. A build of a channel that is no longer declared is an ordinary prerelease.
 
 `PrereleaseChannel::next_build` selects the version for the release, `rcr channel` and `rcr set-version`. With `branch-updates = "none"`, `ReleaseRepository::highest_stable_release` finds the release that the version is compared with. A stable release can appear between a job that builds files and the job that releases them. So an exact version is also accepted when it was the next build before the latest releases.
 
