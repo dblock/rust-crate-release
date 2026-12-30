@@ -425,7 +425,9 @@ mod tests {
         );
         assert_eq!(
             composite_step("Notify Release Result")["if"].as_str(),
-            Some("always() && inputs.dry-run != 'true'")
+            Some(
+                "always() && inputs.dry-run != 'true' && (inputs.commit == '' || steps.commit.outcome == 'success')"
+            )
         );
         for step in [
             "Check Release Prerequisites",
@@ -625,7 +627,7 @@ mod tests {
         assert_eq!(
             checkout["with"]["ref"].as_str(),
             Some(
-                "${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}"
+                "${{ inputs.commit || github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}"
             )
         );
         assert!(
@@ -634,6 +636,168 @@ mod tests {
                 .unwrap()
                 .contains("github.event_name == 'workflow_run' && '-workflow-run'")
         );
+    }
+
+    #[test]
+    fn a_given_commit_is_checked_before_a_step_reads_the_project() {
+        let workflow =
+            YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();
+        assert_eq!(
+            workflow[0]["on"]["workflow_call"]["inputs"]["commit"]["default"].as_str(),
+            Some("")
+        );
+        let release = workflow[0]["jobs"]["release"]["steps"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .find(|step| step["uses"].as_str() == Some("./tool"))
+            .unwrap();
+        assert_eq!(
+            release["with"]["commit"].as_str(),
+            Some("${{ inputs.commit }}")
+        );
+        let action = YamlLoader::load_from_str(include_str!("../../action.yml")).unwrap();
+        let position = |name: &str| {
+            action[0]["runs"]["steps"]
+                .as_vec()
+                .unwrap()
+                .iter()
+                .position(|step| step["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        assert!(position("Check Commit Input") < position("Set Up Rust"));
+        assert!(position("Check Commit Input") < position("Cache Rust Dependencies"));
+        for name in ["Check Commit Input", "Guard Release and Locate Diagnostics"] {
+            assert_eq!(
+                composite_step(name)["env"]["RCR_COMMIT"].as_str(),
+                Some("${{ inputs.commit }}"),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_given_commit_must_be_checked_out_and_in_the_dispatched_branch() {
+        use std::process::Command;
+
+        let step = composite_step("Check Commit Input");
+        assert_eq!(step["id"].as_str(), Some("commit"));
+        assert_eq!(step["if"].as_str(), Some("inputs.commit != ''"));
+        let script = step["run"].as_str().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let commit = |message: &str| {
+            git(&["commit", "--quiet", "--allow-empty", "--message", message]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "--quiet", "--initial-branch", "main"]);
+        let earlier = commit("earlier");
+        let dispatched = commit("dispatched");
+        let later = commit("later");
+        git(&["switch", "--quiet", "--create", "topic", &earlier]);
+        let topic = commit("topic");
+        let missing = "f".repeat(40);
+        let check = |checkout: &str, commit: &str, event: &str, sha: &str| {
+            git(&["checkout", "--quiet", "--detach", checkout]);
+            let output = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    script,
+                ])
+                .env("RCR_ROOT", root)
+                .env("RCR_COMMIT", commit)
+                .env("GITHUB_EVENT_NAME", event)
+                .env("GITHUB_REF_NAME", "main")
+                .env("GITHUB_SHA", sha)
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+        for commit in [&earlier, &dispatched] {
+            let (passed, error) = check(commit, commit, "workflow_dispatch", &dispatched);
+            assert!(passed, "{error}");
+        }
+        for (checkout, commit, event, sha, problem) in [
+            (
+                &earlier,
+                earlier.as_str(),
+                "workflow_run",
+                &dispatched,
+                "commit needs a manual dispatch",
+            ),
+            (
+                &earlier,
+                "main",
+                "workflow_dispatch",
+                &dispatched,
+                "full 40-character commit SHA",
+            ),
+            (
+                &earlier,
+                &earlier[..12],
+                "workflow_dispatch",
+                &dispatched,
+                "full 40-character commit SHA",
+            ),
+            (
+                &dispatched,
+                earlier.as_str(),
+                "workflow_dispatch",
+                &dispatched,
+                "Check out the commit first",
+            ),
+            // Neither another branch, nor a commit after the dispatch, is in the dispatched history.
+            (
+                &topic,
+                topic.as_str(),
+                "workflow_dispatch",
+                &dispatched,
+                "is not in the history of main",
+            ),
+            (
+                &later,
+                later.as_str(),
+                "workflow_dispatch",
+                &dispatched,
+                "is not in the history of main",
+            ),
+            (
+                &earlier,
+                earlier.as_str(),
+                "workflow_dispatch",
+                &missing,
+                "is not in the history of main",
+            ),
+        ] {
+            let (passed, error) = check(checkout, commit, event, sha);
+            assert!(!passed && error.contains(problem), "{problem}: {error}");
+        }
     }
 
     #[cfg(unix)]

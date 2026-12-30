@@ -35,6 +35,9 @@ inputs:
   version:
     description: Optional explicit release version, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a channel declared in rcr.toml, such as next; a tag-only release needs one, unless it is semantic
     default: ''
+  commit:
+    description: Optional full SHA of an earlier commit of the dispatched branch to release, which root has checked out; needs a channel or branch-updates "none"
+    default: ''
   runner-command:
     description: Optional trusted project runner as JSON argv
     default: ''
@@ -102,6 +105,32 @@ runs:
         done
         echo "build-provenance=$build_provenance" >> "$GITHUB_OUTPUT"
         echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
+    # The next steps run Cargo in the project, which can run code of the commit.
+    - name: Check Commit Input
+      id: commit
+      if: inputs.commit != ''
+      shell: bash
+      env:
+        RCR_ROOT: ${{ inputs.root }}
+        RCR_COMMIT: ${{ inputs.commit }}
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+          echo "commit needs a manual dispatch." >&2
+          exit 1
+        fi
+        if [[ ! "$RCR_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "commit must be a full 40-character commit SHA in lowercase." >&2
+          exit 1
+        fi
+        head="$(git -C "$RCR_ROOT" rev-parse HEAD)"
+        if [[ "$head" != "$RCR_COMMIT" ]]; then
+          echo "The checkout is at $head, not at commit $RCR_COMMIT. Check out the commit first." >&2
+          exit 1
+        fi
+        if ! git -C "$RCR_ROOT" merge-base --is-ancestor "$RCR_COMMIT" "$GITHUB_SHA"; then
+          echo "Commit $RCR_COMMIT is not in the history of $GITHUB_REF_NAME at $GITHUB_SHA, with its full history checked out." >&2
+          exit 1
+        fi
     - name: Set Up Rust
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       with:
@@ -126,6 +155,7 @@ runs:
         RCR_CONFIG: ${{ inputs.config }}
         RCR_VERSION: ${{ inputs.version }}
         RCR_ATTESTATIONS: ${{ inputs.attestations }}
+        RCR_COMMIT: ${{ inputs.commit }}
         RCR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
       run: '"$RUNNER_TEMP/rcr-tool/bin/rcr" --root "$RCR_ROOT" actions guard'
@@ -226,8 +256,10 @@ runs:
         if-no-files-found: warn
         path: |
           ${{ steps.paths.outputs.directory }}/*
+    # A callback runs in the project, so it needs a commit that passed the check. The outcome is empty or
+    # skipped when an earlier step failed.
     - name: Notify Release Result
-      if: always() && inputs.dry-run != 'true'
+      if: always() && inputs.dry-run != 'true' && (inputs.commit == '' || steps.commit.outcome == 'success')
       shell: bash
       env:
         RCR_ROOT: ${{ inputs.root }}

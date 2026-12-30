@@ -137,6 +137,7 @@ fn scenarios() -> Vec<(&'static str, Check)> {
         ("Tag-Only Placeholder Version", check_tag_only_placeholder),
         ("Tag-Only Channel Jobs", check_tag_only_channel_jobs),
         ("Tag-Only Source Commit", check_tag_only_source),
+        ("Release of an Earlier Commit", check_earlier_commit),
         ("Source Commit Images and SBOM", check_source_commit_images),
     ];
     #[cfg(unix)]
@@ -1222,6 +1223,132 @@ fn check_tag_only_channel_jobs(binary: &Path) -> Result {
     Ok(())
 }
 
+/// The product reports the version of a tag-only release, which its manifest does not have.
+fn report_release_version(root: &Path) -> Result {
+    fs::write(
+        root.join("product/src/lib.rs"),
+        "pub fn version() -> &'static str { match option_env!(\"RCR_RELEASE_VERSION\") { Some(version) if !version.is_empty() => version, _ => env!(\"CARGO_PKG_VERSION\") } }\n",
+    )?;
+    Ok(())
+}
+
+/// Prepares and releases `version` as the steps of the action do, in the checkout as it is.
+fn release_in_actions(
+    binary: &Path,
+    fixture: &GitProject,
+    outputs: &Path,
+    version: &str,
+) -> Result<Value> {
+    let root = fixture.root();
+    // Every run starts on a new runner, without the files of another one.
+    let retained = root.join(".git/rcr");
+    if retained.exists() {
+        fs::remove_dir_all(&retained)?;
+    }
+    let action = || {
+        let mut command = binary_command(binary, fixture);
+        command
+            .env("GITHUB_OUTPUT", outputs)
+            .env("RCR_VERSION", version);
+        command
+    };
+    let prepared = success(action().args(["actions", "prepare"]).output()?)?;
+    let version = prepared["version"].as_str().unwrap().to_owned();
+    let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
+        prepared["archive"].as_str().unwrap(),
+    ))?;
+    let directory = artifact.path().parent().unwrap();
+    let mut files = artifact.asset_bytes()?;
+    for name in [
+        format!("product-{version}.bundle"),
+        "source-inputs.json".into(),
+    ] {
+        files.push((name.clone(), fs::read(directory.join(name))?));
+    }
+    let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
+    success(
+        action()
+            .arg("--test-artifact-api")
+            .arg(&server.endpoint)
+            .env("RCR_ARTIFACT_ID", "123")
+            .args(["actions", "release"])
+            .output()?,
+    )
+}
+
+/// The `commit` input of Actions releases a commit behind its branch.
+fn check_earlier_commit(binary: &Path) -> Result {
+    let fixture = binary_project()?;
+    let root = fixture.root();
+    let config = fs::read_to_string(root.join("rcr.toml"))?;
+    fs::write(root.join(".gitignore"), "/target/\n/PROJECT_VERSION\n")?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n",
+    )?;
+    report_release_version(root)?;
+    commit(root)?;
+    let pushing = git_text(root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        root.join("rcr.toml"),
+        format!("branch-updates = \"none\"\ntag-updates = \"none\"\n{config}[channels.next]\n"),
+    )?;
+    commit(root)?;
+    let rehearsed = git_text(root, &["rev-parse", "HEAD"])?;
+    fs::write(root.join("more.txt"), "more\n")?;
+    commit(root)?;
+    let head = git_text(root, &["rev-parse", "HEAD"])?;
+    let outputs = fixture.temporary_directory().join("action-output");
+    fs::write(&outputs, "")?;
+    let action = |mode: &str| {
+        let mut command = binary_command(binary, &fixture);
+        command
+            .env("GITHUB_OUTPUT", &outputs)
+            .env("RCR_VERSION", "0.3.0")
+            .args(["actions", mode]);
+        command
+    };
+    let refused = |commit: &str, problem: &str| -> Result {
+        let output = action("guard").env("RCR_COMMIT", commit).output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(problem),
+            "{error}"
+        );
+        Ok(())
+    };
+    refused("master", "full 40-character commit SHA")?;
+    refused(&rehearsed, "check out the commit input")?;
+    git_text(root, &["switch", "--detach", &pushing])?;
+    refused(&pushing, "starts at the head of its branch")?;
+
+    // A channel build and a release both tag the given commit, and leave the branch alone.
+    for (requested, version) in [("next", "0.1.0-next.1"), ("0.3.0", "0.3.0")] {
+        git_text(root, &["switch", "--detach", &rehearsed])?;
+        success(
+            action("guard")
+                .env("RCR_VERSION", requested)
+                .env("RCR_COMMIT", &rehearsed)
+                .output()?,
+        )?;
+        assert_eq!(
+            git_text(root, &["symbolic-ref", "--short", "HEAD"])?,
+            "master"
+        );
+        // The later steps get no commit, and read the checkout that the guard left.
+        let released = release_in_actions(binary, &fixture, &outputs, requested)?;
+        assert_eq!(released["version"], version);
+        assert_eq!(released["commit"], rehearsed.as_str());
+        let remote = Git::new(root, "master", "origin")?;
+        assert_eq!(
+            remote.remote_tag(&format!("v{version}"))?.as_deref(),
+            Some(rehearsed.as_str())
+        );
+        assert_eq!(remote.remote_head()?, head);
+    }
+    Ok(())
+}
+
 /// With `tag-updates = "none"`, a release and a channel build tag the source commit, whose manifest has another
 /// version. The files still have the released version, which the package command gets from rcr.
 fn check_tag_only_source(binary: &Path) -> Result {
@@ -1234,10 +1361,7 @@ fn check_tag_only_source(binary: &Path) -> Result {
     )?;
     // The hook of the project runner writes this file, and a tracked one would need a release commit.
     fs::write(root.join(".gitignore"), "/target/\n/PROJECT_VERSION\n")?;
-    fs::write(
-        root.join("product/src/lib.rs"),
-        "pub fn version() -> &'static str { match option_env!(\"RCR_RELEASE_VERSION\") { Some(version) if !version.is_empty() => version, _ => env!(\"CARGO_PKG_VERSION\") } }\n",
-    )?;
+    report_release_version(root)?;
     fs::write(
         root.join("CHANGELOG.md"),
         "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-11-10\n\n- Initial binary release.\n",
@@ -1257,46 +1381,10 @@ fn check_tag_only_source(binary: &Path) -> Result {
             "{error}"
         );
     }
-    let release = |version: &str| -> Result<Value> {
-        // Every run starts on a new runner, without the files of another one.
-        let retained = root.join(".git/rcr");
-        if retained.exists() {
-            fs::remove_dir_all(&retained)?;
-        }
-        let action = || {
-            let mut command = binary_command(binary, &fixture);
-            command
-                .env("GITHUB_OUTPUT", &outputs)
-                .env("RCR_VERSION", version);
-            command
-        };
-        let prepared = success(action().args(["actions", "prepare"]).output()?)?;
-        let version = prepared["version"].as_str().unwrap().to_owned();
-        let artifact = rust_crate_release::package::Artifact::open_assets(Path::new(
-            prepared["archive"].as_str().unwrap(),
-        ))?;
-        let directory = artifact.path().parent().unwrap();
-        let mut files = artifact.asset_bytes()?;
-        for name in [
-            format!("product-{version}.bundle"),
-            "source-inputs.json".into(),
-        ] {
-            files.push((name.clone(), fs::read(directory.join(name))?));
-        }
-        let server = artifacts::Server::new(artifacts::zip_files(&files)?)?;
-        success(
-            action()
-                .arg("--test-artifact-api")
-                .arg(&server.endpoint)
-                .env("RCR_ARTIFACT_ID", "123")
-                .args(["actions", "release"])
-                .output()?,
-        )
-    };
     let selected = success(process(binary, root).args(["channel", "next"]).output()?)?;
     assert_eq!(selected["version"], "0.1.0-next.1");
     for (requested, version) in [("next", "0.1.0-next.1"), ("0.3.0", "0.3.0")] {
-        let released = release(requested)?;
+        let released = release_in_actions(binary, &fixture, &outputs, requested)?;
         assert_eq!(released["version"], version);
         assert_eq!(released["commit"], source.as_str());
         assert_eq!(released["next_version"], Value::Null);

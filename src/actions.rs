@@ -91,22 +91,29 @@ fn environment(key: &str) -> Result<String> {
         .ok_or_else(|| Error::invalid(format!("Actions requires {key}")))
 }
 
-/// The tested commit of a `workflow_run` event that a channel build releases.
+/// A commit to release that can be behind its branch.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct TestedCommit {
+pub(crate) struct SourceCommit {
     branch: String,
     sha: String,
+    /// Where the commit comes from, as a caller writes it in a workflow.
+    origin: &'static str,
+}
+
+fn is_commit(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// `branches` are the exact configured release branches; empty selects only the default branch.
 ///
 /// A prerelease channel build may also run from a `workflow_run` event of a successful run for a push
-/// to a release branch of this repository; it then returns the tested branch and commit.
+/// to a release branch of this repository; it then returns the tested branch and commit. A dispatch returns
+/// the dispatched branch and the commit of the `commit` input, if it has one.
 pub(crate) fn guard(
     values: &impl Fn(&str) -> Option<String>,
     branches: &[String],
     channel: bool,
-) -> Result<Option<TestedCommit>> {
+) -> Result<Option<SourceCommit>> {
     let value = |key| values(key).unwrap_or_default();
     let default = value("RCR_DEFAULT_BRANCH");
     let listed = |name: &str| {
@@ -129,16 +136,16 @@ pub(crate) fn guard(
             || run["head_repository"]["full_name"].as_str() != Some(&value("GITHUB_REPOSITORY"))
             || value("GITHUB_REPOSITORY").is_empty()
             || !listed(&text("head_branch"))
-            || sha.len() != 40
-            || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !is_commit(&sha)
         {
             return Err(Error::invalid(
                 "a channel build from workflow_run needs a successful run for a push to a release branch of this repository",
             ));
         }
-        Some(TestedCommit {
+        Some(SourceCommit {
             branch: text("head_branch"),
             sha,
+            origin: "github.event.workflow_run.head_sha",
         })
     } else {
         None
@@ -159,27 +166,59 @@ pub(crate) fn guard(
             "releases require manual dispatch from a branch listed in branches on github.com hosted runners"
         }));
     }
-    Ok(tested)
+    let sha = value("RCR_COMMIT");
+    if sha.is_empty() {
+        return Ok(tested);
+    }
+    if tested.is_some() {
+        return Err(Error::invalid(
+            "a build from workflow_run releases the tested commit, so it accepts no commit input",
+        ));
+    }
+    if !is_commit(&sha) {
+        return Err(Error::invalid(
+            "the commit input must be a full 40-character commit SHA",
+        ));
+    }
+    Ok(Some(SourceCommit {
+        branch: reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or_default()
+            .to_owned(),
+        sha,
+        origin: "the commit input",
+    }))
 }
 
-/// Checks out the tested commit on its branch, so the release reads and moves a local branch as usual.
-fn attach(root: &Path, tested: &TestedCommit) -> Result {
+/// Refuses the `commit` input for a release that brings commits to its branch, because it starts at the
+/// branch head.
+fn check_commit_input(updates: BranchUpdates, channel: bool) -> Result {
+    if updates != BranchUpdates::None && !channel {
+        return Err(Error::invalid(
+            "the commit input needs a channel or branch-updates = \"none\"; any other release starts at the head of its branch",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks out the commit on its branch, so the release reads and moves a local branch as usual.
+fn attach(root: &Path, source: &SourceCommit) -> Result {
     let head = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
-    if head != tested.sha {
+    if head != source.sha {
         return Err(Error::invalid(format!(
-            "the checkout is at {head}, not the tested commit {}; check out github.event.workflow_run.head_sha",
-            tested.sha
+            "the checkout is at {head}, not the commit {} to release; check out {}",
+            source.sha, source.origin
         )));
     }
     crate::command::run(
         root,
         "git",
-        &["check-ref-format", "--branch", &tested.branch],
+        &["check-ref-format", "--branch", &source.branch],
     )?;
     crate::command::run(
         root,
         "git",
-        &["switch", "--no-guess", "--force-create", &tested.branch],
+        &["switch", "--no-guess", "--force-create", &source.branch],
     )?;
     Ok(())
 }
@@ -227,13 +266,14 @@ pub(crate) fn run(
     )?;
     let request = version_request()?;
     let (_, channel) = config.resolve(request.as_ref())?;
-    let tested = guard(
+    let source = guard(
         &|key| std::env::var(key).ok(),
         &config.branches,
         channel.is_some(),
     )?;
-    if let (ActionCommand::Guard, Some(tested)) = (mode, &tested) {
-        attach(&root, tested)?;
+    if let (ActionCommand::Guard, Some(source)) = (mode, &source) {
+        check_commit_input(config.branch_updates, channel.is_some())?;
+        attach(&root, source)?;
     }
     if matches!(mode, ActionCommand::Preflight) {
         return preflight(cli, &root, &config);
