@@ -61,6 +61,8 @@ The workflow pushes a release commit and `vX.Y.Z` tag, then a development commit
 
 **A default branch that requires pull requests blocks the release push.** Without a bypass for the workflow, there are two ways to keep the requirement. [Release through a pull request](#release-through-a-pull-request), or use a [tag-only release](cli.md#tag-only-releases), which leaves the branch alone. You can also remove the requirement, which lets other writers push directly too. Keep force-push and deletion protections. Status check, signing, push restriction and tag rules must also allow the release commits and tags. Check this before releasing: a crate can be published before a blocked push fails. rcr never changes repository protections.
 
+To require approval for some runs only, such as releases but not dry runs, [use another environment](#require-approval-for-a-release) for them.
+
 Organization policies must allow the workflow and its actions. No Cargo token secret, personal access token or `secrets: inherit` is needed.
 
 ### Release Through a Pull Request
@@ -76,6 +78,57 @@ Your rules must still allow the workflow to create the tag and `release/` branch
 **GitHub holds the CI of this pull request**, because the job's token opens it, until someone approves its runs.
 
 If your organization does not let Actions create pull requests, use a [tag-only release](cli.md#tag-only-releases), which needs neither the permission nor the setting.
+
+### Require Approval for a Release
+
+Required reviewers on `release` hold every run, including dry runs and [channel builds](#pre-release-channel-builds). From 0.10.0, the `environment` input chooses the environment. In this caller workflow, every run waits except a dry run:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Rehearse without publishing
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  release:
+    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.10.0
+    with:
+      tool-ref: v0.10.0
+      dry-run: ${{ inputs.dry-run }}
+      environment: ${{ inputs.dry-run && 'release' || 'versioned-release' }}
+```
+
+**Create the environment before you name it.** GitHub creates a missing environment without any protection, and rcr does not check it, so a release would run without approval. On the Free, Pro and Team plans, GitHub offers required reviewers only for public repositories.
+
+1. In **Settings > Environments**, which needs admin access, create `versioned-release`.
+2. Add the required reviewers, and turn on **Prevent self-review**.
+3. Turn off **Allow administrators to bypass configured protection rules**.
+4. Allow deployments from your release branches only.
+5. Leave `release` without required reviewers.
+6. If you publish to crates.io, add a [trusted publisher](#configure-the-cratesio-publisher) with the environment `versioned-release`, for example with `rcr trust --env versioned-release`.
+7. Remove the publisher for `release` on crates.io, unless channel builds need it. While it exists, a run in `release` can publish without approval. Without it, a dry run in `release` warns about the crates.io exchange.
+
+Check the settings, and check them again before a release if others can change them:
+
+```sh
+gh api repos/acme/widget/environments/versioned-release \
+  --jq '{can_admins_bypass, deployment_branch_policy, protection_rules}'
+```
+
+`can_admins_bypass` must be `false`, and `protection_rules` must have a `required_reviewers` rule with your reviewers and `prevent_self_review` set to `true`.
+
+The job waits before its first step, so nothing is built or checked before the approval. Do a [dry run](#dry-run-a-release) first. It does not check the publisher for `versioned-release`.
+
+While a release waits:
+
+- Do not merge to its branch. A release that pushes to the branch stops after the approval if the branch has moved, and you must dispatch it again.
+- Other releases and dry runs of the repository wait too, but not channel builds from `workflow_run`.
+
+GitHub compares accounts, not people. The approval also guards only this job. Someone with write access can still push a tag, or run an edited workflow that names another environment. Only crates.io checks the environment, through its publisher.
 
 ## Configure the crates.io Publisher
 
@@ -130,6 +183,7 @@ jobs:
 | `tool-ref` | Required | The rcr tag or commit, the same as in `uses`. |
 | `version` | Empty | A version, or a [channel](#pre-release-channel-builds). Empty uses the manifest. A [tag-only release](cli.md#tag-only-releases) needs one, unless it is semantic. |
 | `dry-run` | `false` | [Rehearse](#dry-run-a-release) without publishing. |
+| `environment` | `release` | The [GitHub environment](#require-approval-for-a-release) of the job, from 0.10.0. Empty is `release` too. |
 | `config` | `rcr.toml` | Another configuration file, relative to the project root. |
 | `attestations` | Empty | [`build-provenance`](#attest-build-provenance), [`sbom`](#attest-an-sbom) or both, separated by spaces or commas. |
 | `toolchain` | `1.99.1` | Rust version, at least 1.99.1. |
@@ -140,7 +194,7 @@ jobs:
 
 The outputs are `version`, `verification`, a JSON value, and `pull-request`, the URL of the release pull request if there is one.
 
-The job runs on a GitHub-hosted runner, in the `release` environment, with full history, a separate checkout of rcr and one run at a time per repository, without cancellation. GitHub keeps one pending run per concurrency group, so a third dispatch replaces the waiting one. Channel builds from `workflow_run` queue apart. It runs only for a manual dispatch from the default branch or a [listed branch](cli.md#patch-branches), or for a [channel build](#pre-release-channel-builds).
+The job runs on a GitHub-hosted runner, in the `release` environment unless you [choose another](#require-approval-for-a-release), with full history, a separate checkout of rcr and one run at a time per repository, without cancellation. GitHub keeps one pending run per concurrency group, so a third dispatch replaces the waiting one. Channel builds from `workflow_run` queue apart. It runs only for a manual dispatch from the default branch or a [listed branch](cli.md#patch-branches), or for a [channel build](#pre-release-channel-builds).
 
 | Permission | Purpose |
 | --- | --- |
@@ -183,7 +237,7 @@ A `not_visible` result means that crates.io accepted the upload but does not sho
 ## Release a Patch From a Maintenance Branch
 
 1. [List the branches](cli.md#patch-branches) in `rcr.toml`, and commit it and the caller workflow on the maintenance branch.
-2. In **Settings > Environments > release**, allow deployments from that branch, and check that its rules allow release pushes.
+2. In **Settings > Environments**, open the environment of the release job, by default `release`, allow deployments from that branch, and check that its rules allow release pushes.
 3. Dispatch from the branch:
 
 ```sh
@@ -226,7 +280,7 @@ jobs:
 - A composite-action job must set the same `if` conditions before it checks out `head_sha`.
 - The caller must be on the default branch.
 - The concurrency group runs one build at a time. A newer build replaces a waiting one, so a busy branch may skip commits. Without it, two builds compete for a number and the second fails without publishing.
-- Builds use the `release` environment. If it requires reviewers, every build waits.
+- Builds use the `release` environment. If it requires reviewers, every build waits. To require approval for releases only, [run them in another environment](#require-approval-for-a-release).
 - A build pushes only a tag, so it needs `contents: write` but no branch push access. A GitHub-only channel needs `id-token: write` only with `attestations`. A channel that publishes to crates.io needs it and a [trusted publisher](#configure-the-cratesio-publisher).
 - Attestations name `GITHUB_SHA`, which for `workflow_run` is the default branch head, not the tested commit.
 
@@ -497,7 +551,7 @@ The check reads the rules of the repository that dispatched the run. Classic bra
 
 Set `dry-run: true` to stop before publication. It runs setup, the [prerequisite checks](#release-prerequisites), validation, preparation and the upload, then stops: it does not verify the upload, push, publish, attest or run callbacks. Its commits and tags are discarded with the runner, and the `version` and `verification` outputs are empty.
 
-A dry run needs the same manual dispatch and `release` environment, including its reviewers and allowed branches. A rejected crates.io exchange is only a warning, so you can rehearse in a fork or on a scratch branch listed in [`branches`](cli.md#patch-branches), for example to try a new container.
+A dry run needs the same manual dispatch. It runs in the `release` environment, with its reviewers and allowed branches, unless you [choose another](#require-approval-for-a-release). A rejected crates.io exchange is only a warning, so you can rehearse in a fork or on a scratch branch listed in [`branches`](cli.md#patch-branches), for example to try a new container.
 
 ### Attest Build Provenance
 

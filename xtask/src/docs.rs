@@ -588,6 +588,21 @@ mod tests {
     }
 
     #[test]
+    fn release_job_runs_in_the_selected_environment_and_never_in_none() {
+        let workflow =
+            YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();
+        let input = &workflow[0]["on"]["workflow_call"]["inputs"]["environment"];
+        assert_eq!(input["type"].as_str(), Some("string"));
+        assert_eq!(input["required"].as_bool(), Some(false));
+        assert_eq!(input["default"].as_str(), Some("release"));
+        // An empty name must not skip the environment and its required reviewers.
+        assert_eq!(
+            workflow[0]["jobs"]["release"]["environment"].as_str(),
+            Some("${{ inputs.environment || 'release' }}")
+        );
+    }
+
+    #[test]
     fn channel_builds_run_only_for_successful_pushes_of_this_repository() {
         let workflow =
             YamlLoader::load_from_str(include_str!("../../.github/workflows/release.yml")).unwrap();

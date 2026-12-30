@@ -4,6 +4,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- [#121](https://github.com/dblock/rust-crate-release/pull/121): Choose the GitHub environment of the release job with the `environment` input, for example to [require approval](docs/actions.md#require-approval-for-a-release) for releases but not for dry runs - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#120](https://github.com/dblock/rust-crate-release/pull/120): Keep the [notes of a GitHub Release](docs/hosting.md#what-it-writes) that exists when a release runs again. A rerun of a crate release overwrote edited notes, and a rerun of a GitHub-only release stopped - [@dblock](https://github.com/dblock).
