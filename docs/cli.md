@@ -213,7 +213,7 @@ Give the version for every release, with `rcr release --release-version 1.2.0` o
 - The branch keeps its version and changelog, and there is no next development version. The version in the manifest can be a placeholder, such as `0.0.0`.
 - A [channel build](#pre-release-channels) uses the version in the manifest when it is higher than the highest stable release of the branch. Otherwise it uses the next patch after that release. Before the first stable release, it uses the version in the manifest. A commit without the code of that release gets no new build, because the build would sort after the release. Build a newer commit. A build that already runs when the release is made still continues.
 - The changelog needs a [dated section for the version](changelogs.md#tag-only-releases) first.
-- The branch may move before or during the release. The source commit only has to be in its history.
+- The branch may move before or during the release. The source commit only has to be in its history. In Actions, the [`commit` input](actions.md#release-an-earlier-commit) selects an earlier one.
 - Several versions can be released from one commit, such as `1.2.0-rc.1` and then `1.2.0`. In a local checkout, run `git reset --keep` with the source commit between them, because a release leaves the checkout at its own commit.
 - A reference to a file in `.github/workflows` must have the released version already.
 
@@ -631,7 +631,7 @@ With `download`, `package-command` is optional. Without it, `assets` selects the
 
 Each `into` must be a repository-relative, Git-ignored directory, such as under `target/`, that is empty or missing. Two downloads of one path fail, and so does a ZIP entry that is not a regular file or leaves its directory. Artifact downloads use `GITHUB_TOKEN`. Release downloads use `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth`. Both check GitHub's size and digest when available. No credential reaches a signed storage URL or a `url` download, and redirects must stay on HTTPS.
 
-Earlier jobs build the dispatched commit, before the release commit. So release the version already in your manifest, and do not let their files depend on what rcr edits, such as the changelog. rcr checks the files but cannot prove which source built them. A retry in the same attempt downloads nothing again. A new attempt downloads again, and you must remove files left by a failed download from that checkout. See [Release Files Built by Other Jobs](actions.md#release-files-built-by-other-jobs).
+Earlier jobs build the dispatched commit, or the [`commit` input](actions.md#release-an-earlier-commit), before the release commit. So release the version already in your manifest, and do not let their files depend on what rcr edits, such as the changelog. rcr checks the files but cannot prove which source built them. A retry in the same attempt downloads nothing again. A new attempt downloads again, and you must remove files left by a failed download from that checkout. See [Release Files Built by Other Jobs](actions.md#release-files-built-by-other-jobs).
 
 ## Project Runners
 

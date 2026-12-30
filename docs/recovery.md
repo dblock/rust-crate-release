@@ -18,7 +18,7 @@ In GitHub Actions, captured inputs belong to one run and attempt. A new dispatch
 After a higher version was released on the branch, what you can finish depends on what the failed run pushed:
 
 - A release that pushed its release commit to the branch cannot be finished by a new run from its source commit. rcr says so, and you finish it by hand or with the original captured inputs.
-- A [tag-only release](cli.md#tag-only-releases) that pushed its tag can be finished with the same version from its source commit, also after the branch moved. On GitHub, it does not take the latest flag from the higher version.
+- A [tag-only release](cli.md#tag-only-releases) that pushed its tag can be finished with the same version from its source commit, also after the branch moved. On GitHub, it does not take the latest flag from the higher version. In GitHub Actions, give that commit as the [`commit` input](actions.md#release-an-earlier-commit).
 - A release whose crate is published but whose tag was never pushed cannot be finished from a fresh clone, because nothing there shows that it was started. Use the original captured inputs in a checkout that has its tag, which the `.bundle` of the failed run holds.
 - A [semantic release](semantic.md) without a given version may choose another version from the same commits. When it is refused, use the original captured inputs, or release a new higher version.
 
