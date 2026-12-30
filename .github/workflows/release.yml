@@ -13,6 +13,11 @@ on:
         required: false
         default: ''
         type: string
+      environment:
+        description: GitHub environment that the release job runs in, such as one that requires reviewers; empty is release
+        required: false
+        default: release
+        type: string
       system-setup-command:
         description: Optional trusted system setup command as JSON argv, run before checkout
         required: false
@@ -135,7 +140,8 @@ jobs:
       && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ inputs.runs-on }}
     container: ${{ inputs.container }}
-    environment: release
+    # An empty name must not skip the environment and its rules.
+    environment: ${{ inputs.environment || 'release' }}
     outputs:
       version: ${{ steps.release.outputs.version }}
       verification: ${{ steps.release.outputs.verification }}
