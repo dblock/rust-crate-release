@@ -265,7 +265,7 @@ jobs:
 - The release needs [`branch-updates`](cli.md#configuration) set to `none`, or a [channel](cli.md#pre-release-channels) as its version. Any other release brings commits to its branch, so it starts at the head of the branch.
 - The workflow files come from the head of the branch, and `rcr.toml` and the project come from the commit.
 - Jobs that [build the release files](#release-files-built-by-other-jobs) must check out the same commit.
-- Jobs and steps that you add before the release run before this check. Check there that the commit is in the branch before you run its code.
+- Jobs and steps that you add before the release run before this check. Check there that the commit is in the branch before you run its code. Do it at the root of the checkout, because in a subdirectory the files of the commit could pose as the repository.
 - `GITHUB_SHA` is still the head of the branch, and so is the commit that [attestations](#attest-build-provenance) name. The tag is on the given commit, or on the release commit that rcr adds on top of it.
 - A `workflow_run` build already releases the tested commit, and refuses `commit`.
 

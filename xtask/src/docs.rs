@@ -802,6 +802,106 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_repository_in_the_files_of_a_given_commit_cannot_vouch_for_it() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let step = composite_step("Check Commit Input");
+        let script = step["run"].as_str().unwrap();
+        // Git takes a directory with HEAD, objects and refs as a repository. The shell drops the line
+        // break of the last two names, so they look like the real one.
+        for (planted, problem) in [
+            ("package", "which is not in a .git directory"),
+            (".git\n", "is not in the history of main"),
+            ("nested/.git\n", "not a git repository"),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(root)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{args:?}");
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "--quiet", "--initial-branch", "main"]);
+            git(&["commit", "--quiet", "--allow-empty", "--message", "main"]);
+            let dispatched = git(&["rev-parse", "HEAD"]);
+            git(&["switch", "--quiet", "--create", "topic"]);
+            // Its references are the ones that actions/checkout fetched, so a branch named
+            // replace/<commit> replaces that commit.
+            let up = "../".repeat(planted.split('/').count());
+            let directory = root.join(planted);
+            std::fs::create_dir_all(directory.join("below")).unwrap();
+            std::fs::write(directory.join("below/file"), "").unwrap();
+            std::fs::write(directory.join("HEAD"), "ref: refs/topic\n").unwrap();
+            symlink(format!("{up}.git/objects"), directory.join("objects")).unwrap();
+            symlink(
+                format!("{up}.git/refs/remotes/origin"),
+                directory.join("refs"),
+            )
+            .unwrap();
+            symlink(planted, root.join("link")).unwrap();
+            git(&["add", "--all"]);
+            git(&["commit", "--quiet", "--message", "topic"]);
+            let topic = git(&["rev-parse", "HEAD"]);
+            let tree = format!("{topic}^{{tree}}");
+            let replacement = git(&["commit-tree", "-p", &topic, "-m", "replacement", &tree]);
+            git(&["update-ref", "refs/remotes/origin/topic", &topic]);
+            let replace = format!("refs/remotes/origin/replace/{dispatched}");
+            git(&["update-ref", &replace, &replacement]);
+            git(&["checkout", "--quiet", "--detach", &topic]);
+            for (directory, problem) in [
+                (".", "is not in the history of main"),
+                ("link", problem),
+                ("link/below", problem),
+            ] {
+                // The planted repository would vouch for the commit.
+                let vouches = Command::new("git")
+                    .args(["merge-base", "--is-ancestor", &topic, &dispatched])
+                    .current_dir(root.join(directory))
+                    .status()
+                    .unwrap();
+                assert_eq!(vouches.success(), directory != ".", "{planted:?}");
+                let output = Command::new("bash")
+                    .args([
+                        "--noprofile",
+                        "--norc",
+                        "-e",
+                        "-o",
+                        "pipefail",
+                        "-c",
+                        script,
+                    ])
+                    .current_dir(root)
+                    .env("RCR_ROOT", directory)
+                    .env("RCR_COMMIT", &topic)
+                    .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+                    .env("GITHUB_REF_NAME", "main")
+                    .env("GITHUB_SHA", &dispatched)
+                    .output()
+                    .unwrap();
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    !output.status.success() && error.contains(problem),
+                    "{planted:?} {directory}: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn composite_attestations_accept_only_known_kinds() {
         use std::process::Command;
 

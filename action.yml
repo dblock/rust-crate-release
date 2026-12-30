@@ -122,12 +122,19 @@ runs:
           echo "commit must be a full 40-character commit SHA in lowercase." >&2
           exit 1
         fi
-        head="$(git -C "$RCR_ROOT" rev-parse HEAD)"
+        # The files of the commit can hold a repository of their own, but never a directory named .git.
+        directory="$(git -C "$RCR_ROOT" rev-parse --absolute-git-dir)"
+        if [[ "$directory/" != */.git/* ]]; then
+          echo "Git finds the repository of $RCR_ROOT at $directory, which is not in a .git directory." >&2
+          exit 1
+        fi
+        # Read that directory instead of searching again, because the shell drops a line break at the end of its name.
+        head="$(git --git-dir="$directory" rev-parse HEAD)"
         if [[ "$head" != "$RCR_COMMIT" ]]; then
           echo "The checkout is at $head, not at commit $RCR_COMMIT. Check out the commit first." >&2
           exit 1
         fi
-        if ! git -C "$RCR_ROOT" merge-base --is-ancestor "$RCR_COMMIT" "$GITHUB_SHA"; then
+        if ! git --git-dir="$directory" merge-base --is-ancestor "$RCR_COMMIT" "$GITHUB_SHA"; then
           echo "Commit $RCR_COMMIT is not in the history of $GITHUB_REF_NAME at $GITHUB_SHA, with its full history checked out." >&2
           exit 1
         fi
