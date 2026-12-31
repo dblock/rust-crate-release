@@ -87,11 +87,6 @@ on:
         required: false
         default: ''
         type: string
-      commit:
-        description: Optional full SHA of an earlier commit of the dispatched branch to release, such as the one of a dry run; needs a channel or branch-updates "none"
-        required: false
-        default: ''
-        type: string
       config:
         description: Optional rcr.toml path
         required: false
@@ -184,8 +179,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A channel build from workflow_run releases the commit that the triggering run tested.
-          # The action checks a given commit before it reads the checkout.
-          ref: ${{ inputs.commit || github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
           fetch-depth: 0
           path: consumer
       - name: Check Out Release Tool
@@ -217,7 +211,6 @@ jobs:
           bump-command: ${{ inputs.bump-command }}
           config: ${{ inputs.config }}
           version: ${{ inputs.version }}
-          commit: ${{ inputs.commit }}
           runner-command: ${{ inputs.runner-command }}
           success-command: ${{ inputs.success-command }}
           failure-command: ${{ inputs.failure-command }}

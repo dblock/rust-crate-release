@@ -124,7 +124,7 @@ See [CLI and Configuration](docs/cli.md#configuration) for all settings, includi
 
 - [Trusted Publishing](docs/actions.md#configure-the-cratesio-publisher) publishes to crates.io without a stored token, and [`rcr bootstrap`](docs/cli.md#new-crate-setup) sets up a new crate.
 - [Changelogs](docs/changelogs.md) in Keep a Changelog or Intridea format, or the notes that GitHub generates, become the notes of the release.
-- [Dry Runs](docs/actions.md#dry-run-a-release) check a release without publishing it. From 0.10.0, a tag-only release or a channel build can [release the commit](docs/actions.md#release-an-earlier-commit) that a dry run checked.
+- [Dry Runs](docs/actions.md#dry-run-a-release) check a release without publishing it.
 - [Release Approval](docs/actions.md#require-approval-for-a-release) waits for a reviewer. From 0.10.0, it can hold releases but not dry runs.
 - [Recovery](docs/recovery.md) continues a failed release without publishing twice.
 - [Several Crates per Release](docs/cli.md#several-crates-per-release) share one version.

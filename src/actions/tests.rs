@@ -119,10 +119,9 @@ fn channel_builds_accept_workflow_run_of_a_successful_push_to_a_release_branch()
     let valid = values(&event(&|_| {})?);
     assert_eq!(
         guard(&|key| valid.get(key).cloned(), &[], true)?,
-        Some(SourceCommit {
+        Some(TestedCommit {
             branch: "main".into(),
-            sha: sha.clone(),
-            origin: "github.event.workflow_run.head_sha",
+            sha: sha.clone()
         })
     );
     // Only a channel build runs from workflow_run.
@@ -155,71 +154,7 @@ fn channel_builds_accept_workflow_run_of_a_successful_push_to_a_release_branch()
     dispatched.insert("GITHUB_EVENT_NAME".into(), "workflow_dispatch".into());
     dispatched.remove("GITHUB_EVENT_PATH");
     assert_eq!(guard(&|key| dispatched.get(key).cloned(), &[], true)?, None);
-    // The event already names the commit.
-    let mut both = valid.clone();
-    both.insert("RCR_COMMIT".into(), sha);
-    let error = guard(&|key| both.get(key).cloned(), &[], true)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("accepts no commit input"), "{error}");
     Ok(())
-}
-
-#[test]
-fn a_dispatch_accepts_a_full_commit_sha_on_the_dispatched_branch() -> Result {
-    let sha = "a".repeat(40);
-    let request = |reference: &str, commit: &str| {
-        let values: BTreeMap<String, String> = [
-            ("GITHUB_ACTIONS", "true"),
-            ("GITHUB_SERVER_URL", "https://github.com"),
-            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
-            ("GITHUB_REF", reference),
-            ("RCR_DEFAULT_BRANCH", "main"),
-            ("RCR_COMMIT", commit),
-            ("RUNNER_ENVIRONMENT", "github-hosted"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.into(), value.into()))
-        .collect();
-        guard(
-            &|key| values.get(key).cloned(),
-            &["main".to_owned(), "release/1-x".to_owned()],
-            false,
-        )
-    };
-    for branch in ["main", "release/1-x"] {
-        assert_eq!(
-            request(&format!("refs/heads/{branch}"), &sha)?,
-            Some(SourceCommit {
-                branch: branch.into(),
-                sha: sha.clone(),
-                origin: "the commit input",
-            })
-        );
-    }
-    assert_eq!(request("refs/heads/main", "")?, None);
-    for invalid in ["main", "HEAD", &sha[..39], &format!("{sha}0")] {
-        let error = request("refs/heads/main", invalid).unwrap_err().to_string();
-        assert!(error.contains("full 40-character commit SHA"), "{error}");
-    }
-    // The commit does not replace the check of the branch.
-    assert!(request("refs/heads/topic", &sha).is_err());
-    Ok(())
-}
-
-#[test]
-fn only_a_release_that_starts_at_the_branch_head_refuses_a_commit() {
-    for updates in [BranchUpdates::Push, BranchUpdates::PullRequest] {
-        let error = check_commit_input(updates, false).unwrap_err().to_string();
-        assert!(
-            error.contains("starts at the head of its branch"),
-            "{error}"
-        );
-        assert!(check_commit_input(updates, true).is_ok(), "{updates:?}");
-    }
-    for channel in [true, false] {
-        assert!(check_commit_input(BranchUpdates::None, channel).is_ok());
-    }
 }
 
 fn rand_name(value: &Value) -> String {
@@ -232,10 +167,9 @@ fn attaching_checks_out_the_tested_commit_on_its_branch() -> Result {
     let root = project.root();
     let head = crate::command::text(crate::command::run(root, "git", &["rev-parse", "HEAD"])?)?;
     crate::command::run(root, "git", &["switch", "--detach", "HEAD"])?;
-    let tested = SourceCommit {
+    let tested = TestedCommit {
         branch: "master".into(),
         sha: "b".repeat(40),
-        origin: "github.event.workflow_run.head_sha",
     };
     let error = attach(root, &tested).unwrap_err().to_string();
     assert!(
@@ -244,7 +178,7 @@ fn attaching_checks_out_the_tested_commit_on_its_branch() -> Result {
     );
     attach(
         root,
-        &SourceCommit {
+        &TestedCommit {
             sha: head.clone(),
             ..tested
         },

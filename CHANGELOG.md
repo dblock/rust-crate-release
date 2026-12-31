@@ -7,7 +7,6 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - [#121](https://github.com/dblock/rust-crate-release/pull/121): Choose the GitHub environment of the release job with the `environment` input, for example to [require approval](docs/actions.md#require-approval-for-a-release) for releases but not for dry runs - [@dblock](https://github.com/dblock).
-- [#122](https://github.com/dblock/rust-crate-release/pull/122), [#123](https://github.com/dblock/rust-crate-release/pull/123): [Release an earlier commit](docs/actions.md#release-an-earlier-commit) of the branch with the `commit` input, for example the one of a dry run - [@dblock](https://github.com/dblock).
 
 ### Fixed
 

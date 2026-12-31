@@ -182,7 +182,6 @@ jobs:
 | --- | --- | --- |
 | `tool-ref` | Required | The rcr tag or commit, the same as in `uses`. |
 | `version` | Empty | A version, or a [channel](#pre-release-channel-builds). Empty uses the manifest. A [tag-only release](cli.md#tag-only-releases) needs one, unless it is semantic. |
-| `commit` | Empty | An [earlier commit](#release-an-earlier-commit) of the branch to release, from 0.10.0. Empty releases the head of the branch. |
 | `dry-run` | `false` | [Rehearse](#dry-run-a-release) without publishing. |
 | `environment` | `release` | The [GitHub environment](#require-approval-for-a-release) of the job, from 0.10.0. Empty is `release` too. |
 | `config` | `rcr.toml` | Another configuration file, relative to the project root. |
@@ -234,40 +233,6 @@ rcr verify --name widget --release-version 0.1.1 \
 Add `--attestations build-provenance` to check [attestations](#attest-build-provenance) too.
 
 A `not_visible` result means that crates.io accepted the upload but does not show the version yet. The release still succeeds. Verify again later and do not publish again. Authentication, transport, metadata and checksum errors fail.
-
-## Release an Earlier Commit
-
-From 0.10.0, the `commit` input releases an earlier commit of the branch, such as the one of your last [dry run](#dry-run-a-release), after the branch moved. Pass it from your caller:
-
-```yaml
-on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version to release
-        required: true
-        type: string
-      commit:
-        description: Full SHA of an earlier commit to release; empty releases the newest
-        default: ''
-        type: string
-
-jobs:
-  release:
-    uses: dblock/rust-crate-release/.github/workflows/release.yml@v0.10.0
-    with:
-      tool-ref: v0.10.0
-      version: ${{ inputs.version }}
-      commit: ${{ inputs.commit }}
-```
-
-- Give the full 40-character SHA of a commit in the history of the branch that you dispatch. The release stops before it runs anything in your project when the commit is not in that history. A `failure-command` does not run then either.
-- The release needs [`branch-updates`](cli.md#configuration) set to `none`, or a [channel](cli.md#pre-release-channels) as its version. Any other release brings commits to its branch, so it starts at the head of the branch.
-- The workflow files come from the head of the branch, and `rcr.toml` and the project come from the commit.
-- Jobs that [build the release files](#release-files-built-by-other-jobs) must check out the same commit.
-- Jobs and steps that you add before the release run before this check. Check there that the commit is in the branch before you run its code. Do it at the root of the checkout, because in a subdirectory the files of the commit could pose as the repository.
-- `GITHUB_SHA` is still the head of the branch, and so is the commit that [attestations](#attest-build-provenance) name. The tag is on the given commit, or on the release commit that rcr adds on top of it.
-- A `workflow_run` build already releases the tested commit, and refuses `commit`.
 
 ## Release a Patch From a Maintenance Branch
 
@@ -448,7 +413,7 @@ jobs:
         uses: dblock/rust-crate-release@v0.9.1
 ```
 
-Add setup before the last step. The action has no `tool-ref`, `runs-on`, `container`, `system-setup-command` or `git-user-*` inputs, and adds `root` (default `.`). To [release an earlier commit](#release-an-earlier-commit), pass the same SHA as `ref` to the checkout and as `commit` to the action. Its outputs are `name`, `version`, `archive`, `checksum`, `verification` and `pull-request`. Keep the package inside its Git root, with no untracked tooling in the checkout.
+Add setup before the last step. The action has no `tool-ref`, `runs-on`, `container`, `system-setup-command` or `git-user-*` inputs, and adds `root` (default `.`). Its outputs are `name`, `version`, `archive`, `checksum`, `verification` and `pull-request`. Keep the package inside its Git root, with no untracked tooling in the checkout.
 
 The action installs the Rust toolchain with rustfmt and Clippy, caches Cargo dependencies and builds rcr from source. Your project must build with that toolchain. Packaging checks run offline, so custom validators must fetch dependencies and tools first.
 
@@ -590,7 +555,7 @@ A dry run needs the same manual dispatch. It runs in the `release` environment, 
 
 ### Attest Build Provenance
 
-`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. It also covers each [container image](cli.md#container-images) that a stable version publishes, by the digest the image has in the registry. The provenance names `GITHUB_SHA`, which is not the released commit when you [release an earlier one](#release-an-earlier-commit). The other kind is [`sbom`](#attest-an-sbom). Any other value fails before the release starts. A failed or missing attestation publishes nothing and pushes no image. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
+`attestations: build-provenance` creates a GitHub [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for every published file: the `.crate`, or the binary assets and their `.assets.json`. It also covers each [container image](cli.md#container-images) that a stable version publishes, by the digest the image has in the registry. The other kind is [`sbom`](#attest-an-sbom). Any other value fails before the release starts. A failed or missing attestation publishes nothing and pushes no image. A source-only release has no files to attest, and a dry run does not attest. Attestations need a public repository, or a private or internal one on GitHub Enterprise Cloud.
 
 Add the permissions in your caller:
 
@@ -660,7 +625,7 @@ Set `success-command` and `failure-command` as inputs in JSON argv, such as `["c
 
 Callbacks get `RCR_STATUS` and `RCR_EXECUTION_CONTEXT`, a JSON snapshot of the run, ref, SHA, job, workflow, event and each external step's `outcome` and `conclusion`. Step outputs and other environment variables are not included. Do not use it to skip verification.
 
-If Rust or rcr installation fails, only a `failure-command` input still runs, and a container needs `jq` for it. With the [`commit` input](#release-an-earlier-commit), no callback runs before the commit is checked, or when it is not in the history of the branch. A failing failure callback does not replace the original error. A failing success callback fails the run.
+If Rust or rcr installation fails, only a `failure-command` input still runs, and a container needs `jq` for it. A failing failure callback does not replace the original error. A failing success callback fails the run.
 
 ## Validation Limits
 
