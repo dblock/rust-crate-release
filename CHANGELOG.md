@@ -8,6 +8,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [#121](https://github.com/dblock/rust-crate-release/pull/121): Choose the GitHub environment of the release job with the `environment` input, for example to [require approval](docs/actions.md#require-approval-for-a-release) for releases but not for dry runs - [@dblock](https://github.com/dblock).
 
+### Changed
+
+- [#125](https://github.com/dblock/rust-crate-release/pull/125): Lock the actions of the reusable workflow and this repository's workflows to commits in a lockfile, `.github/workflows/actions.lock`. The composite action now runs `dtolnay/rust-toolchain` at its `v1` tag, because the commit it named was no longer on any branch or tag - [@dblock](https://github.com/dblock).
+
 ### Fixed
 
 - [#120](https://github.com/dblock/rust-crate-release/pull/120): Keep the [notes of a GitHub Release](docs/hosting.md#what-it-writes) that exists when a release runs again. A rerun of a crate release overwrote edited notes, and a rerun of a GitHub-only release stopped - [@dblock](https://github.com/dblock).

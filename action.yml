@@ -103,7 +103,7 @@ runs:
         echo "build-provenance=$build_provenance" >> "$GITHUB_OUTPUT"
         echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
     - name: Set Up Rust
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: ${{ inputs.toolchain }}
         components: rustfmt, clippy

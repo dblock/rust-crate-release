@@ -27,6 +27,7 @@ Public Interface
 Code
 
 - Rust 1.99.1 or later is supported. Development is pinned in `rust-toolchain.toml`. Commit `Cargo.lock`.
+- Follow the [GitHub Actions](https://github.com/dblock/releases-as-code/blob/master/CONVENTIONS.md#github-actions) convention: workflows name each action by its full version tag, and `.github/workflows/actions.lock` locks it to a commit. `action.yml` keeps a full commit SHA with a trailing version comment. `dtolnay/rust-toolchain` is the exception: its only tag is `v1`, and it rewrites its branches, so a commit from one of them stops being reachable. Run `gh actions-lock` after adding a workflow or an action, and never edit the lockfile by hand.
 - Use stable public APIs: pulldown-cmark byte offsets rather than re-rendered Markdown, SemVer, serde, thiserror, Cargo metadata, TOML editing, SHA-256, HTTP and glob APIs.
 - Implementation, fixtures and maintenance tooling are Rust.
 - Canonicalize paths with `dunce`. Windows `\\?\` paths break Git bundle locking and Cargo's Git-backed package discovery.

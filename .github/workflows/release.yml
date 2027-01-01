@@ -155,7 +155,7 @@ jobs:
         run: echo "$PATH" >> "$GITHUB_PATH"
       - name: Set Up System
         if: inputs.system-setup-command != ''
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         env:
           RCR_SYSTEM_SETUP_COMMAND: ${{ inputs.system-setup-command }}
         with:
@@ -176,14 +176,14 @@ jobs:
             if (result.error) throw result.error;
             if (result.status !== 0) throw new Error(`system-setup-command exited with ${result.status ?? result.signal}.`);
       - name: Check Out Consumer
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           # A channel build from workflow_run releases the commit that the triggering run tested.
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
           fetch-depth: 0
           path: consumer
       - name: Check Out Release Tool
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: dblock/rust-crate-release
           ref: ${{ inputs.tool-ref }}
